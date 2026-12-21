@@ -4,6 +4,10 @@ const { SERVICE_CODES } = require('../lib/serviceConstants');
 const { syncOrderToAccounting } = require('../services/accountingInvoice.service');
 const { logAudit } = require('../utils/auditLogger');
 const { atPlanBoundary, getDeductibleRenewalBase } = require('../utils/dateHelper');
+const { applyDynamicDropWireCharges } = require('../utils/dropWireHelper');
+const { resolveGatewayDueContext, markUnpaidCreditOrdersPaid } = require('../utils/unpaidInvoiceHelper');
+const { getAllowedPlanIdsForCustomer, fetchPlanPackagesForCustomer } = require('../utils/gatewayPackagesHelper');
+const { allocateNextBranchInvoiceNumber } = require('../utils/invoiceNumberHelper');
 
 async function syncExternalPaymentAccounting(prisma, ispId, orderId) {
   try {
@@ -227,7 +231,7 @@ function buildCustomerLookupConditions(lookupValue, lookupType = 'all') {
   return conditions;
 }
 
-const getCustomerContext = async (req, lookupValue, packageId = null, desiredDuration = null, desiredPackageName = null, lookupType = 'all') => {
+const getCustomerContext = async (req, lookupValue, packageId = null, desiredDuration = null, desiredPackageName = null, lookupType = 'all', requestedInvoiceId = null) => {
   if (!lookupValue) {
     const error = new Error("Customer identifier (username / email / subscriber user / phone / secondary number / customer ID) is required");
     error.code = "01";
@@ -292,12 +296,42 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
           price: true,
           initialTotalWithTax: true,
           renewAmountWithTax: true,
+          packagePlanDetails: {
+            select: {
+              id: true,
+              planName: true,
+              upgradePlanIds: true
+            }
+          },
           packageDuration: true,
           referenceId: true,
           planId: true,
           oneTimeCharges: {
             where: { isDeleted: false },
-            select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true }
+            select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true, isDropWireDynamic: true, isTaxable: true }
+          }
+        }
+      },
+      packagePrice: {
+        select: {
+          id: true,
+          packageName: true,
+          price: true,
+          initialTotalWithTax: true,
+          renewAmountWithTax: true,
+          packagePlanDetails: {
+            select: {
+              id: true,
+              planName: true,
+              upgradePlanIds: true
+            }
+          },
+          packageDuration: true,
+          referenceId: true,
+          planId: true,
+          oneTimeCharges: {
+            where: { isDeleted: false },
+            select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true, isDropWireDynamic: true, isTaxable: true }
           }
         }
       }
@@ -311,7 +345,7 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
     throw error;
   }
 
-  let pkg = customer.subscribedPkg;
+  let pkg = customer.subscribedPkg || customer.packagePrice;
   if (!pkg) {
     const error = new Error("Customer has no subscribed package configured");
     error.code = "03";
@@ -319,14 +353,20 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
     throw error;
   }
 
-  // If specific packageId or packageName requested, resolve matching package under same plan
-  if (packageId && Number(packageId) !== pkg.id) {
-    const selectedPkg = await prisma.packagePrice.findFirst({
+  const originalPkg = pkg;
+  const rawUpgradePlanIds = originalPkg.packagePlanDetails?.upgradePlanIds;
+  const upgradePlanIds = Array.isArray(rawUpgradePlanIds)
+    ? rawUpgradePlanIds.map(Number).filter(id => Number.isInteger(id) && id > 0 && id !== originalPkg.planId)
+    : [];
+  const allowedPlanIds = getAllowedPlanIdsForCustomer(customer, originalPkg);
+
+  if (!packageId && !desiredPackageName && !desiredDuration && Boolean(customer.isRechargeable) && upgradePlanIds.length > 0) {
+    const upgradedCandidates = await prisma.packagePrice.findMany({
       where: {
-        id: Number(packageId),
-        planId: pkg.planId,
+        planId: { in: upgradePlanIds },
         isDeleted: false,
-        isActive: true
+        isActive: true,
+        isOnline: true
       },
       select: {
         id: true,
@@ -339,7 +379,38 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
         planId: true,
         oneTimeCharges: {
           where: { isDeleted: false },
-          select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true }
+          select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true, isDropWireDynamic: true, isTaxable: true }
+        }
+      }
+    });
+    if (upgradedCandidates.length > 0) {
+      const durNorm = String(originalPkg.packageDuration || "").trim().toLowerCase();
+      pkg = upgradedCandidates.find(c => String(c.packageDuration || "").trim().toLowerCase() === durNorm) || upgradedCandidates[0];
+    }
+  }
+
+  // If specific packageId or packageName requested, resolve matching online-enabled package under same plan
+  if (packageId && Number(packageId) !== pkg.id) {
+    const selectedPkg = await prisma.packagePrice.findFirst({
+      where: {
+        id: Number(packageId),
+        planId: { in: Array.from(new Set([originalPkg.planId, ...upgradePlanIds].filter(Boolean))) },
+        isDeleted: false,
+        isActive: true,
+        isOnline: true
+      },
+      select: {
+        id: true,
+        packageName: true,
+        price: true,
+        initialTotalWithTax: true,
+        renewAmountWithTax: true,
+        packageDuration: true,
+        referenceId: true,
+        planId: true,
+        oneTimeCharges: {
+          where: { isDeleted: false },
+          select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true, isDropWireDynamic: true, isTaxable: true }
         }
       }
     });
@@ -352,10 +423,11 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
     const cleanPkgName = String(desiredPackageName).trim();
     const matchingPkg = await prisma.packagePrice.findFirst({
       where: {
-        planId: pkg.planId,
+        planId: { in: allowedPlanIds },
         packageName: { contains: cleanPkgName },
         isDeleted: false,
-        isActive: true
+        isActive: true,
+        isOnline: true
       },
       select: {
         id: true,
@@ -368,7 +440,7 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
         planId: true,
         oneTimeCharges: {
           where: { isDeleted: false },
-          select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true }
+          select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true, isDropWireDynamic: true, isTaxable: true }
         }
       }
     });
@@ -381,9 +453,10 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
     const cleanDur = String(desiredDuration).trim().toLowerCase();
     const allPlanPrices = await prisma.packagePrice.findMany({
       where: {
-        planId: pkg.planId,
+        planId: { in: allowedPlanIds },
         isDeleted: false,
-        isActive: true
+        isActive: true,
+        isOnline: true
       },
       select: {
         id: true,
@@ -396,7 +469,7 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
         planId: true,
         oneTimeCharges: {
           where: { isDeleted: false },
-          select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true }
+          select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true, isDropWireDynamic: true, isTaxable: true }
         }
       }
     });
@@ -437,10 +510,12 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
     otcItems = otcItems.map(it => ({ ...it, amount: 0 }));
   }
 
-  const otcTotal = otcItems.reduce((s, it) => s + it.amount, 0);
-  const totalAmount = packagePrice;
+  const dwApplied = applyDynamicDropWireCharges({ pkg, customer, isRechargeable, otcItems, baseAmount: packagePrice });
+  packagePrice = dwApplied.packagePrice;
+  otcItems = dwApplied.otcItems;
 
-  const aggregatedItems = [
+  const otcTotal = otcItems.reduce((s, it) => s + it.amount, 0);
+  const baseAggregatedItems = [
     {
       type: "package",
       name: pkg.packageName || "Base Package",
@@ -453,6 +528,23 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
       referenceId: it.referenceId || null
     }))
   ];
+
+  const dueCtx = await resolveGatewayDueContext({
+    prisma,
+    customer,
+    subscription: customer.customerSubscriptions?.[0],
+    packagePrice,
+    aggregatedItems: baseAggregatedItems,
+    requestedPackageId: packageId,
+    requestedInvoiceId
+  });
+  const totalAmount = dueCtx.totalAmount;
+  const aggregatedItems = dueCtx.aggregatedItems;
+  const unpaidOrderIds = dueCtx.unpaidOrderIds;
+  const unpaidOrders = dueCtx.unpaidOrders || [];
+  const unpaidInvoices = dueCtx.unpaidInvoices || [];
+  const unpaidPackages = dueCtx.unpaidPackages || [];
+  const payOnlyInvoices = dueCtx.payOnlyInvoices;
 
   const fullName = [customer.lead?.firstName, customer.lead?.middleName, customer.lead?.lastName]
     .filter(Boolean)
@@ -471,7 +563,13 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
     aggregatedItems,
     fullName,
     primaryConnectionUsername,
-    subscriberUsername
+    subscriberUsername,
+    allowedPlanIds,
+    unpaidOrderIds,
+    unpaidOrders,
+    unpaidInvoices,
+    unpaidPackages,
+    payOnlyInvoices
   };
 };
 
@@ -525,62 +623,51 @@ const paymentInquiry = async (req, res) => {
 
   try {
     const context = await getCustomerContext(req, requestId, null, null, null, effectiveLookupType);
-    const { customer, pkg, totalAmount, fullName, primaryConnectionUsername, subscriberUsername } = context;
-
-    // Fetch all online-enabled packages under same Speed Plan
-    const dbPrices = await prisma.packagePrice.findMany({
-      where: {
-        planId: pkg.planId,
-        isDeleted: false,
-        isActive: true
-      },
-      include: {
-        oneTimeCharges: { where: { isDeleted: false } }
-      }
-    });
-
-    const pricesMap = new Map();
-    pricesMap.set(pkg.id, pkg);
-    dbPrices.forEach(p => pricesMap.set(p.id, p));
+    const {
+      customer,
+      pkg,
+      totalAmount,
+      fullName,
+      primaryConnectionUsername,
+      subscriberUsername,
+      payOnlyInvoices,
+      unpaidInvoices,
+      unpaidPackages
+    } = context;
 
     const isRechargeable = Boolean(customer.isRechargeable);
-    const packagesList = Array.from(pricesMap.values()).map(p => {
-      const newPackageAmount = p.initialTotalWithTax !== null && p.initialTotalWithTax !== undefined
-        ? Number(p.initialTotalWithTax)
-        : Number(p.price || 0);
-      const renewalAmount = p.renewAmountWithTax !== null && p.renewAmountWithTax !== undefined
-        ? Number(p.renewAmountWithTax)
-        : Number(p.price || 0);
 
-      const priceToUse = isRechargeable ? renewalAmount : newPackageAmount;
-      const finalPrice = customer.isFree ? 0 : priceToUse;
-
-      return {
+    // If customer has unpaid invoice(s), show ONLY the unpaid invoice(s) to pay first!
+    let packagesList;
+    if (payOnlyInvoices && unpaidPackages.length > 0) {
+      packagesList = unpaidPackages.map((u) => ({
+        id: u.invoice_id || u.package_id || null,
+        invoice_id: u.invoice_id || null,
+        name: u.name,
+        duration: u.duration,
+        display: `${u.name} [ Rs. ${u.amount} ]`,
+        amount: u.amount,
+        is_unpaid_invoice: true
+      }));
+    } else {
+      const planPackages = await fetchPlanPackagesForCustomer(prisma, customer, customer.subscribedPkg || customer.packagePrice || pkg);
+      packagesList = planPackages.map((p) => ({
         id: p.id,
         name: p.packageName,
+        plan_name: p.planName,
         duration: p.packageDuration,
-        display: `${p.packageName} [ ${p.packageDuration} @ Rs. ${finalPrice} ]`,
-        amount: finalPrice,
-        initial_amount: newPackageAmount,
-        renewal_amount: renewalAmount
-      };
-    });
-
-    // Get available payment methods (dynamic + standard fallback)
-    const paymentMethods = await prisma.billingPaymentMethod.findMany({
-      where: { ispId: Number(req.ispId || 1), isEnabled: true },
-      select: { code: true, name: true, isDefault: true }
-    });
-
-    let availableModes = paymentMethods.map(m => ({ code: m.code, name: m.name, default: m.isDefault }));
-    if (availableModes.length === 0) {
-      availableModes = DEFAULT_PAYMENT_MODES.map(m => ({ code: m.code, name: m.name, default: m.default }));
+        display: `${p.packageName} [ ${p.packageDuration} @ Rs. ${p.amount} ]`,
+        amount: p.amount,
+        is_current: p.isCurrent
+      }));
     }
 
     return res.status(200).json({
       response_code: 0,
       response_message: "success",
       request_id: String(requestId),
+      payment_type: payOnlyInvoices ? "UNPAID_INVOICE" : "PACKAGE_RENEWAL",
+      amount: totalAmount,
       customer: {
         id: customer.id,
         customer_unique_id: customer.customerUniqueId,
@@ -596,14 +683,17 @@ const paymentInquiry = async (req, res) => {
           : null,
         is_rechargeable: isRechargeable
       },
-      current_package: {
-        id: pkg.id,
-        name: pkg.packageName,
-        duration: pkg.packageDuration,
-        amount: totalAmount
-      },
-      packages: packagesList,
-      payment_modes: availableModes
+      ...(payOnlyInvoices
+        ? { unpaid_invoices: unpaidInvoices }
+        : {
+            current_package: {
+              id: pkg.id,
+              name: pkg.packageName,
+              duration: pkg.packageDuration,
+              amount: totalAmount
+            }
+          }),
+      packages: packagesList
     });
 
   } catch (err) {
@@ -723,8 +813,9 @@ const processPayment = async (req, res) => {
       });
     }
 
-    // 1. Get Customer Context (resolving customer, target package, duration, pricing)
-    const context = await getCustomerContext(req, lookupValue, packageId, duration, packageName, effectiveLookupType);
+    // 1. Get Customer Context (resolving customer, target package, duration, pricing, and unpaid invoices first)
+    const requestedInvoiceId = req.body.invoice_id || req.body.invoiceId || null;
+    const context = await getCustomerContext(req, lookupValue, packageId, duration, packageName, effectiveLookupType, requestedInvoiceId);
     const {
       customer, pkg, totalAmount, aggregatedItems,
       fullName, otcItems, primaryConnectionUsername
@@ -880,10 +971,13 @@ const processPayment = async (req, res) => {
         updatedSubData.package = pkg.id;
       }
 
-      const updatedSubscription = await tx.customerSubscription.update({
-        where: { id: subscription.id },
-        data: updatedSubData
-      });
+      const updatedSubscription = context.payOnlyInvoices
+        ? subscription
+        : await tx.customerSubscription.update({
+            where: { id: subscription.id },
+            data: updatedSubData
+          });
+      await markUnpaidCreditOrdersPaid(tx, context.unpaidOrderIds, paymentMode || 'EXTERNAL', billingMethod?.id || null);
 
       // C. Update Customer Status & Connections
       const customerUpdateData = {
@@ -910,31 +1004,48 @@ const processPayment = async (req, res) => {
         data: { isActive: true }
       });
 
-      // D. Create Customer Order Management Record
-      const newOrder = await tx.customerOrderManagement.create({
-        data: {
-          customer: { connect: { id: customer.id } },
-          subscription: { connect: { id: updatedSubscription.id } },
-          packagePrice: { connect: { id: pkg.id } },
-          packageStart: updatedSubscription.planStart,
-          packageEnd: updatedSubscription.planEnd,
-          totalAmount: finalAmount,
-          orderDate: new Date(),
-          isActive: true,
-          isDeleted: false,
-          isPaid: true,
-          paymentId: `EXTERNAL_${paymentMode}`,
-          paymentMethodId: billingMethod?.id || null,
-          items: {
-            create: orderItemsData.map(it => ({
-              itemName: it.itemName,
-              referenceId: it.referenceId,
-              itemPrice: it.itemPrice
-            }))
-          }
-        },
-        include: { items: true }
-      });
+      // D. Settle existing unpaid invoice(s) without creating duplicate order, OR create new renewal order
+      let newOrder;
+      if (context.payOnlyInvoices && Array.isArray(context.unpaidOrderIds) && context.unpaidOrderIds.length > 0) {
+        newOrder = await tx.customerOrderManagement.findFirst({
+          where: { id: Number(context.unpaidOrderIds[0]) },
+          include: { items: true }
+        });
+      }
+      if (!newOrder) {
+        const allocated = await allocateNextBranchInvoiceNumber(tx, {
+          ispId: req.ispId || customer.ispId,
+          customerId: customer.id,
+          branchId: customer.branchId,
+          subBranchId: customer.subBranchId
+        });
+        newOrder = await tx.customerOrderManagement.create({
+          data: {
+            customer: { connect: { id: customer.id } },
+            subscription: { connect: { id: updatedSubscription.id } },
+            packagePrice: { connect: { id: pkg.id } },
+            packageStart: updatedSubscription.planStart,
+            packageEnd: updatedSubscription.planEnd,
+            totalAmount: finalAmount,
+            orderDate: new Date(),
+            isActive: true,
+            isDeleted: false,
+            isPaid: true,
+            ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+            ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
+            paymentId: `EXTERNAL_${paymentMode}`,
+            paymentMethodId: billingMethod?.id || null,
+            items: {
+              create: orderItemsData.map(it => ({
+                itemName: it.itemName,
+                referenceId: it.referenceId,
+                itemPrice: it.itemPrice
+              }))
+            }
+          },
+          include: { items: true }
+        });
+      }
 
       const referenceCode = generateExternalReferenceCode(newOrder.id);
 
@@ -1264,6 +1375,324 @@ const getPaymentModes = async (req, res) => {
   return res.json({ payment_modes: methods });
 };
 
+async function resyncSingleFailedRecord(req, failedRecord) {
+  const prisma = req.prisma || require('../../../backend/prisma/client');
+  if (!failedRecord) {
+    throw new Error('External payment record not found');
+  }
+  if (failedRecord.status === 'COMPLETED') {
+    return { id: failedRecord.id, status: 'SKIPPED', reason: 'Already completed' };
+  }
+
+  const payload = (failedRecord.packageDetails && typeof failedRecord.packageDetails === 'object' && failedRecord.packageDetails.payload)
+    ? failedRecord.packageDetails.payload
+    : {};
+
+  const candidateIdentifiers = Array.from(new Set([
+    failedRecord.customerId ? String(failedRecord.customerId) : null,
+    failedRecord.requestId,
+    failedRecord.username,
+    payload.username,
+    payload.customer_username,
+    payload.customerUniqueId,
+    payload.request_id,
+    payload.customerId,
+    payload.customer_id,
+    payload.phone,
+    payload.phoneNumber,
+    payload.secondary_number,
+    payload.secondaryNumber,
+    payload.email,
+    payload.subscriber_user,
+    payload.identifier,
+  ].map(v => (v !== undefined && v !== null ? String(v).trim() : '')).filter(Boolean)));
+
+  const duration = failedRecord.packageDuration || payload.duration || payload.package_duration || payload.packageDuration || null;
+  const packageId = payload.package_id || payload.packageId || null;
+  const packageName = payload.package_name || payload.packageName || payload.package || null;
+
+  let context = null;
+  let lastLookupError = null;
+  for (const identifier of candidateIdentifiers) {
+    try {
+      context = await getCustomerContext(req, identifier, packageId, duration, packageName, 'all');
+      if (context && context.customer) break;
+    } catch (err) {
+      lastLookupError = err;
+    }
+  }
+
+  if (!context || !context.customer) {
+    throw lastLookupError || new Error(`Customer not found for identifier(s): ${candidateIdentifiers.join(', ') || 'none'}`);
+  }
+
+  const {
+    customer, pkg, totalAmount, aggregatedItems,
+    otcItems, primaryConnectionUsername
+  } = context;
+
+  const paymentMode = String(
+    failedRecord.paymentMode
+    || payload.payment_mode
+    || payload.paymentMode
+    || payload.payment_method
+    || payload.paymentMethod
+    || 'EXTERNAL'
+  ).trim().toUpperCase();
+
+  const inputAmount = Number(failedRecord.amount) > 0
+    ? Number(failedRecord.amount)
+    : (payload.amount !== undefined && payload.amount !== null && Number(payload.amount) > 0 ? Number(payload.amount) : null);
+  const finalAmount = inputAmount !== null ? inputAmount : totalAmount;
+
+  const originalPaidAt = failedRecord.paidAt ? new Date(failedRecord.paidAt) : new Date(failedRecord.createdAt || Date.now());
+  const originalBoundary = atPlanBoundary(originalPaidAt);
+  const durationStr = String(pkg.packageDuration || duration || '1 month');
+
+  let subscription = await prisma.customerSubscription.findFirst({
+    where: { customerId: Number(customer.id), isActive: true },
+    orderBy: { createdAt: 'desc' }
+  });
+
+  if (!subscription) {
+    const initialEnd = computeExpiryFromBase(originalBoundary, durationStr);
+    initialEnd.setHours(0, 0, 0, 0);
+    subscription = await prisma.customerSubscription.create({
+      data: {
+        customerId: customer.id,
+        package: pkg.id,
+        planStart: originalBoundary,
+        planEnd: initialEnd,
+        isActive: true,
+        isTrial: false,
+        isInvoicing: true
+      }
+    });
+  }
+
+  // Use the original payment/request date (or active future planEnd if later) as renewal base
+  const existingPlanEnd = subscription?.planEnd ? atPlanBoundary(new Date(subscription.planEnd)) : null;
+  const renewalBase = (existingPlanEnd && existingPlanEnd > originalBoundary && !subscription.isTrial)
+    ? existingPlanEnd
+    : originalBoundary;
+
+  const expiryDateObj = computeExpiryFromBase(renewalBase, durationStr);
+  expiryDateObj.setHours(0, 0, 0, 0);
+
+  const orderItemsData = buildPackageOrderItems(pkg, otcItems, customer.isFree);
+
+  let billingMethod = await prisma.billingPaymentMethod.findFirst({
+    where: { ispId: Number(req.ispId || 1), code: paymentMode, isEnabled: true }
+  });
+  if (!billingMethod) {
+    billingMethod = await prisma.billingPaymentMethod.findFirst({
+      where: { ispId: Number(req.ispId || 1), code: paymentMode }
+    }) || await prisma.billingPaymentMethod.findFirst({
+      where: { ispId: Number(req.ispId || 1), isEnabled: true }
+    });
+  }
+
+  const result = await prisma.$transaction(async (tx) => {
+    const updatedSubData = {
+      planStart: renewalBase,
+      planEnd: expiryDateObj,
+      isTrial: false,
+      isInvoicing: true,
+      extensionCount: 0,
+      graceDaysBalance: 0,
+      compensationDays: 0,
+      adminExtensionDays: 0
+    };
+    if (pkg.id !== subscription.package) {
+      updatedSubData.package = pkg.id;
+    }
+
+    const updatedSubscription = context.payOnlyInvoices
+      ? subscription
+      : await tx.customerSubscription.update({
+          where: { id: subscription.id },
+          data: updatedSubData
+        });
+    await markUnpaidCreditOrdersPaid(tx, context.unpaidOrderIds, paymentMode || 'EXTERNAL', billingMethod?.id || null);
+
+    const customerUpdateData = {
+      isRechargeable: true,
+      status: 'active',
+      onboardStatus: 'fully_onboarded'
+    };
+    if (pkg.id !== customer.subscribedPkgId) {
+      customerUpdateData.subscribedPkgId = pkg.id;
+    }
+    await tx.customer.update({ where: { id: customer.id }, data: customerUpdateData });
+    await tx.customerServiceConnection.updateMany({ where: { customerId: customer.id }, data: { status: 'active' } });
+    await tx.connectionUser.updateMany({ where: { customerId: customer.id, isDeleted: false }, data: { isActive: true } });
+
+    const allocated = await allocateNextBranchInvoiceNumber(tx, {
+      ispId: failedRecord.ispId,
+      customerId: customer.id,
+      branchId: customer.branchId,
+      subBranchId: customer.subBranchId
+    });
+    const newOrder = await tx.customerOrderManagement.create({
+      data: {
+        customer: { connect: { id: customer.id } },
+        subscription: { connect: { id: updatedSubscription.id } },
+        packagePrice: { connect: { id: pkg.id } },
+        packageStart: updatedSubscription.planStart,
+        packageEnd: updatedSubscription.planEnd,
+        totalAmount: finalAmount,
+        orderDate: originalPaidAt,
+        isActive: true,
+        isDeleted: false,
+        isPaid: true,
+        ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+        ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
+        paymentId: `EXTERNAL_${paymentMode}`,
+        paymentMethodId: billingMethod?.id || null,
+        items: {
+          create: orderItemsData.map(it => ({
+            itemName: it.itemName,
+            referenceId: it.referenceId,
+            itemPrice: it.itemPrice
+          }))
+        }
+      }
+    });
+
+    const referenceCode = generateExternalReferenceCode(newOrder.id);
+
+    const completedPayment = await tx.externalPayment.update({
+      where: { id: failedRecord.id },
+      data: {
+        customerId: customer.id,
+        customerUniqueId: customer.customerUniqueId || `CUST-${customer.id}`,
+        username: primaryConnectionUsername,
+        amount: finalAmount,
+        paymentMode,
+        status: 'COMPLETED',
+        orderId: String(newOrder.id),
+        referenceCode,
+        packageDuration: durationStr,
+        paidAt: originalPaidAt,
+        branchId: customer.branchId || null,
+        packageDetails: {
+          packageId: pkg.id,
+          packageName: pkg.packageName,
+          items: aggregatedItems,
+          resyncedAt: new Date().toISOString(),
+          previousError: failedRecord.packageDetails?.error || failedRecord.packageDetails?.reason || null
+        }
+      }
+    });
+
+    await logAudit(tx, req.user?.id || null, 'CUSTOMER_PACKAGE_RENEW', {
+      id: customer.id,
+      packageId: pkg.id,
+      packageName: pkg.packageName,
+      totalAmount: finalAmount,
+      paymentMethod: `External Payment Resync (${paymentMode})`,
+      transactionCode: failedRecord.transactionCode
+    }, req);
+
+    return { order: newOrder, payment: completedPayment, subscription: updatedSubscription };
+  });
+
+  // Sync RADIUS expiration & disconnect session
+  try {
+    const connUsers = await prisma.connectionUser.findMany({
+      where: { customerId: customer.id, isDeleted: false },
+      select: { username: true }
+    });
+    const usernames = connUsers.map(u => u.username).filter(Boolean);
+    if (usernames.length > 0) {
+      const radius = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId).catch(() => null);
+      if (radius) {
+        for (const uname of usernames) {
+          await radius.updateExpiration(uname, expiryDateObj).catch(() => {});
+          if (typeof radius.disconnectUserSession === 'function') {
+            await radius.disconnectUserSession(uname).catch(() => {});
+          } else if (typeof radius.disconnectAllSessions === 'function') {
+            await radius.disconnectAllSessions(uname).catch(() => {});
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  await syncExternalPaymentAccounting(prisma, req.ispId, result.order.id);
+
+  return {
+    id: failedRecord.id,
+    status: 'COMPLETED',
+    transactionCode: failedRecord.transactionCode,
+    customerId: customer.id,
+    username: primaryConnectionUsername,
+    planStart: renewalBase,
+    planEnd: expiryDateObj,
+    amount: finalAmount
+  };
+}
+
+const resyncFailedTransaction = async (req, res) => {
+  try {
+    const prisma = req.prisma || require('../../../backend/prisma/client');
+    const id = Number(req.params.id);
+    if (isNaN(id)) return res.status(400).json({ success: false, error: 'Invalid transaction ID' });
+
+    const failedRecord = await prisma.externalPayment.findFirst({
+      where: { id, ispId: req.ispId }
+    });
+    if (!failedRecord) return res.status(404).json({ success: false, error: 'External payment record not found' });
+
+    const data = await resyncSingleFailedRecord(req, failedRecord);
+    return res.json({ success: true, message: 'External payment resynced and renewed successfully', data });
+  } catch (err) {
+    console.error('External resyncFailedTransaction error:', err);
+    return res.status(err.statusCode || 400).json({ success: false, error: err.message });
+  }
+};
+
+const resyncAllFailedTransactions = async (req, res) => {
+  try {
+    const prisma = req.prisma || require('../../../backend/prisma/client');
+    const limit = Math.min(500, Math.max(1, Number(req.body?.limit || 200)));
+    const failedRecords = await prisma.externalPayment.findMany({
+      where: { ispId: req.ispId, status: 'FAILED' },
+      orderBy: { createdAt: 'asc' },
+      take: limit
+    });
+
+    let succeeded = 0;
+    let failed = 0;
+    let skipped = 0;
+    const results = [];
+
+    for (const rec of failedRecords) {
+      try {
+        const r = await resyncSingleFailedRecord(req, rec);
+        if (r.status === 'SKIPPED') skipped++;
+        else succeeded++;
+        results.push(r);
+      } catch (err) {
+        failed++;
+        results.push({ id: rec.id, transactionCode: rec.transactionCode, status: 'FAILED', error: err.message });
+      }
+    }
+
+    return res.json({
+      success: true,
+      total: failedRecords.length,
+      succeeded,
+      failed,
+      skipped,
+      results
+    });
+  } catch (err) {
+    console.error('External resyncAllFailedTransactions error:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+};
+
 module.exports = {
   paymentInquiry,
   processPayment,
@@ -1271,5 +1700,7 @@ module.exports = {
   listTransactions,
   getPaymentModes,
   getCustomerContext,
-  buildPackageOrderItems
+  buildPackageOrderItems,
+  resyncFailedTransaction,
+  resyncAllFailedTransactions
 };

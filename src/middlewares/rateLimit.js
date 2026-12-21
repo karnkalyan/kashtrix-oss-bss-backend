@@ -1,6 +1,18 @@
+function getClientIp(req) {
+    const xff = req.headers?.['x-forwarded-for'];
+    const raw = (typeof xff === 'string' && xff.length > 0 ? xff.split(',')[0] : null)
+        || req.headers?.['x-real-ip']
+        || req.ip
+        || req.socket?.remoteAddress
+        || '';
+    return String(raw).trim().replace(/^::ffff:/i, '');
+}
+
 function createRateLimit(options = {}) {
     const windowMs = Number(options.windowMs || 60000);
     const max = Number(options.max || 240);
+    const message = options.message || 'Too many requests. Please slow down and try again shortly.';
+    const keyGenerator = typeof options.keyGenerator === 'function' ? options.keyGenerator : null;
     const buckets = new Map();
 
     setInterval(() => {
@@ -11,7 +23,9 @@ function createRateLimit(options = {}) {
     }, Math.min(windowMs, 60000)).unref?.();
 
     return (req, res, next) => {
-        const userKey = req.user?.id ? `user:${req.user.id}` : `ip:${req.ip}`;
+        const userKey = keyGenerator
+            ? keyGenerator(req)
+            : (req.user?.id ? `user:${req.user.id}` : `ip:${getClientIp(req)}`);
         const key = `${userKey}:${req.path}`;
         const now = Date.now();
         const current = buckets.get(key);
@@ -29,11 +43,12 @@ function createRateLimit(options = {}) {
         res.setHeader('X-RateLimit-Reset', String(Math.ceil(current.resetAt / 1000)));
 
         if (current.count > max) {
-            return res.status(429).json({ error: 'Too many requests. Please slow down and try again shortly.' });
+            return res.status(429).json({ error: message });
         }
 
         next();
     };
 }
 
+createRateLimit.getClientIp = getClientIp;
 module.exports = createRateLimit;

@@ -8,8 +8,9 @@ class SparrowSmsClient {
 
     constructor(config) {
         this.#config = config;
-        this.send_url = "http://api.sparrowsms.com/v2/sms/";
-        this.credit_url = "http://api.sparrowsms.com/v2/credit/";
+        const base = String(config?.baseUrl || 'https://api.sparrowsms.com/v2').replace(/\/+$/, '');
+        this.send_url = `${base}/sms/`;
+        this.credit_url = `${base}/credit/`;
     }
 
     static async create(ispId) {
@@ -48,7 +49,7 @@ class SparrowSmsClient {
         return new SparrowSmsClient({
             authToken: credentials.auth_token,
             senderId: credentials.sender_id || 'InfoSMS',
-            baseUrl: smsService.baseUrl || 'http://api.sparrowsms.com/v2',
+            baseUrl: smsService.baseUrl || 'https://api.sparrowsms.com/v2',
             apiVersion: smsService.apiVersion || 'v2',
             ispId: ispId
         });
@@ -122,9 +123,14 @@ class SparrowSmsClient {
                 }
             }).catch(e => console.error('Failed to save service log', e));
 
+            const errData = error.response?.data;
+            const detail = errData?.response
+                ? `Sparrow SMS (${errData.response_code || error.response?.status || 'ERR'}): ${errData.response}${errData.requested_ip ? ` (Requested IP: ${errData.requested_ip})` : ''}`
+                : (errData?.message || error.message);
+
             return { 
                 connected: false, 
-                message: error.response?.data?.message || error.message 
+                message: detail 
             };
         }
     }
@@ -141,10 +147,15 @@ class SparrowSmsClient {
             console.log(`[SPARROWSMS SEND REQUEST] POST ${this.send_url} - From: ${this.#config.senderId} - To: ${Array.isArray(to) ? to.join(',') : to} - Text: ${text}`);
 
             const response = await axios.post(this.send_url, form, {
-                headers: form.getHeaders()
+                headers: form.getHeaders(),
+                timeout: 15000
             });
             
             console.log(`[SPARROWSMS SEND SUCCESS] Response:`, JSON.stringify(response.data));
+
+            if (response.data?.response_code && Number(response.data.response_code) !== 200) {
+                throw new Error(`Sparrow SMS error (${response.data.response_code}): ${response.data.response || 'Send failed'}`);
+            }
 
             // Standardize return structure
             const result = {
@@ -185,10 +196,27 @@ class SparrowSmsClient {
 
     async sendBulkSms(toArray, textArray) {
         try {
-            const toStr = Array.isArray(toArray) ? toArray.join(',') : toArray;
-            const textStr = Array.isArray(textArray) ? textArray[0] : textArray;
-            console.log(`[SPARROWSMS BULK SEND REQUEST] - To: ${toStr} - Text: ${textStr}`);
-            const result = await this.sendSms(toStr, textStr);
+            const recipients = Array.isArray(toArray) ? toArray : [toArray];
+            let result;
+            if (Array.isArray(textArray) && textArray.length === recipients.length) {
+                const grouped = new Map();
+                recipients.forEach((num, idx) => {
+                    const msg = textArray[idx];
+                    if (!grouped.has(msg)) grouped.set(msg, []);
+                    grouped.get(msg).push(num);
+                });
+                let totalCount = 0;
+                for (const [msg, nums] of grouped.entries()) {
+                    const r = await this.sendSms(nums.join(','), msg);
+                    totalCount += Number(r?.count || nums.length);
+                }
+                result = { count: totalCount, response_code: 200, response: `${totalCount} messages queued` };
+            } else {
+                const toStr = recipients.join(',');
+                const textStr = Array.isArray(textArray) ? textArray[0] : textArray;
+                console.log(`[SPARROWSMS BULK SEND REQUEST] - To: ${toStr} - Text: ${textStr}`);
+                result = await this.sendSms(toStr, textStr);
+            }
             console.log(`[SPARROWSMS BULK SEND SUCCESS] Response:`, JSON.stringify(result));
             
             await prisma.serviceLog.create({
@@ -227,13 +255,18 @@ class SparrowSmsClient {
             const response = await axios.get(this.credit_url, {
                 params: {
                     token: this.#config.authToken
-                }
+                },
+                timeout: 15000
             });
             console.log(`[SPARROWSMS CREDIT SUCCESS] Response:`, JSON.stringify(response.data));
-            
+
+            if (response.data?.response_code && Number(response.data.response_code) !== 200) {
+                throw new Error(`Sparrow SMS credit error (${response.data.response_code}): ${response.data.response || 'Failed to fetch credit'}`);
+            }
+
             const result = {
-                available_credit: response.data?.credits_available || 0,
-                consumed_credit: response.data?.credits_consumed || 0
+                available_credit: Number(response.data?.credits_available ?? 0),
+                consumed_credit: Number(response.data?.credits_consumed ?? 0)
             };
 
             await prisma.serviceLog.create({

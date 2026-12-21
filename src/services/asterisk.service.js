@@ -146,7 +146,12 @@ class AsteriskService {
       if (prisma && prisma.iSPService) {
         ispService = await prisma.iSPService.findFirst({
           where: { ispId, service: { code: 'ASTERISK' } },
-          include: { service: true }
+          include: {
+            service: true,
+            credentials: {
+              where: { isActive: true, isDeleted: false }
+            }
+          }
         });
         if (ispService && Array.isArray(ispService.credentials)) {
           const creds = {};
@@ -389,6 +394,8 @@ class AsteriskService {
       ari: {
         configured: true,
         connected: ariConnected,
+        host: this.#config.ariHost,
+        port: this.#config.ariPort,
         features: [
           'system_info',
           'endpoint_state',
@@ -403,6 +410,10 @@ class AsteriskService {
       ami: {
         configured: !!amiClient,
         connected: amiClient ? amiClient.connected : false,
+        host: this.#config.amiHost,
+        port: this.#config.amiPort,
+        authFailed: Boolean(amiClient?.authFailed),
+        error: amiClient?.lastError || (amiClient && !amiClient.connected ? `AMI unreachable or rejected on ${this.#config.amiHost}:${this.#config.amiPort}` : null),
         features: amiClient ? [
           'system_info',
           'events',
@@ -456,7 +467,7 @@ class AsteriskService {
         ariConnected = true;
         const info = infoRes.data;
         version = info.system?.version || 'Asterisk Unknown';
-        os = info.system?.os || 'Unknown';
+        os = info.system?.os || info.build?.os || 'Linux';
         startupTime = info.status?.startup_time || 'Unknown';
         reloadTime = info.status?.last_reload_time || 'Unknown';
         if (info.status?.startup_time) {
@@ -957,6 +968,110 @@ class AsteriskService {
     }
   }
 
+  async transferCall(channelId, targetExtension, context = 'internal') {
+    const channel = String(channelId || '').trim();
+    const exten = String(targetExtension || '').trim();
+    if (!channel || !exten) {
+      throw new Error('Channel and target extension are required for transfer');
+    }
+    const amiClient = getAmiClient(this.#ispId, this.#config);
+    if (amiClient && amiClient.connected) {
+      try {
+        const res = await amiClient.sendAction({
+          Action: 'Redirect',
+          Channel: channel,
+          Exten: exten,
+          Context: context,
+          Priority: 1
+        });
+        return { success: true, data: res, message: `Call on channel ${channel} transferred to ${exten}` };
+      } catch (err) {
+        // Fallback to ARI redirect below
+      }
+    }
+    return this.redirectCall(channel, exten);
+  }
+
+  async attendedTransfer(channelId, targetExtension) {
+    const amiClient = getAmiClient(this.#ispId, this.#config);
+    if (!amiClient || !amiClient.connected) {
+      return { success: false, supported: false, message: 'Attended transfer requires active AMI connection' };
+    }
+    try {
+      const res = await amiClient.sendAction({
+        Action: 'Atxfer',
+        Channel: channelId,
+        Exten: targetExtension,
+        Context: 'internal',
+        Priority: 1
+      });
+      return { success: true, data: res, message: 'Attended transfer initiated' };
+    } catch (err) {
+      return { success: false, error: err.message, message: 'Attended transfer failed' };
+    }
+  }
+
+  async parkCall(channelId, announceChannel = null, timeout = 45) {
+    const amiClient = getAmiClient(this.#ispId, this.#config);
+    if (!amiClient || !amiClient.connected) {
+      return { success: false, supported: false, message: 'Call parking requires active AMI connection' };
+    }
+    try {
+      const payload = { Action: 'Park', Channel: channelId, Timeout: timeout * 1000 };
+      if (announceChannel) payload.Channel2 = announceChannel;
+      const res = await amiClient.sendAction(payload);
+      return { success: true, data: res, message: 'Call parked successfully' };
+    } catch (err) {
+      return { success: false, error: err.message, message: 'Failed to park call' };
+    }
+  }
+
+  async unparkCall(slot, extension) {
+    const cleanSlot = String(slot || '').trim();
+    const cleanExt = String(extension || '').trim();
+    if (!cleanSlot || !cleanExt) {
+      throw new Error('Parking slot and destination extension are required');
+    }
+    return this.makeCall(cleanExt, cleanSlot);
+  }
+
+  async getCallParkStatus() {
+    const amiClient = getAmiClient(this.#ispId, this.#config);
+    if (!amiClient || !amiClient.connected) return { success: true, data: [] };
+    try {
+      const res = await amiClient.sendAction({ Action: 'ParkedCalls' }).catch(() => null);
+      return { success: true, data: Array.isArray(res?.events) ? res.events : [] };
+    } catch (err) {
+      return { success: false, error: err.message, data: [] };
+    }
+  }
+
+  async monitorCall(supervisorExtension, targetExtension, mode = 'listen') {
+    const validModes = ['listen', 'whisper', 'barge'];
+    const selectedMode = validModes.includes(mode) ? mode : 'listen';
+    const supExt = String(supervisorExtension || '').trim();
+    const tgtExt = String(targetExtension || '').trim();
+    if (!supExt || !tgtExt) {
+      throw new Error('Supervisor extension and target extension are required');
+    }
+    let spyFlags = 'q';
+    if (selectedMode === 'whisper') spyFlags = 'qw';
+    if (selectedMode === 'barge') spyFlags = 'qB';
+    const amiClient = getAmiClient(this.#ispId, this.#config);
+    if (!amiClient || !amiClient.connected) {
+      throw new Error('Call monitoring requires an active AMI connection');
+    }
+    const res = await amiClient.sendAction({
+      Action: 'Originate',
+      Channel: `PJSIP/${supExt}`,
+      Application: 'ChanSpy',
+      Data: `PJSIP/${tgtExt},${spyFlags}`,
+      CallerID: `Spy:${tgtExt} <${supExt}>`,
+      Async: 'true'
+    });
+    return { success: true, data: res, mode: selectedMode, message: `Supervisor ${supExt} monitoring ${tgtExt} (${selectedMode})` };
+  }
+
   async muteCall(channelId) {
     try {
       const encodedId = encodeURIComponent(channelId);
@@ -1177,6 +1292,43 @@ class AsteriskService {
       return { success: true, data: statusData };
     } catch (error) {
       return { success: false, error: this.#extractError(error) };
+    }
+  }
+
+  static async initializeAllListeners(prisma) {
+    try {
+      console.log('[ASTERISK] Initializing all listeners...');
+      const enabledISPs = await prisma.iSPService.findMany({
+        where: {
+          service: { code: 'ASTERISK' },
+          isActive: true,
+          isEnabled: true,
+          isDeleted: false
+        },
+        select: { ispId: true }
+      });
+
+      const AsteriskListenerService = require('./asterisk-listener.service');
+      const { getSipClientManager } = require('./sip-client.service');
+
+      for (const { ispId } of enabledISPs) {
+        try {
+          if (typeof AsteriskListenerService.startListener === 'function') {
+            await AsteriskListenerService.startListener(ispId, prisma);
+          } else if (typeof AsteriskListenerService.getInstance === 'function') {
+            await AsteriskListenerService.getInstance(ispId, prisma).start?.();
+          }
+          console.log(`[ASTERISK] Initialized listener for ISP ${ispId}`);
+        } catch (err) {
+          console.error(`[ASTERISK] Failed to start listener for ISP ${ispId}:`, err.message);
+        }
+      }
+
+      await getSipClientManager().initializeFromDb(prisma).catch((err) => {
+        console.error('[ASTERISK SIP] Auto-register failed:', err.message);
+      });
+    } catch (error) {
+      console.error('[ASTERISK] initializeAllListeners error:', error.message);
     }
   }
 }

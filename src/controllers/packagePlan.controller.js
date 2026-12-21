@@ -33,6 +33,14 @@ function formatMikrotikRateLimit(plan, upMbps, downMbps) {
   ].join(' ');
 }
 
+function extractPoolValue(val) {
+  if (!val) return null;
+  const str = String(val).trim();
+  if (!str || str.toLowerCase() === 'none' || str.toLowerCase() === 'null') return null;
+  const match = str.match(/^(?:.*?)\(([^)]+)\)$/);
+  return match ? match[1].trim() : str;
+}
+
 function normalizeVendorProfiles(plan) {
   const selectedNas = (plan.nasType || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
   const profiles = Array.isArray(plan.vendorProfiles) ? [...plan.vendorProfiles] : [];
@@ -60,11 +68,23 @@ async function generateRadiusAttributes(plan) {
 
   // 1. MikroTik logic (Standard attribute)
   if (nasList.includes('mikrotik')) {
-    replyAttrs.push({
-      attribute: 'Mikrotik-Rate-Limit',
-      op: ':=',
-      value: formatMikrotikRateLimit(plan, upMbps, downMbps)
-    });
+    replyAttrs.push(
+      {
+        attribute: 'Mikrotik-Rate-Limit',
+        op: ':=',
+        value: formatMikrotikRateLimit(plan, upMbps, downMbps)
+      },
+      {
+        attribute: 'Framed-Protocol',
+        op: ':=',
+        value: 'PPP'
+      },
+      {
+        attribute: 'Service-Type',
+        op: ':=',
+        value: 'Framed-User'
+      }
+    );
   }
 
   // 2. Generic / Multi-vendor Dynamic Profiles
@@ -131,7 +151,7 @@ async function enrichPackagePlans(prisma, plans) {
   const connectionTypeIds = [...new Set(list.map(plan => plan.connectionType).filter(Boolean))];
   const planIds = list.map(plan => plan.id);
 
-  const [connectionTypes, branchLinks, resellerLinks] = await Promise.all([
+  const [connectionTypes, branchLinks] = await Promise.all([
     connectionTypeIds.length
       ? prisma.ConnectionType.findMany({
         where: { id: { in: connectionTypeIds } },
@@ -140,11 +160,6 @@ async function enrichPackagePlans(prisma, plans) {
       : [],
     planIds.length
       ? prisma.PackagePlanBranch.findMany({
-        where: { packagePlanId: { in: planIds } }
-      })
-      : [],
-    planIds.length
-      ? prisma.packagePlanReseller.findMany({
         where: { packagePlanId: { in: planIds } }
       })
       : []
@@ -157,19 +172,10 @@ async function enrichPackagePlans(prisma, plans) {
       select: { id: true, name: true, code: true }
     })
     : [];
-  const resellerIds = [...new Set(resellerLinks.map(link => link.resellerId).filter(Boolean))];
-  const resellers = resellerIds.length
-    ? await prisma.reseller.findMany({
-      where: { id: { in: resellerIds }, isDeleted: false },
-      select: { id: true, name: true, code: true }
-    })
-    : [];
 
   const connectionTypeById = new Map(connectionTypes.map(type => [type.id, type]));
   const branchById = new Map(branches.map(branch => [branch.id, branch]));
-  const resellerById = new Map(resellers.map(reseller => [reseller.id, reseller]));
   const linksByPlanId = new Map();
-  const resellerLinksByPlanId = new Map();
 
   branchLinks.forEach(link => {
     if (!linksByPlanId.has(link.packagePlanId)) linksByPlanId.set(link.packagePlanId, []);
@@ -178,19 +184,11 @@ async function enrichPackagePlans(prisma, plans) {
       branch: branchById.get(link.branchId) || null
     });
   });
-  resellerLinks.forEach(link => {
-    if (!resellerLinksByPlanId.has(link.packagePlanId)) resellerLinksByPlanId.set(link.packagePlanId, []);
-    resellerLinksByPlanId.get(link.packagePlanId).push({
-      ...link,
-      reseller: resellerById.get(link.resellerId) || null
-    });
-  });
 
   const enriched = list.map(plan => ({
     ...plan,
     connectionTypeDetails: plan.connectionType ? connectionTypeById.get(plan.connectionType) || null : null,
-    branches: linksByPlanId.get(plan.id) || [],
-    resellers: resellerLinksByPlanId.get(plan.id) || []
+    branches: linksByPlanId.get(plan.id) || []
   }));
 
   return Array.isArray(plans) ? enriched : enriched[0];
@@ -204,10 +202,9 @@ async function createPackagePlan(req, res, next) {
       intUpload, firDownload, localUpload, localDownload, isPopular,
       description, deviceLimit, nasType, service, priority,
       packageType, allowRename, fupApply, fupLimitGb, fupPenaltyPlanId, isFupPackage,
-      onlyRenewal, applyFramedPool, framedPoolValue, customRadiusAttributes,
+      onlyRenewal, allowRenew, listOnOnlineGw, applyFramedPool, framedPoolValue, customRadiusAttributes,
       vendorProfiles, maxDiscountPercentage, maxDiscountCount, highPriority,
-      branchIds,
-      resellerIds
+      branchIds, upgradePlanIds, isActive
     } = req.body;
 
     const connectionTypeId = Number(connectionType);
@@ -239,13 +236,18 @@ async function createPackagePlan(req, res, next) {
       fupPenaltyPlanId: fupPenaltyPlanId !== undefined && fupPenaltyPlanId !== null && fupPenaltyPlanId !== '' ? Number(fupPenaltyPlanId) : null,
       isFupPackage: Boolean(isFupPackage),
       onlyRenewal: Boolean(onlyRenewal),
-      applyFramedPool: Boolean(applyFramedPool),
-      framedPoolValue: framedPoolValue || null,
+      allowRenew: allowRenew !== undefined ? Boolean(allowRenew) : true,
+      listOnOnlineGw: listOnOnlineGw !== undefined ? Boolean(listOnOnlineGw) : true,
+      applyFramedPool: applyFramedPool !== undefined ? Boolean(applyFramedPool) : Boolean(extractPoolValue(framedPoolValue)),
+      framedPoolValue: extractPoolValue(framedPoolValue),
       customRadiusAttributes: customRadiusAttributes || null,
       maxDiscountPercentage: maxDiscountPercentage !== undefined ? Number(maxDiscountPercentage) : 100,
       maxDiscountCount: maxDiscountCount !== undefined ? Number(maxDiscountCount) : 0,
       highPriority: Boolean(highPriority),
-      isActive: true,
+      upgradePlanIds: Array.isArray(upgradePlanIds)
+        ? [...new Set(upgradePlanIds.map(Number).filter(n => Number.isInteger(n) && n > 0))]
+        : null,
+      isActive: isActive !== undefined ? Boolean(isActive) : true,
       isp: req.ispId ? { connect: { id: req.ispId } } : undefined,
       isDeleted: false,
       updatedAt: new Date()
@@ -265,26 +267,11 @@ async function createPackagePlan(req, res, next) {
         skipDuplicates: true
       });
     }
-    if (Array.isArray(resellerIds) && resellerIds.length > 0) {
-      const validResellers = await req.prisma.reseller.findMany({
-        where: { id: { in: resellerIds.map(Number) }, ispId: Number(req.ispId), isDeleted: false },
-        select: { id: true }
-      });
-      if (validResellers.length !== new Set(resellerIds.map(Number)).size) {
-        await req.prisma.PackagePlan.update({ where: { id: plan.id }, data: { isDeleted: true } });
-        return res.status(400).json({ error: 'One or more reseller assignments are invalid' });
-      }
-      await req.prisma.packagePlanReseller.createMany({
-        data: validResellers.map(reseller => ({ packagePlanId: plan.id, resellerId: reseller.id })),
-        skipDuplicates: true
-      });
-    }
 
     // RADIUS sync
     try {
       const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
       if (client) {
-        await client.createRadgroupcheck({ groupname: planCode, attribute: 'Auth-Type', op: ':=', value: 'Accept' });
         const replyAttrs = await generateRadiusAttributes(plan);
         let firstReplyId = null;
         for (const attr of replyAttrs) {
@@ -304,23 +291,8 @@ async function createPackagePlan(req, res, next) {
 
 async function listPackagePlans(req, res, next) {
   try {
-    const scopedPlanLinks = req.user?.resellerId
-      ? await req.prisma.packagePlanReseller.findMany({
-        where: { resellerId: Number(req.user.resellerId) },
-        select: { packagePlanId: true }
-      })
-      : req.branchId
-        ? await req.prisma.PackagePlanBranch.findMany({
-          where: { branchId: Number(req.branchId) },
-          select: { packagePlanId: true }
-        })
-      : null;
     const list = await req.prisma.PackagePlan.findMany({
-      where: {
-        isDeleted: false,
-        ispId: req.ispId,
-        ...(scopedPlanLinks ? { id: { in: scopedPlanLinks.map(link => link.packagePlanId) } } : {})
-      },
+      where: { isDeleted: false, ispId: req.ispId },
       orderBy: { createdAt: 'desc' }
     });
     return res.json(await enrichPackagePlans(req.prisma, list));
@@ -330,25 +302,48 @@ async function listPackagePlans(req, res, next) {
 async function getPackagePlanById(req, res, next) {
   try {
     const id = Number(req.params.id);
-    if (req.user?.resellerId) {
-      const assignment = await req.prisma.packagePlanReseller.findFirst({
-        where: { packagePlanId: id, resellerId: Number(req.user.resellerId) },
-        select: { id: true }
-      });
-      if (!assignment) return res.status(404).json({ error: 'Plan not found' });
-    } else if (req.branchId) {
-      const assignment = await req.prisma.PackagePlanBranch.findFirst({
-        where: { packagePlanId: id, branchId: Number(req.branchId) },
-        select: { id: true }
-      });
-      if (!assignment) return res.status(404).json({ error: 'Plan not found' });
-    }
     const plan = await req.prisma.PackagePlan.findFirst({
       where: { id, ispId: req.ispId, isDeleted: false }
     });
     if (!plan) return res.status(404).json({ error: 'Plan not found' });
     return res.json(await enrichPackagePlans(req.prisma, plan));
   } catch (err) { return next(err); }
+}
+
+async function syncGroupReplyAttributes(client, oldGroupname, newGroupname, replyAttrs) {
+  const existingMap = new Map();
+  const oldReplies = await client.getRadgroupreplyByGroupname(oldGroupname).catch(() => []);
+  for (const r of (Array.isArray(oldReplies) ? oldReplies : [])) {
+    if (r?.id) existingMap.set(r.id, r);
+  }
+  if (newGroupname && newGroupname !== oldGroupname) {
+    const newReplies = await client.getRadgroupreplyByGroupname(newGroupname).catch(() => []);
+    for (const r of (Array.isArray(newReplies) ? newReplies : [])) {
+      if (r?.id) existingMap.set(r.id, r);
+    }
+  }
+
+  const existingList = Array.from(existingMap.values()).sort((a, b) => Number(a.id) - Number(b.id));
+  let firstId = null;
+
+  for (let i = 0; i < replyAttrs.length; i++) {
+    const attr = replyAttrs[i];
+    const payload = { groupname: newGroupname, ...attr };
+    if (i < existingList.length) {
+      const target = existingList[i];
+      await client.updateRadgroupreply(target.id, payload);
+      if (!firstId) firstId = target.id;
+    } else {
+      const result = await client.createRadgroupreply(payload);
+      if (!firstId) firstId = result.id;
+    }
+  }
+
+  for (let i = replyAttrs.length; i < existingList.length; i++) {
+    await client.deleteRadgroupreply(existingList[i].id).catch(() => {});
+  }
+
+  return firstId;
 }
 
 async function updatePackagePlan(req, res, next) {
@@ -364,22 +359,35 @@ async function updatePackagePlan(req, res, next) {
       'isPopular', 'description', 'deviceLimit', 'isActive',
       'nasType', 'service', 'priority', 'vendorProfiles',
       'packageType', 'allowRename', 'fupApply', 'fupLimitGb', 'fupPenaltyPlanId',
-      'isFupPackage', 'onlyRenewal', 'applyFramedPool',
+      'isFupPackage', 'onlyRenewal', 'allowRenew', 'listOnOnlineGw', 'applyFramedPool',
       'framedPoolValue', 'customRadiusAttributes',
       'maxDiscountPercentage', 'maxDiscountCount', 'highPriority'
     ];
+
+    if (req.body.upgradePlanIds !== undefined) {
+      data.upgradePlanIds = Array.isArray(req.body.upgradePlanIds)
+        ? [...new Set(req.body.upgradePlanIds.map(Number).filter(n => Number.isInteger(n) && n > 0 && n !== id))]
+        : null;
+    }
 
     fields.forEach(f => {
       if (req.body[f] !== undefined) {
         if (['downSpeed', 'upSpeed', 'intUpload', 'firDownload', 'localUpload', 'localDownload', 'dataLimit', 'fupLimitGb', 'fupPenaltyPlanId', 'maxDiscountPercentage', 'maxDiscountCount'].includes(f)) {
           data[f] = req.body[f] === null ? null : Number(req.body[f]);
-        } else if (['isPopular', 'isActive', 'allowRename', 'fupApply', 'isFupPackage', 'onlyRenewal', 'applyFramedPool', 'highPriority'].includes(f)) {
+        } else if (['isPopular', 'isActive', 'allowRename', 'fupApply', 'isFupPackage', 'onlyRenewal', 'allowRenew', 'listOnOnlineGw', 'applyFramedPool', 'highPriority'].includes(f)) {
           data[f] = Boolean(req.body[f]);
         } else {
           data[f] = req.body[f];
         }
       }
     });
+
+    if (data.framedPoolValue !== undefined) {
+      data.framedPoolValue = extractPoolValue(data.framedPoolValue);
+      if (data.applyFramedPool === undefined && data.framedPoolValue) {
+        data.applyFramedPool = true;
+      }
+    }
 
     if (req.body.connectionType !== undefined) {
       if (!req.body.connectionType) return res.status(400).json({ error: 'connectionType is required' });
@@ -401,44 +409,13 @@ async function updatePackagePlan(req, res, next) {
         });
       }
     }
-    if (Array.isArray(req.body.resellerIds)) {
-      const requestedIds = [...new Set(req.body.resellerIds.map(Number))];
-      const validResellers = requestedIds.length ? await req.prisma.reseller.findMany({
-        where: { id: { in: requestedIds }, ispId: Number(req.ispId), isDeleted: false },
-        select: { id: true }
-      }) : [];
-      if (validResellers.length !== requestedIds.length) {
-        return res.status(400).json({ error: 'One or more reseller assignments are invalid' });
-      }
-      await req.prisma.packagePlanReseller.deleteMany({ where: { packagePlanId: id } });
-      if (validResellers.length) {
-        await req.prisma.packagePlanReseller.createMany({
-          data: validResellers.map(reseller => ({ packagePlanId: id, resellerId: reseller.id })),
-          skipDuplicates: true
-        });
-      }
-    }
 
     try {
       const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
       if (client) {
-        const existingReplies = await client.getRadgroupreplyByGroupname(existing.planCode);
-        for (const r of existingReplies) await client.deleteRadgroupreply(r.id);
-
         const replyAttrs = await generateRadiusAttributes(updated);
-        let firstId = null;
-        for (const attr of replyAttrs) {
-          const result = await client.createRadgroupreply({ groupname: updated.planCode, ...attr });
-          if (!firstId) firstId = result.id;
-        }
+        const firstId = await syncGroupReplyAttributes(client, existing.planCode, updated.planCode, replyAttrs);
         if (firstId) await req.prisma.PackagePlan.update({ where: { id }, data: { radgroupreplyId: firstId } });
-
-        if (updated.planCode !== existing.planCode) {
-          const checks = await client.getRadgroupcheck();
-          const check = checks.find(c => c.groupname === existing.planCode && c.attribute === 'Auth-Type');
-          if (check) await client.updateRadgroupcheck(check.id, { groupname: updated.planCode, attribute: 'Auth-Type', op: ':=', value: 'Accept' });
-          else await client.createRadgroupcheck({ groupname: updated.planCode, attribute: 'Auth-Type', op: ':=', value: 'Accept' });
-        }
       }
     } catch (err) { console.error("Radius update failed:", err); }
 
@@ -476,23 +453,8 @@ async function resyncPackagePlan(req, res, next) {
     let createdRadius = 0;
 
     for (const local of localList) {
-      // Refresh logic as recommended in plan
-      const existingReplies = await client.getRadgroupreplyByGroupname(local.planCode);
-      for (const r of existingReplies) await client.deleteRadgroupreply(r.id);
-
-      // Re-create Auth check
-      const checks = await client.getRadgroupcheck();
-      const hasCheck = checks.some(c => c.groupname === local.planCode && c.attribute === 'Auth-Type');
-      if (!hasCheck) {
-        await client.createRadgroupcheck({ groupname: local.planCode, attribute: 'Auth-Type', op: ':=', value: 'Accept' });
-      }
-
       const replyAttrs = await generateRadiusAttributes(local);
-      let firstId = null;
-      for (const attr of replyAttrs) {
-        const result = await client.createRadgroupreply({ groupname: local.planCode, ...attr });
-        if (!firstId) firstId = result.id;
-      }
+      const firstId = await syncGroupReplyAttributes(client, local.planCode, local.planCode, replyAttrs);
       if (firstId) await req.prisma.PackagePlan.update({ where: { id: local.id }, data: { radgroupreplyId: firstId } });
       createdRadius++;
     }

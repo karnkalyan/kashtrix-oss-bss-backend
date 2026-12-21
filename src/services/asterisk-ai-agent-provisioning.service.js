@@ -32,7 +32,7 @@ class AsteriskAiAgentProvisioningService {
   isConfigured() {
     if (!this.#config || !this.#config.enabled) return false;
     const mode = this.#config.provisioningMode || this.#config.mode;
-    return ['local', 'ssh', 'local_file', 'ssh_file'].includes(mode);
+    return ['local', 'ssh', 'ami', 'ari', 'ami_ari', 'local_file', 'ssh_file'].includes(mode);
   }
 
   getAdapter() {

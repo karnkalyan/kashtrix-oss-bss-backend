@@ -217,7 +217,60 @@ async function sendMessage(req, res, next) {
             });
         }
 
-        res.status(201).json(messages[0]);
+        const roleName = String(req.user?.role?.name || req.user?.role || '').toLowerCase();
+        const isCustomerSender = Boolean(req.user?.customerId) || roleName.includes('customer');
+        let aiReplyMessage = null;
+        let aiMeta = null;
+
+        if (isCustomerSender) {
+            try {
+                const omnichannel = require('../services/kashtrix-ai-omnichannel.service');
+                const aiOutcome = await omnichannel.handleIncomingMessage({
+                    ispId,
+                    channel: 'PORTAL',
+                    senderKey: `portal_u${senderId}`,
+                    senderName: req.user?.name || '',
+                    phone: req.user?.phone || '',
+                    email: req.user?.email || '',
+                    customerId: req.user?.customerId || null,
+                    portalUserId: senderId,
+                    text: content,
+                    bypassGreetingMenu: false
+                });
+                if (aiOutcome?.handled && aiOutcome.reply) {
+                    const aiResponderId = receiverIds[0] || senderId;
+                    aiReplyMessage = await req.prisma.message.create({
+                        data: {
+                            ispId,
+                            branchId,
+                            senderId: aiResponderId,
+                            receiverId: senderId,
+                            content: `🤖 **Kashtrix AI**\n${aiOutcome.reply}`,
+                            updatedAt: new Date()
+                        },
+                        include: {
+                            sender: { select: { id: true, name: true, role: true } },
+                            receiver: { select: { id: true, name: true, role: true } }
+                        }
+                    });
+                    aiMeta = {
+                        selectedUsername: aiOutcome.selectedUsername || null,
+                        accounts: aiOutcome.accounts || [],
+                        ticketNumber: aiOutcome.ticketNumber || null,
+                        escalated: Boolean(aiOutcome.escalated),
+                        expiresInMs: aiOutcome.expiresInMs || null
+                    };
+                    if (wsManager) {
+                        wsManager.sendToUser(senderId, 'chat.message', aiReplyMessage);
+                        wsManager.sendToUser(aiResponderId, 'chat.message', aiReplyMessage);
+                    }
+                }
+            } catch (aiErr) {
+                console.error('[Portal Kashtrix AI Reply Error]:', aiErr.message);
+            }
+        }
+
+        res.status(201).json({ ...messages[0], aiReply: aiReplyMessage, aiMeta });
     } catch (err) {
         next(err);
     }

@@ -956,6 +956,92 @@ const READ_ONLY_TOOLS = [
         status: { type: 'string', description: 'Filter by status (pending, approved, rejected)' }
       }
     }
+  },
+  {
+    name: 'list_managed_devices',
+    description: 'List managed network devices (MikroTik, switches, routers, firewalls, ESXi) (Read-Only)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        page: { type: 'number' },
+        limit: { type: 'number' },
+        deviceType: { type: 'string', description: 'Filter by device type (mikrotik, huawei-olt, cisco, etc.)' }
+      }
+    }
+  },
+  {
+    name: 'get_managed_device_details',
+    description: 'Get details of a managed network device by ID (Read-Only)',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'number', description: 'Managed device ID' } },
+      required: ['id']
+    }
+  },
+  {
+    name: 'list_resellers',
+    description: 'List resellers and their wallet/contact details (Read-Only)',
+    inputSchema: { type: 'object', properties: { ispId: { type: 'number' } } }
+  },
+  {
+    name: 'list_warehouses',
+    description: 'List inventory warehouses (Read-Only)',
+    inputSchema: { type: 'object', properties: { ispId: { type: 'number' } } }
+  },
+  {
+    name: 'list_stock_requisitions',
+    description: 'List stock requisitions across warehouses and branches (Read-Only)',
+    inputSchema: { type: 'object', properties: { status: { type: 'string' }, limit: { type: 'number' } } }
+  },
+  {
+    name: 'list_departments',
+    description: 'List company departments (Read-Only)',
+    inputSchema: { type: 'object', properties: { ispId: { type: 'number' } } }
+  },
+  {
+    name: 'list_memberships',
+    description: 'List customer membership tiers (Read-Only)',
+    inputSchema: { type: 'object', properties: { ispId: { type: 'number' } } }
+  },
+  {
+    name: 'list_vendors',
+    description: 'List hardware and service vendors (Read-Only)',
+    inputSchema: { type: 'object', properties: { ispId: { type: 'number' } } }
+  },
+  {
+    name: 'list_sms_gateway_devices',
+    description: 'List paired Android Kashtrix SMS Gateway devices and SIM slots (Read-Only)',
+    inputSchema: { type: 'object', properties: { ispId: { type: 'number' } } }
+  },
+  {
+    name: 'list_sms_gateway_messages',
+    description: 'List SMS Gateway message queue and delivery statuses (Read-Only)',
+    inputSchema: { type: 'object', properties: { status: { type: 'string' }, limit: { type: 'number' } } }
+  },
+  {
+    name: 'list_whatsapp_conversations',
+    description: 'List recent WhatsApp customer conversations (Read-Only)',
+    inputSchema: { type: 'object', properties: { limit: { type: 'number' } } }
+  },
+  {
+    name: 'list_ai_agents',
+    description: 'List AI Workforce agents and their roles/status (Read-Only)',
+    inputSchema: { type: 'object', properties: { ispId: { type: 'number' } } }
+  },
+  {
+    name: 'list_ai_agent_approvals',
+    description: 'List AI agent approval requests (Read-Only)',
+    inputSchema: { type: 'object', properties: { status: { type: 'string' }, limit: { type: 'number' } } }
+  },
+  {
+    name: 'list_system_logs',
+    description: 'List recent system service logs (Read-Only)',
+    inputSchema: { type: 'object', properties: { serviceCode: { type: 'string' }, limit: { type: 'number' } } }
+  },
+  {
+    name: 'list_oauth_clients',
+    description: 'List registered Kashtrix Global OAuth 2.0 client applications (Read-Only)',
+    inputSchema: { type: 'object', properties: { ispId: { type: 'number' } } }
   }
 ];
 
@@ -1790,6 +1876,138 @@ async function handleToolCall(name, args = {}) {
       if (args.status) where.status = args.status;
       const requests = await branchReqModel.findMany({ where, orderBy: { id: 'desc' } });
       return formatToolResult({ total: requests.length, requests });
+    }
+
+    case 'list_managed_devices': {
+      const where = { isDeleted: false, ...(args.deviceType ? { deviceType: String(args.deviceType) } : {}) };
+      const [items, total] = await Promise.all([
+        prisma.managedDevice.findMany({
+          where, skip, take: limit, orderBy: { id: 'desc' },
+          select: { id: true, uuid: true, name: true, deviceType: true, vendor: true, model: true, status: true, site: true, branchId: true, lastSeenAt: true }
+        }),
+        prisma.managedDevice.count({ where })
+      ]);
+      return formatToolResult({ total, page, limit, devices: items });
+    }
+
+    case 'get_managed_device_details': {
+      const device = await prisma.managedDevice.findFirst({
+        where: { id: Number(args.id), isDeleted: false },
+        select: { id: true, uuid: true, name: true, deviceType: true, vendor: true, model: true, status: true, statusMessage: true, site: true, branchId: true, lastSeenAt: true, createdAt: true }
+      });
+      if (!device) return formatToolResult('Managed device not found', true);
+      return formatToolResult(device);
+    }
+
+    case 'list_resellers': {
+      const resellers = await prisma.reseller.findMany({
+        where: { isDeleted: false, ...(args.ispId ? { ispId: Number(args.ispId) } : {}) },
+        orderBy: { name: 'asc' },
+        select: { id: true, name: true, code: true, email: true, phoneNumber: true, city: true, isActive: true }
+      });
+      return formatToolResult({ total: resellers.length, resellers });
+    }
+
+    case 'list_warehouses': {
+      const warehouses = await prisma.warehouse.findMany({
+        where: { isDeleted: false, ...(args.ispId ? { ispId: Number(args.ispId) } : {}) },
+        orderBy: { name: 'asc' }
+      });
+      return formatToolResult({ total: warehouses.length, warehouses });
+    }
+
+    case 'list_stock_requisitions': {
+      const requisitions = await prisma.stockRequisition.findMany({
+        where: args.status ? { status: String(args.status) } : {},
+        take: limit,
+        orderBy: { id: 'desc' },
+        include: { items: true }
+      });
+      return formatToolResult({ total: requisitions.length, requisitions });
+    }
+
+    case 'list_departments': {
+      const departments = await prisma.department.findMany({
+        where: { isDeleted: false, ...(args.ispId ? { ispId: Number(args.ispId) } : {}) },
+        orderBy: { name: 'asc' }
+      });
+      return formatToolResult({ total: departments.length, departments });
+    }
+
+    case 'list_memberships': {
+      const memberships = await prisma.membership.findMany({
+        where: { isDeleted: false, ...(args.ispId ? { ispId: Number(args.ispId) } : {}) },
+        orderBy: { id: 'asc' }
+      });
+      return formatToolResult({ total: memberships.length, memberships });
+    }
+
+    case 'list_vendors': {
+      const vendors = await prisma.vendor.findMany({
+        where: { isDeleted: false, ...(args.ispId ? { ispId: Number(args.ispId) } : {}) },
+        orderBy: { name: 'asc' }
+      });
+      return formatToolResult({ total: vendors.length, vendors });
+    }
+
+    case 'list_sms_gateway_devices': {
+      const devices = await prisma.smsGatewayDevice.findMany({
+        where: { revokedAt: null, ...(args.ispId ? { ispId: Number(args.ispId) } : {}) },
+        include: { sims: true },
+        orderBy: { createdAt: 'desc' }
+      });
+      return formatToolResult({ total: devices.length, devices });
+    }
+
+    case 'list_sms_gateway_messages': {
+      const messages = await prisma.smsGatewayMessage.findMany({
+        where: args.status ? { status: String(args.status).toUpperCase() } : {},
+        take: limit,
+        orderBy: { createdAt: 'desc' }
+      });
+      return formatToolResult({ total: messages.length, messages });
+    }
+
+    case 'list_whatsapp_conversations': {
+      const conversations = await prisma.whatsAppConversation.findMany({
+        take: limit,
+        orderBy: { lastMessageAt: 'desc' }
+      });
+      return formatToolResult({ total: conversations.length, conversations });
+    }
+
+    case 'list_ai_agents': {
+      const agents = await prisma.aiAgent.findMany({
+        where: args.ispId ? { ispId: Number(args.ispId) } : {},
+        orderBy: { id: 'asc' },
+        select: { id: true, name: true, slug: true, role: true, department: true, status: true }
+      });
+      return formatToolResult({ total: agents.length, agents });
+    }
+
+    case 'list_ai_agent_approvals': {
+      const approvals = await prisma.aiAgentApproval.findMany({
+        where: args.status ? { status: String(args.status).toUpperCase() } : {},
+        take: limit,
+        orderBy: { createdAt: 'desc' }
+      });
+      return formatToolResult({ total: approvals.length, approvals });
+    }
+
+    case 'list_system_logs': {
+      const logs = await prisma.serviceLog.findMany({
+        where: args.serviceCode ? { serviceCode: String(args.serviceCode) } : {},
+        take: limit,
+        orderBy: { createdAt: 'desc' }
+      });
+      return formatToolResult({ total: logs.length, logs });
+    }
+
+    case 'list_oauth_clients': {
+      const clients = await prisma.$queryRawUnsafe(
+        `SELECT id, client_id, name, description, redirect_uris, scopes, is_active, created_at FROM oauth_clients ORDER BY id DESC`
+      ).catch(() => []);
+      return formatToolResult({ total: clients.length, clients });
     }
 
     default:

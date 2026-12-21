@@ -134,10 +134,16 @@ class NepurixClient {
   // prefer Error/Errors/message field, fallback to Message only if status is not 2xx
   static #pickApiError(data, status = 200) {
     if (!data) return null;
+    const pick = (v) => {
+      if (Array.isArray(v)) return v.length ? v.map(x => (typeof x === 'string' ? x : JSON.stringify(x))).join(', ') : null;
+      if (v && typeof v === 'object') return JSON.stringify(v);
+      const s = v == null ? '' : String(v).trim();
+      return s || null;
+    };
     if (status >= 200 && status < 300) {
-      return data?.Error ?? data?.Errors ?? null;
+      return pick(data?.Error) ?? pick(data?.Errors) ?? null;
     }
-    return data?.Error ?? data?.Errors ?? data?.message ?? data?.Message ?? null;
+    return pick(data?.Error) ?? pick(data?.Errors) ?? pick(data?.message) ?? pick(data?.Message) ?? null;
   }
 
   // Try to login on token endpoint
@@ -285,7 +291,15 @@ class NepurixClient {
 
       const apiErr = NepurixClient.#pickApiError(res.data, res.status);
       if (res.status >= 200 && res.status < 300 && !apiErr) {
-        console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Data: ${JSON.stringify(res.data)}`);
+        const isBulkItemList = method === 'GET' && urlPath === '/api/v1/item';
+        if (isBulkItemList) {
+          const itemCount = Array.isArray(res.data?.Data) ? res.data.Data.length : (Array.isArray(res.data) ? res.data.length : 0);
+          console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Items: ${itemCount}`);
+        } else {
+          const rawJson = JSON.stringify(res.data);
+          const preview = rawJson.length > 2000 ? `${rawJson.slice(0, 2000)}... [truncated ${rawJson.length} chars]` : rawJson;
+          console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Data: ${preview}`);
+        }
         
         await prisma.serviceLog.create({
           data: {
@@ -296,7 +310,9 @@ class NepurixClient {
             message: `Status: ${res.status}`,
             data: {
               request: { data },
-              response: res.data
+              response: isBulkItemList
+                ? { cachedSummary: true, count: Array.isArray(res.data?.Data) ? res.data.Data.length : 0 }
+                : res.data
             }
           }
         }).catch(e => console.error('Failed to save service log', e));
@@ -365,6 +381,10 @@ class NepurixClient {
   #normalizeResult(res, fallback = null) {
     if (res == null) return fallback;
     if (res && typeof res === 'object' && res.Error) return res;
+    if (res && typeof res === 'object' && res.Success === false) {
+      const errMsg = res.Message || (Array.isArray(res.Errors) ? res.Errors.join(', ') : '') || 'Nepurix API returned Success=false';
+      return { ...res, Error: errMsg };
+    }
     return res?.Data ?? res;
   }
 
@@ -427,8 +447,27 @@ class NepurixClient {
       const res = await this.#apiRequest(`/api/v1/customer?id=${id}`, 'GET');
       return this.#normalizeResult(res);
     },
-    update: async (id, payload) => {
-      const res = await this.#apiRequest(`/api/v1/customer?id=${id}`, 'PUT', payload);
+    update: async (idOrQuery, payload, method = 'POST') => {
+      const m = String(method || 'POST').toUpperCase();
+      if (idOrQuery && typeof idOrQuery === 'object') {
+        const uname = String(idOrQuery.username || '').trim();
+        const cid = idOrQuery.id != null ? String(idOrQuery.id).trim() : '';
+        if (uname) {
+          try {
+            const res = await this.#apiRequest(`/api/v1/customer?username=${encodeURIComponent(uname)}`, m, payload);
+            const norm = this.#normalizeResult(res);
+            if (!norm?.Error) return norm;
+          } catch (err) {
+            if (!cid) throw err;
+          }
+        }
+        if (cid) {
+          const res = await this.#apiRequest(`/api/v1/customer?id=${encodeURIComponent(cid)}`, m, payload);
+          return this.#normalizeResult(res);
+        }
+        throw new Error('Customer username or id is required');
+      }
+      const res = await this.#apiRequest(`/api/v1/customer?id=${encodeURIComponent(idOrQuery)}`, m, payload);
       return this.#normalizeResult(res);
     },
     delete: async (id) => {
@@ -514,8 +553,11 @@ class NepurixClient {
   };
 
   fintag = {
-    list: async (category) => {
-      const res = await this.#apiRequest(`/api/v1/fintag?category=${category}`, 'GET');
+    list: async (category = '') => {
+      const path = category
+        ? `/api/v1/fintag?category=${encodeURIComponent(String(category))}`
+        : '/api/v1/fintag';
+      const res = await this.#apiRequest(path, 'GET');
       return this.#normalizeResult(res, []);
     },
   };
@@ -538,6 +580,11 @@ class NepurixClient {
       return this.#normalizeResult(res);
     },
   };
+
+  async requestRaw(method = 'PUT', path = '/api/v1/sales-invoices', payload = null) {
+    const cleanPath = String(path || '').startsWith('/') ? String(path) : `/${String(path || '')}`;
+    return this.#apiRequest(cleanPath, String(method || 'PUT').toUpperCase(), payload);
+  }
 }
 
 module.exports = { NepurixClient };

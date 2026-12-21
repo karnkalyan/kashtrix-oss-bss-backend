@@ -274,6 +274,36 @@ const DEFAULT_TEMPLATES = [
     eventKey: 'customer_new_connection',
     name: 'New Connection SMS',
     body: 'Dear {customerName}, your new connection is created. Customer ID: {customerUniqueId}. {ispName}'
+  },
+  {
+    channel: 'WHATSAPP',
+    eventKey: 'recharge_success',
+    name: 'Recharge / Renew WhatsApp',
+    body: 'Hello {customerName}, your {packageName} recharge of NPR {amount} is successful at {ispName}. Valid until: {expiryDate}. Thank you!'
+  },
+  {
+    channel: 'WHATSAPP',
+    eventKey: 'on_renew',
+    name: 'Package Renewal WhatsApp',
+    body: 'Hello {customerName}, your {packageName} subscription has been renewed successfully at {ispName}. Valid until: {expiryDate}.'
+  },
+  {
+    channel: 'WHATSAPP',
+    eventKey: 'customer_new_connection',
+    name: 'New Connection WhatsApp',
+    body: 'Welcome to {ispName}, {customerName}! Your internet account ({customerUniqueId}) is active. Package: {packageName}. Valid until: {planEnd}.'
+  },
+  {
+    channel: 'WHATSAPP',
+    eventKey: 'subscription_expiring',
+    name: 'Subscription Expiry WhatsApp',
+    body: 'Reminder from {ispName}: Dear {customerName}, your {packageName} subscription expires on {expiryDate}. Please renew on time to stay connected.'
+  },
+  {
+    channel: 'WHATSAPP',
+    eventKey: 'ticket_creation',
+    name: 'Support Ticket WhatsApp',
+    body: 'Hello {firstName}, support ticket {ticketNumber} has been logged for "{title}". Our team at {ispName} is working on it.'
   }
 ];
 

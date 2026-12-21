@@ -117,8 +117,69 @@ async function collectAgentContext({ prisma, ispId, agent, message, currentMessa
     if (records.invoice) performed.push('getInvoice');
   }
 
-  if (ticketId || (agent.slug === 'support' && genericId)) {
-    records.ticket = await safeQuery(() => prisma.ticket.findFirst({ where: { id: Number(ticketId || genericId), ispId } }));
+  const ticketNumberMatch = String(currentText || '').match(/\b(TKT-[A-Z0-9-]+)\b/i)?.[1]
+    || String(text || '').match(/\b(TKT-[A-Z0-9-]+)\b/i)?.[1]
+    || null;
+  const ticketSelect = {
+    id: true,
+    ticketNumber: true,
+    title: true,
+    description: true,
+    status: true,
+    priority: true,
+    category: true,
+    customerId: true,
+    updatedAt: true,
+    createdAt: true,
+    comments: {
+      orderBy: { createdAt: 'desc' },
+      take: 15,
+      select: {
+        id: true,
+        content: true,
+        isInternal: true,
+        createdAt: true,
+        user: { select: { id: true, name: true, email: true } }
+      }
+    }
+  };
+  const annotateTicket = (tkt) => {
+    if (!tkt) return null;
+    const comments = (tkt.comments || []).map(c => {
+      const isAi = /^\[NOC AI\b/i.test(String(c.content || '')) || /AI Agent\]/i.test(String(c.content || ''));
+      return {
+        id: c.id,
+        authorName: c.user?.name || c.user?.email || 'User',
+        isAiGenerated: isAi,
+        isHuman: !isAi,
+        isInternal: Boolean(c.isInternal),
+        content: c.content,
+        createdAt: c.createdAt
+      };
+    });
+    const humanComments = comments.filter(c => c.isHuman);
+    const aiComments = comments.filter(c => c.isAiGenerated);
+    return {
+      ...tkt,
+      comments,
+      humanComments,
+      latestHumanComment: humanComments[0] || null,
+      latestAiComment: aiComments[0] || null
+    };
+  };
+
+  if (ticketNumberMatch || ticketId || (agent.slug === 'support' && genericId)) {
+    const whereTicket = ticketNumberMatch
+      ? { ticketNumber: ticketNumberMatch.toUpperCase(), ispId, isDeleted: false }
+      : { id: Number(ticketId || genericId), ispId, isDeleted: false };
+    records.ticket = annotateTicket(await safeQuery(() => prisma.ticket.findFirst({ where: whereTicket, select: ticketSelect })));
+    if (records.ticket) performed.push('getTicket');
+  } else if (records.customer?.id && /\b(ticket|update|status|comment|complaint|issue)\b/i.test(currentText)) {
+    records.ticket = annotateTicket(await safeQuery(() => prisma.ticket.findFirst({
+      where: { ispId, customerId: records.customer.id, isDeleted: false },
+      orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
+      select: ticketSelect
+    })));
     if (records.ticket) performed.push('getTicket');
   }
 
@@ -177,6 +238,57 @@ async function collectAgentContext({ prisma, ispId, agent, message, currentMessa
   }
 
   if (asksIdentity(currentText) && records.user) performed.push('getSignedInUser');
+
+  // Always surface any previous pending / unresolved tickets, tasks & approvals so agents never drop pending work
+  const [pendingTicketsRaw, pendingTasksRaw, pendingApprovalsCount] = await Promise.all([
+    safeQuery(() => prisma.ticket.findMany({
+      where: {
+        ispId,
+        isDeleted: false,
+        status: { in: ['OPEN', 'IN_PROGRESS'] },
+        ...(records.customer?.id ? { customerId: records.customer.id } : {})
+      },
+      orderBy: [{ updatedAt: 'desc' }],
+      take: 5,
+      select: {
+        id: true,
+        ticketNumber: true,
+        title: true,
+        status: true,
+        priority: true,
+        updatedAt: true,
+        comments: {
+          orderBy: { createdAt: 'desc' },
+          take: 3,
+          select: { content: true, createdAt: true, user: { select: { name: true } } }
+        }
+      }
+    })),
+    safeQuery(() => prisma.aiAgentTask.findMany({
+      where: { ispId, status: { in: ['PENDING', 'IN_PROGRESS', 'ANALYZING', 'WAITING_INPUT'] } },
+      orderBy: [{ updatedAt: 'desc' }],
+      take: 5,
+      select: { id: true, title: true, taskType: true, status: true, priority: true, updatedAt: true }
+    })),
+    safeQuery(() => prisma.aiAgentApproval.count({ where: { ispId, status: 'PENDING' } }))
+  ]);
+
+  if ((pendingTicketsRaw?.length || 0) > 0 || (pendingTasksRaw?.length || 0) > 0 || (pendingApprovalsCount || 0) > 0) {
+    records.pendingWork = {
+      unresolvedTickets: (pendingTicketsRaw || []).map(t => ({
+        ticketNumber: t.ticketNumber,
+        title: t.title,
+        status: t.status,
+        priority: t.priority,
+        updatedAt: t.updatedAt,
+        latestComment: t.comments?.[0]
+          ? { author: t.comments[0].user?.name || 'User', content: String(t.comments[0].content || '').slice(0, 220), at: t.comments[0].createdAt }
+          : null
+      })),
+      pendingTasks: pendingTasksRaw || [],
+      pendingApprovalsCount: pendingApprovalsCount || 0
+    };
+  }
 
   return {
     kind: performed.length || asksIdentity(currentText) ? 'RECORDS' : 'CLARIFICATION',

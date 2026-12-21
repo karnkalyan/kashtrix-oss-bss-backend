@@ -36,7 +36,18 @@ const executeDeviceAction = async (req, res) => {
 
         // Execute based on parameter type
         let result;
-        if (typeof params === 'object' && !Array.isArray(params) && params !== null) {
+        if (action === 'autofind') {
+            const paramArray = Array.isArray(params)
+                ? params.map(Number).filter(n => !isNaN(n))
+                : [];
+            if (paramArray.length >= 3) {
+                result = await driver.autofind(paramArray[0], paramArray[1], paramArray[2]);
+            } else if (typeof driver.autofindall === 'function') {
+                result = await driver.autofindall(paramArray.length >= 2 ? paramArray[1] : null);
+            } else {
+                result = await driver.autofind(...paramArray);
+            }
+        } else if (typeof params === 'object' && !Array.isArray(params) && params !== null) {
             // Object parameter (most methods)
             result = await driver[action](params);
         } else if (Array.isArray(params)) {

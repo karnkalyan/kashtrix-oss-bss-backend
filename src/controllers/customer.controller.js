@@ -12,6 +12,53 @@ const { formatRadiusExpiration } = require('../utils/radiusExpiration');
 const getDriver = require('../drivers');
 const { syncOrderToAccounting } = require('../services/accountingInvoice.service');
 const { atPlanBoundary, getDeductibleRenewalBase } = require('../utils/dateHelper');
+const { syncCustomerRadius: radiusSync } = require('../utils/customerRadiusHelper');
+const { allocateNextBranchInvoiceNumber } = require('../utils/invoiceNumberHelper');
+
+async function releaseSoftDeletedConnectionUsername(prismaClient, username, excludeId = null) {
+  const deletedHolder = await prismaClient.connectionUser.findFirst({
+    where: {
+      username,
+      isDeleted: true,
+      ...(excludeId ? { id: { not: excludeId } } : {})
+    },
+    select: { id: true }
+  });
+  if (deletedHolder) {
+    await prismaClient.connectionUser.update({
+      where: { id: deletedHolder.id },
+      data: { username: `${username}__deleted_${deletedHolder.id}` }
+    }).catch(() => {});
+  }
+}
+
+function getPortalEmailCandidates(normalizedEmail) {
+  if (!normalizedEmail) return [];
+  const candidates = [normalizedEmail];
+  if (!normalizedEmail.includes('@')) {
+    candidates.push(`${normalizedEmail}@customer.local`);
+  } else if (normalizedEmail.endsWith('@customer.local')) {
+    candidates.push(normalizedEmail.replace(/@customer\.local$/i, ''));
+  }
+  return [...new Set(candidates)];
+}
+
+async function releaseSoftDeletedPortalEmail(prismaClient, email, excludeId = null) {
+  const deletedHolder = await prismaClient.user.findFirst({
+    where: {
+      email,
+      isDeleted: true,
+      ...(excludeId ? { id: { not: excludeId } } : {})
+    },
+    select: { id: true }
+  });
+  if (deletedHolder) {
+    await prismaClient.user.update({
+      where: { id: deletedHolder.id },
+      data: { email: `${email}__deleted_${deletedHolder.id}` }
+    }).catch(() => {});
+  }
+}
 
 function getSubscriptionRenewalBase(subscription, now = new Date()) {
   return getDeductibleRenewalBase(subscription, now);
@@ -192,8 +239,8 @@ async function findCustomerForAuthenticatedUser(prisma, req, extraInclude = {}) 
         include: {
           lead: true,
           isp: { select: { id: true, companyName: true } },
-          branch: { select: { id: true, name: true } },
-          subBranch: { select: { id: true, name: true } },
+          branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
           subscribedPkg: { include: { packagePlanDetails: true } },
           packagePrice: { include: { packagePlanDetails: true } },
           connectionUsers: { where: { isDeleted: false }, orderBy: { createdAt: 'desc' } },
@@ -258,8 +305,8 @@ async function findCustomerForAuthenticatedUser(prisma, req, extraInclude = {}) 
         include: {
           lead: true,
           isp: { select: { id: true, companyName: true } },
-          branch: { select: { id: true, name: true } },
-          subBranch: { select: { id: true, name: true } },
+          branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
           subscribedPkg: { include: { packagePlanDetails: true } },
           packagePrice: { include: { packagePlanDetails: true } },
           connectionUsers: { where: { isDeleted: false }, orderBy: { createdAt: 'desc' } },
@@ -440,8 +487,14 @@ async function getCustomerOwnedDeviceSerials(prisma, customer) {
   return { serials: Array.from(serials), tr069Devices: [] };
 }
 
+const _lastDeactivateCheckMap = new Map();
+
 async function deactivateExpiredCustomers(prisma, ispId) {
   if (!ispId) return 0;
+  const nowMs = Date.now();
+  const lastRun = _lastDeactivateCheckMap.get(Number(ispId)) || 0;
+  if (nowMs - lastRun < 60000) return 0;
+  _lastDeactivateCheckMap.set(Number(ispId), nowMs);
 
   const expired = await prisma.customerSubscription.findMany({
     where: {
@@ -751,70 +804,122 @@ function isValidPhoneNumber(phone) {
 /**
  * Save documents to database
  */
-async function saveCustomerDocuments(prisma, customerId, files, ispId) {
+async function saveCustomerDocuments(prisma, customerId, files, ispId, options = {}) {
+  const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+  await ensureFinanceSchemaOnce(prisma);
+
   const documents = [];
+  const rawTag = String(options.documentTag || '').trim();
+  const replaceDocumentId = options.replaceDocumentId ? Number(options.replaceDocumentId) : null;
+
+  const upsertStandardDoc = async (docType, file, defaultTag) => {
+    const docTag = rawTag || defaultTag;
+    return prisma.customerDocument.upsert({
+      where: {
+        customerId_documentType: {
+          customerId,
+          documentType: docType
+        }
+      },
+      update: {
+        documentTag: docTag,
+        fileName: file.originalname,
+        filePath: file.path,
+        mimeType: file.mimetype,
+        size: file.size,
+        uploadedAt: new Date(),
+        isDeleted: false,
+        verificationStatus: 'PENDING',
+        verifiedById: null,
+        verifiedAt: null,
+        rejectionReason: null,
+        ispId
+      },
+      create: {
+        customerId,
+        documentType: docType,
+        documentTag: docTag,
+        verificationStatus: 'PENDING',
+        fileName: file.originalname,
+        filePath: file.path,
+        mimeType: file.mimetype,
+        size: file.size,
+        ispId
+      }
+    });
+  };
 
   if (files) {
-    // Process ID Proof
+    // Re-upload replacing an existing (e.g. rejected) document directly
+    const anyFile =
+      files.idProof?.[0] ||
+      files.addressProof?.[0] ||
+      files.photo?.[0] ||
+      files.otherDocuments?.[0];
+
+    if (replaceDocumentId && !isNaN(replaceDocumentId) && anyFile) {
+      const existing = await prisma.customerDocument.findFirst({
+        where: { id: replaceDocumentId, customerId, ispId }
+      });
+      if (existing) {
+        const updated = await prisma.customerDocument.update({
+          where: { id: existing.id },
+          data: {
+            ...(rawTag ? { documentTag: rawTag } : {}),
+            fileName: anyFile.originalname,
+            filePath: anyFile.path,
+            mimeType: anyFile.mimetype,
+            size: anyFile.size,
+            uploadedAt: new Date(),
+            isDeleted: false,
+            verificationStatus: 'PENDING',
+            verifiedById: null,
+            verifiedAt: null,
+            rejectionReason: null
+          }
+        });
+        documents.push(updated);
+        return documents;
+      }
+    }
+
     if (files.idProof && files.idProof[0]) {
-      const doc = await prisma.customerDocument.create({
-        data: {
-          customerId: customerId,
-          documentType: 'idProof',
-          fileName: files.idProof[0].originalname,
-          filePath: files.idProof[0].path,
-          mimeType: files.idProof[0].mimetype,
-          size: files.idProof[0].size,
-          ispId: ispId
-        }
-      });
-      documents.push(doc);
+      documents.push(await upsertStandardDoc('idProof', files.idProof[0], 'ID Proof'));
     }
 
-    // Process Address Proof
     if (files.addressProof && files.addressProof[0]) {
-      const doc = await prisma.customerDocument.create({
-        data: {
-          customerId: customerId,
-          documentType: 'addressProof',
-          fileName: files.addressProof[0].originalname,
-          filePath: files.addressProof[0].path,
-          mimeType: files.addressProof[0].mimetype,
-          size: files.addressProof[0].size,
-          ispId: ispId
-        }
-      });
-      documents.push(doc);
+      documents.push(await upsertStandardDoc('addressProof', files.addressProof[0], 'Address Proof'));
     }
 
-    // Process Photo
     if (files.photo && files.photo[0]) {
-      const doc = await prisma.customerDocument.create({
-        data: {
-          customerId: customerId,
-          documentType: 'photo',
-          fileName: files.photo[0].originalname,
-          filePath: files.photo[0].path,
-          mimeType: files.photo[0].mimetype,
-          size: files.photo[0].size,
-          ispId: ispId
-        }
-      });
-      documents.push(doc);
+      documents.push(await upsertStandardDoc('photo', files.photo[0], 'Customer Photo'));
     }
 
-    // Process Other Documents
     if (files.otherDocuments) {
       for (const file of files.otherDocuments) {
+        const baseSlug = (rawTag || options.documentType || 'other')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '') || 'other';
+        let candidateType = rawTag ? `tag_${baseSlug}` : 'other';
+        const collision = await prisma.customerDocument.findFirst({
+          where: { customerId, documentType: candidateType },
+          select: { id: true }
+        });
+        if (collision) {
+          candidateType = `${candidateType}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        }
         const doc = await prisma.customerDocument.create({
           data: {
-            customerId: customerId,
-            documentType: 'other',
+            customerId,
+            documentType: candidateType,
+            documentTag: rawTag || 'Other Document',
+            verificationStatus: 'PENDING',
             fileName: file.originalname,
             filePath: file.path,
             mimeType: file.mimetype,
             size: file.size,
-            ispId: ispId
+            ispId
           }
         });
         documents.push(doc);
@@ -929,6 +1034,9 @@ async function createCustomer(req, res, next) {
     const effectiveBranchId = branchId || lead.branchId;
     const effectiveSubBranchId = subBranchId || lead.subBranchId;
 
+    const { getResellerBranchContext, getAllSubBranchIds } = require('../utils/branchHelper');
+    const resellerCtx = await getResellerBranchContext(prisma, effectiveSubBranchId || effectiveBranchId);
+
     const requirementRows = await prisma.iSPSettings.findMany({
       where: { ispId: req.ispId, key: { in: ['customerDocumentsRequired', 'customerDeviceRequired', 'fiberOnuRequired'] } }
     });
@@ -937,12 +1045,28 @@ async function createCustomer(req, res, next) {
     if (requirements.customerDocumentsRequired && uploadedFileCount === 0) {
       return res.status(400).json({ success: false, error: 'Customer documents are required by system settings.' });
     }
-    if (requirements.customerDeviceRequired && parsedDevices.length === 0) {
-      return res.status(400).json({ success: false, error: 'A customer device is required by system settings.' });
-    }
-    if (requirements.fiberOnuRequired && parsedServiceConnection.connectionType === 'fiber') {
-      const hasOnu = parsedDevices.some(device => ['ONU', 'ONT'].includes(String(device.deviceType || device.type || '').toUpperCase()) && String(device.serialNumber || device.ponSerial || '').trim());
-      if (!hasOnu) return res.status(400).json({ success: false, error: 'An ONU/ONT with a serial number is required for Fiber customers.' });
+    if (!resellerCtx.isReseller || resellerCtx.resellerRequireHardware) {
+      const hasOntItem = parsedDevices.some(device =>
+        ['ONU', 'ONT'].includes(String(device.deviceType || device.type || '').toUpperCase()) &&
+        (Boolean(device.inventoryItemId) || Boolean(String(device.serialNumber || device.ponSerial || '').trim()))
+      );
+      const hasDropWireItem = parsedDevices.some(device =>
+        String(device.deviceType || device.type || '').toUpperCase() === 'DROPWIRE' &&
+        (Boolean(device.inventoryItemId) || Boolean(String(device.accountingItemName || device.model || '').trim()))
+      );
+      if (!hasOntItem || !hasDropWireItem) {
+        return res.status(400).json({
+          success: false,
+          error: 'Both an ONT device and a Drop Wire item from inventory are compulsory when adding a customer.'
+        });
+      }
+      if (requirements.customerDeviceRequired && parsedDevices.length === 0) {
+        return res.status(400).json({ success: false, error: 'A customer device is required by system settings.' });
+      }
+      if (requirements.fiberOnuRequired && parsedServiceConnection.connectionType === 'fiber') {
+        const hasOnu = parsedDevices.some(device => ['ONU', 'ONT'].includes(String(device.deviceType || device.type || '').toUpperCase()) && String(device.serialNumber || device.ponSerial || '').trim());
+        if (!hasOnu) return res.status(400).json({ success: false, error: 'An ONU/ONT with a serial number is required for Fiber customers.' });
+      }
     }
 
     if (parsedServiceConnection.connectionType === 'infra_share') {
@@ -1004,7 +1128,10 @@ async function createCustomer(req, res, next) {
     // on this package instead of selecting a separate trial package.
     const subscribedPackage = await prisma.packagePrice.findFirst({
       where: { id: Number(selectedSubscribedPkgId), isActive: true, isDeleted: false, isTrial: false, ispId: req.ispId },
-      include: { oneTimeCharges: { where: { isDeleted: false } } },
+      include: {
+        packagePlanDetails: true,
+        oneTimeCharges: { where: { isDeleted: false } }
+      },
     });
     if (!subscribedPackage) {
       return res.status(400).json({ success: false, error: 'Invalid subscribed package selected' });
@@ -1026,8 +1153,9 @@ async function createCustomer(req, res, next) {
     // Data preparation
     const panCandidate = panNumber || (existingCustomerForLead?.panNo ? existingCustomerForLead.panNo : null);
     const finalPan = await generateUniquePAN(prisma, panCandidate);
-    const membership = membershipId
-      ? await prisma.membership.findFirst({ where: { id: Number(membershipId), ispId: req.ispId } })
+    const effectiveMembershipId = membershipId || lead.memberShipId || null;
+    const membership = effectiveMembershipId
+      ? await prisma.membership.findFirst({ where: { id: Number(effectiveMembershipId), ispId: req.ispId } })
       : null;
     const membershipCode = membership?.code || 'GEN';
 
@@ -1051,7 +1179,7 @@ async function createCustomer(req, res, next) {
       const customerPayload = {
         panNo: finalPan,
         idNumber: idNumber.trim(),
-        ...(membershipId ? { membership: { connect: { id: Number(membershipId) } } } : { membership: { disconnect: true } }),
+        ...(effectiveMembershipId ? { membership: { connect: { id: Number(effectiveMembershipId) } } } : {}),
         ...(effectiveBranchId ? { branch: { connect: { id: Number(effectiveBranchId) } } } : {}),
         ...(effectiveSubBranchId ? { subBranch: { connect: { id: Number(effectiveSubBranchId) } } } : {}),
         ...(targetTypeId ? { customerType: { connect: { id: targetTypeId } } } : {}),
@@ -1063,6 +1191,21 @@ async function createCustomer(req, res, next) {
         status: 'draft',
         onboardStatus: 'pending',
         isFree: parsedIsFree,
+        dropWireMeters: (() => {
+          if (req.body.dropWireMeters !== undefined && req.body.dropWireMeters !== '' && req.body.dropWireMeters !== null) {
+            const parsed = parseFloat(req.body.dropWireMeters);
+            return !isNaN(parsed) && parsed > 0 ? parsed : null;
+          }
+          const dwDevices = parsedDevices.filter(d => String(d.deviceType || d.type || '').toUpperCase() === 'DROPWIRE');
+          const dwSum = dwDevices.reduce((sum, d) => {
+            const q = Number(d.quantity || 0);
+            if (q > 1) return sum + q;
+            const m = String(d.accountingItemName || d.model || '').match(/(\d+(?:\.\d+)?)\s*(?:m|mtr|meter|meters)\b/i);
+            const fromName = m ? parseFloat(m[1]) : 0;
+            return sum + (fromName > 0 ? fromName : (q > 0 ? q : 0));
+          }, 0);
+          return dwSum > 0 ? dwSum : null;
+        })(),
         isDeleted: false,
         updatedAt: new Date()
       };
@@ -1070,7 +1213,10 @@ async function createCustomer(req, res, next) {
       if (existingCustomerForLead && existingCustomerForLead.isDeleted) {
         createdCustomer = await tx.customer.update({
           where: { id: existingCustomerForLead.id },
-          data: customerPayload
+          data: {
+            ...customerPayload,
+            ...(!effectiveMembershipId && existingCustomerForLead.membershipId ? { membership: { disconnect: true } } : {})
+          }
         });
       } else {
         createdCustomer = await tx.customer.create({
@@ -1096,9 +1242,20 @@ async function createCustomer(req, res, next) {
         });
       }
 
-      // Populate finalWirelessCredentials
-      finalWirelessCredentials.push(...parsedWirelessCredentials);
-      if (finalWirelessCredentials.length === 0 && autoGenRadius) {
+      // Populate finalWirelessCredentials (ignore blank rows; auto-generate if blank or autoGenRadius enabled)
+      const cleanedWireless = parsedWirelessCredentials
+        .map(cu => ({
+          username: String(cu?.username || '').trim(),
+          password: String(cu?.password || '').trim()
+        }))
+        .filter(cu => cu.username || cu.password)
+        .map(cu => ({
+          username: cu.username || customerUniqueId.toLowerCase(),
+          password: cu.password || generateSecurePassword(10)
+        }));
+
+      finalWirelessCredentials.push(...cleanedWireless);
+      if (finalWirelessCredentials.length === 0 && (autoGenRadius || parsedWirelessCredentials.length === 0)) {
         finalWirelessCredentials.push({
           username: customerUniqueId.toLowerCase(),
           password: generateSecurePassword(10)
@@ -1203,54 +1360,75 @@ async function createCustomer(req, res, next) {
       if (parsedDevices.length > 0) {
         for (const device of parsedDevices) {
           try {
-            // Check if serial or MAC already exists
-            const existing = await tx.customerDevice.findFirst({
-              where: {
-                OR: [
-                  { serialNumber: device.serialNumber },
-                  { macAddress: device.macAddress },
-                ].filter(cond => cond.serialNumber || cond.macAddress)
-              },
-              include: { customer: true }
-            });
+            const deviceTypeNormalized = String(device.deviceType || device.type || 'ONT').trim() || 'ONT';
+            const isDropWire = deviceTypeNormalized.toUpperCase() === 'DROPWIRE';
+            const rawSerial = String(device.serialNumber || '').trim();
+            const normalizedSerial = (!isDropWire && rawSerial) ? rawSerial : null;
+            const normalizedMac = String(device.macAddress || '').trim().toUpperCase() || null;
+            const normalizedPonSerial = (!isDropWire && (String(device.ponSerial || '').trim() || normalizedSerial)) || null;
+            const normalizedBrand = String(device.brand || '').trim() || null;
+            const normalizedModel = String(device.model || '').trim() || null;
+            const normalizedAccountingName = String(device.accountingItemName || '').trim() || null;
+            const deviceQty = device.quantity !== undefined && device.quantity !== null && Number(device.quantity) > 0
+              ? Number(device.quantity)
+              : 1;
 
+            // Check if serial or MAC already exists (only when non-null)
+            const uniqueChecks = [];
+            if (normalizedSerial) uniqueChecks.push({ serialNumber: normalizedSerial });
+            if (normalizedMac) uniqueChecks.push({ macAddress: normalizedMac });
+
+            const existing = uniqueChecks.length > 0
+              ? await tx.customerDevice.findFirst({
+                  where: { OR: uniqueChecks },
+                  include: { customer: true }
+                })
+              : null;
+
+            let savedCustomerDevice = null;
             if (existing) {
               if (existing.customerId === createdCustomer.id || existing.customer?.isDeleted) {
                 // Update / reassign this device record to the customer
-                await tx.customerDevice.update({
+                savedCustomerDevice = await tx.customerDevice.update({
                   where: { id: existing.id },
                   data: {
                     customerId: createdCustomer.id,
-                    deviceType: device.deviceType || existing.deviceType || 'ONT',
-                    brand: device.brand || existing.brand,
-                    model: device.model || existing.model,
-                    serialNumber: device.serialNumber || existing.serialNumber,
-                    macAddress: device.macAddress || existing.macAddress,
-                    ponSerial: device.ponSerial || device.serialNumber || existing.ponSerial,
+                    deviceType: deviceTypeNormalized || existing.deviceType || 'ONT',
+                    brand: normalizedBrand || existing.brand,
+                    model: normalizedModel || existing.model,
+                    serialNumber: normalizedSerial ?? existing.serialNumber,
+                    macAddress: normalizedMac ?? existing.macAddress,
+                    ponSerial: normalizedPonSerial ?? existing.ponSerial,
                     ponVendorIdIncluded: device.ponVendorIdIncluded !== false,
+                    inventoryItemId: device.inventoryItemId ? Number(device.inventoryItemId) : existing.inventoryItemId,
+                    accountingItemName: normalizedAccountingName || existing.accountingItemName || null,
+                    quantity: deviceQty ?? (existing.quantity ?? 1),
                     provisioningStatus: 'pending',
                     updatedAt: new Date()
                   }
                 });
               } else {
                 skippedDevices.push({
-                  serial: device.serialNumber,
-                  mac: device.macAddress,
+                  serial: normalizedSerial,
+                  mac: normalizedMac,
                   reason: 'Duplicate serial or MAC already assigned to another active customer'
                 });
                 continue; // skip this device
               }
             } else {
-              await tx.customerDevice.create({
+              savedCustomerDevice = await tx.customerDevice.create({
                 data: {
                   customerId: createdCustomer.id,
-                  deviceType: device.deviceType || 'ONT',
-                  brand: device.brand,
-                  model: device.model,
-                  serialNumber: device.serialNumber,
-                  macAddress: device.macAddress,
-                  ponSerial: device.ponSerial || device.serialNumber || null,
+                  deviceType: deviceTypeNormalized,
+                  brand: normalizedBrand,
+                  model: normalizedModel,
+                  serialNumber: normalizedSerial,
+                  macAddress: normalizedMac,
+                  ponSerial: normalizedPonSerial,
                   ponVendorIdIncluded: device.ponVendorIdIncluded !== false,
+                  inventoryItemId: device.inventoryItemId ? Number(device.inventoryItemId) : null,
+                  accountingItemName: normalizedAccountingName,
+                  quantity: deviceQty,
                   provisioningStatus: 'pending',
                 },
               });
@@ -1258,47 +1436,113 @@ async function createCustomer(req, res, next) {
 
             let inventoryItem = null;
             if (device.inventoryItemId) {
-              inventoryItem = await tx.InventoryItem.findFirst({
-                where: {
-                  id: Number(device.inventoryItemId),
-                  ispId: req.ispId,
-                  OR: [
-                    { status: 'ASSIGNED_TO_USER', userId: req.user.id },
-                    { customerId: createdCustomer.id }
-                  ]
-                },
+              const candidateItem = await tx.InventoryItem.findFirst({
+                where: { id: Number(device.inventoryItemId), ispId: req.ispId }
               });
+              if (!candidateItem) {
+                throw Object.assign(new Error('Selected inventory device was not found.'), { statusCode: 400 });
+              }
+              if (candidateItem.customerId && candidateItem.customerId !== createdCustomer.id) {
+                throw Object.assign(new Error('Selected inventory device is already assigned to another customer.'), { statusCode: 400 });
+              }
 
-              if (!inventoryItem) {
-                const anyItem = await tx.InventoryItem.findFirst({
-                  where: { id: Number(device.inventoryItemId), ispId: req.ispId }
-                });
-                if (anyItem) {
-                  inventoryItem = anyItem;
+              if (resellerCtx.isReseller && resellerCtx.resellerRootBranchId) {
+                const resellerBranchIds = await getAllSubBranchIds(tx, resellerCtx.resellerRootBranchId);
+                if (!candidateItem.branchId || !resellerBranchIds.includes(Number(candidateItem.branchId))) {
+                  throw Object.assign(new Error('Reseller branches can only assign devices from their own reseller inventory.'), { statusCode: 403 });
+                }
+              } else {
+                const reqBranchFilter = await getBranchFilter(req);
+                if (reqBranchFilter) {
+                  // Branch-scoped / non-global user: must be assigned to this user
+                  if (!(candidateItem.status === 'ASSIGNED_TO_USER' && Number(candidateItem.userId) === Number(req.user.id)) && candidateItem.customerId !== createdCustomer.id) {
+                    throw Object.assign(new Error('You can only assign devices currently assigned to your user.'), { statusCode: 403 });
+                  }
+                }
+              }
+              // Admin & Global users (!reqBranchFilter) can provision any available device (stock, branch, or staff-assigned)
+
+              inventoryItem = candidateItem;
+              if (candidateItem.name && !device.accountingItemName) {
+                device.accountingItemName = candidateItem.name;
+                if (savedCustomerDevice && !savedCustomerDevice.accountingItemName) {
+                  await tx.customerDevice.update({
+                    where: { id: savedCustomerDevice.id },
+                    data: { accountingItemName: candidateItem.name }
+                  }).catch(() => {});
                 }
               }
             }
 
             if (inventoryItem) {
-              await tx.InventoryItem.update({
-                where: { id: inventoryItem.id },
-                data: {
-                  status: 'ASSIGNED_TO_CUSTOMER',
-                  customerId: createdCustomer.id,
-                  userId: null,
-                  updatedAt: new Date(),
-                },
-              });
+              const reqQty = Math.max(1, Math.round(deviceQty));
+              const currentAvail = Number(inventoryItem.availableQty ?? inventoryItem.qty ?? 1);
+              let assignedInvId = inventoryItem.id;
+
+              if ((isDropWire || inventoryItem.type === 'DROPWIRE' || currentAvail > 1) && currentAvail > reqQty) {
+                await tx.InventoryItem.update({
+                  where: { id: inventoryItem.id },
+                  data: {
+                    availableQty: currentAvail - reqQty,
+                    updatedAt: new Date(),
+                  },
+                });
+                const childItem = await tx.InventoryItem.create({
+                  data: {
+                    type: inventoryItem.type,
+                    name: inventoryItem.name,
+                    model: inventoryItem.model,
+                    status: 'ASSIGNED_TO_CUSTOMER',
+                    condition: inventoryItem.condition || 'Good',
+                    ispId: inventoryItem.ispId,
+                    branchId: inventoryItem.branchId,
+                    userId: null,
+                    customerId: createdCustomer.id,
+                    qty: reqQty,
+                    availableQty: reqQty,
+                    vendorId: inventoryItem.vendorId,
+                    accountingItemId: inventoryItem.accountingItemId,
+                    accountingItemKey: inventoryItem.accountingItemKey,
+                    accountingProvider: inventoryItem.accountingProvider,
+                    itemGroup: inventoryItem.itemGroup,
+                    itemCode: inventoryItem.itemCode,
+                    unit: inventoryItem.unit,
+                    unitSymbol: inventoryItem.unitSymbol,
+                    isTaxable: inventoryItem.isTaxable,
+                    isTscApplied: inventoryItem.isTscApplied,
+                    salesRate: inventoryItem.salesRate,
+                    purchaseRate: inventoryItem.purchaseRate,
+                    updatedAt: new Date(),
+                  },
+                });
+                assignedInvId = childItem.id;
+                if (savedCustomerDevice?.id) {
+                  await tx.customerDevice.update({
+                    where: { id: savedCustomerDevice.id },
+                    data: { inventoryItemId: childItem.id }
+                  });
+                }
+              } else {
+                await tx.InventoryItem.update({
+                  where: { id: inventoryItem.id },
+                  data: {
+                    status: 'ASSIGNED_TO_CUSTOMER',
+                    customerId: createdCustomer.id,
+                    userId: null,
+                    updatedAt: new Date(),
+                  },
+                });
+              }
 
               await tx.InventoryLog.create({
                 data: {
-                  inventoryItemId: inventoryItem.id,
+                  inventoryItemId: assignedInvId,
                   fromStatus: inventoryItem.status,
                   toStatus: 'ASSIGNED_TO_CUSTOMER',
                   entityType: 'CUSTOMER',
                   toEntityId: createdCustomer.id,
                   actionByUserId: req.user.id,
-                  note: `Assigned to customer ${createdCustomer.customerUniqueId}`,
+                  note: `Assigned ${reqQty > 1 ? `(${reqQty} ${inventoryItem.unit || 'units'}) ` : ''}to customer ${createdCustomer.customerUniqueId}`,
                 },
               });
             }
@@ -1423,11 +1667,173 @@ async function createCustomer(req, res, next) {
           },
         });
 
-        // A trial is subscription state, not a billable event. Keep the package
-        // on the subscription for provisioning/display, but do not create a
-        // zero-value order or package items. The first paid activation creates
-        // the first order and flips customer.isRechargeable.
-        order = null;
+        // Create the unpaid initial invoice for the trial customer so it appears in Billing -> Invoices
+        // and can be adjusted (add/remove items) before payment.
+        const { isDropWireCharge } = require('../utils/dropWireHelper');
+        const initialTotal = Number(subscribedPackage.initialTotalWithTax ?? subscribedPackage.price ?? 0);
+        const basePkgPrice = Number(subscribedPackage.price || 0);
+        const dropWireUsed = (() => {
+          if (req.body.dropWireMeters !== undefined && req.body.dropWireMeters !== '' && req.body.dropWireMeters !== null) {
+            const parsed = parseFloat(req.body.dropWireMeters);
+            if (!isNaN(parsed) && parsed > 0) return parsed;
+          }
+          if (createdCustomer?.dropWireMeters && Number(createdCustomer.dropWireMeters) > 0) {
+            return Number(createdCustomer.dropWireMeters);
+          }
+          return 0;
+        })();
+        const tscSetting = await tx.iSPSettings.findFirst({
+          where: { ispId: req.ispId ? Number(req.ispId) : undefined, key: 'tscPercentage' },
+          select: { value: true }
+        }).catch(() => null);
+        const parsedTscRate = parseFloat(tscSetting?.value);
+        const tscRate = !isNaN(parsedTscRate) && parsedTscRate >= 0 ? parsedTscRate : 10;
+
+        const pkgLinks = await tx.packageOneTimeCharge.findMany({
+          where: { A: subscribedPackage.id }
+        }).catch(() => []);
+        const linkIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
+        const linkedOtc = linkIds.length
+          ? await tx.oneTimeCharge.findMany({ where: { id: { in: linkIds }, isDeleted: false }, orderBy: { id: 'asc' } })
+          : [];
+        const otcMap = new Map();
+        for (const otc of [...(Array.isArray(subscribedPackage.oneTimeCharges) ? subscribedPackage.oneTimeCharges : []), ...linkedOtc]) {
+          if (otc && otc.id) otcMap.set(otc.id, otc);
+        }
+        const otcList = Array.from(otcMap.values())
+          .filter(o => !createdCustomer.isRechargeable || o.isRenewal === true);
+        const customPrices = subscribedPackage.addonPricesJson
+          ? (typeof subscribedPackage.addonPricesJson === 'string' ? JSON.parse(subscribedPackage.addonPricesJson) : subscribedPackage.addonPricesJson)
+          : {};
+
+        let computedGrandTotal = 0;
+        const initialItems = [];
+
+        if (otcList.length > 0) {
+          let itemsSubtotal = 0;
+          let itemsTsc = 0;
+          let taxableAmount = 0;
+
+          for (const otc of otcList) {
+            const unitRate = Number(customPrices[String(otc.id)] !== undefined ? customPrices[String(otc.id)] : (otc.amount || 0));
+            const isDropWire = isDropWireCharge(otc);
+            const qty = isDropWire && dropWireUsed > 0 ? dropWireUsed : 1;
+            const lineTotal = parsedIsFree ? 0 : Math.round(unitRate * qty * 100) / 100;
+            const isTaxable = otc.isTaxable !== false;
+            const isTscApplicable = otc.isTscApplicable === true;
+            const lineTsc = isTscApplicable ? (lineTotal * tscRate) / 100 : 0;
+
+            itemsSubtotal += lineTotal;
+            itemsTsc += lineTsc;
+            if (isTaxable) {
+              taxableAmount += lineTotal + lineTsc;
+            }
+
+            // Include selected inventory item name (and device SN for ONT/Router) in our system invoice item
+            const cType = String(otc.itemType || '').toUpperCase();
+            const baseOtcName = String(otc.name || 'One-Time Charge').trim();
+            let matchedDev = null;
+            const isOntOtc = cType === 'ONT' || /\bont\b/i.test(baseOtcName);
+            const isRouterOtc = cType === 'ROUTER' || /router/i.test(baseOtcName);
+            const isStbOtc = cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(baseOtcName);
+
+            if (isDropWire || cType === 'DROP_WIRE') {
+              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'DROPWIRE');
+            } else if (isOntOtc) {
+              matchedDev = parsedDevices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || d.type || '').toUpperCase()));
+            } else if (isRouterOtc) {
+              matchedDev = parsedDevices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || d.type || '').toUpperCase()))
+                || parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'ROUTER');
+            } else if (isStbOtc) {
+              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'STB');
+            }
+
+            const selectedDevName = String(matchedDev?.accountingItemName || matchedDev?.model || '').trim();
+            const matchedDevSerial = String(matchedDev?.serialNumber || matchedDev?.ponSerial || '').trim();
+            const matchedDevType = String(matchedDev?.deviceType || matchedDev?.type || '').toUpperCase();
+
+            let labelWithSelected = baseOtcName;
+            if (selectedDevName) {
+              if (isOntOtc || isRouterOtc) {
+                const typePrefix = ['ONT', 'ONU'].includes(matchedDevType) ? 'ONT' : (matchedDevType === 'ROUTER' ? 'Router' : 'ONT');
+                labelWithSelected = matchedDevSerial
+                  ? `${typePrefix} - ${selectedDevName} - ${matchedDevSerial}`
+                  : `${typePrefix} - ${selectedDevName}`;
+              } else if (isDropWire || cType === 'DROP_WIRE') {
+                labelWithSelected = selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()
+                  ? `Drop Wire - ${selectedDevName}`
+                  : baseOtcName;
+              } else if (selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()) {
+                labelWithSelected = matchedDevSerial
+                  ? `${baseOtcName} - ${selectedDevName} - ${matchedDevSerial}`
+                  : `${baseOtcName} - ${selectedDevName}`;
+              }
+            }
+
+            initialItems.push({
+              itemName: isDropWire && dropWireUsed > 0 ? `${labelWithSelected} (${dropWireUsed}m x ${unitRate})` : labelWithSelected,
+              referenceId: otc.referenceId || null,
+              itemPrice: lineTotal
+            });
+          }
+
+          const vatAmount = taxableAmount * 0.13;
+          const totalTax = parsedIsFree ? 0 : Math.max(0, Math.round((itemsTsc + vatAmount) * 100) / 100);
+          computedGrandTotal = parsedIsFree ? 0 : Math.round((itemsSubtotal + itemsTsc + vatAmount) * 100) / 100;
+
+          if (totalTax > 0) {
+            initialItems.push({
+              itemName: 'Taxes & VAT',
+              referenceId: null,
+              itemPrice: totalTax
+            });
+          }
+        } else {
+          const itemPrice = parsedIsFree ? 0 : basePkgPrice;
+          initialItems.push({
+            itemName: subscribedPackage.packageName || 'Initial Package',
+            referenceId: subscribedPackage.referenceId || null,
+            itemPrice
+          });
+          computedGrandTotal = parsedIsFree ? 0 : Math.round(initialTotal * 100) / 100;
+          const taxDiff = parsedIsFree ? 0 : Math.max(0, Math.round((computedGrandTotal - itemPrice) * 100) / 100);
+          if (taxDiff > 0) {
+            initialItems.push({
+              itemName: 'Taxes & VAT',
+              referenceId: null,
+              itemPrice: taxDiff
+            });
+          }
+        }
+
+        const allocated = !parsedIsFree
+          ? await allocateNextBranchInvoiceNumber(tx, {
+              ispId: req.ispId,
+              customerId: createdCustomer.id,
+              branchId: createdCustomer.branchId,
+              subBranchId: createdCustomer.subBranchId
+            })
+          : { invoiceId: null, fiscalYearId: null };
+
+        order = await tx.customerOrderManagement.create({
+          data: {
+            customer: { connect: { id: createdCustomer.id } },
+            subscription: { connect: { id: subscription.id } },
+            packagePrice: { connect: { id: subscribedPackage.id } },
+            packageStart: testStart,
+            packageEnd: testEnd,
+            totalAmount: parsedIsFree ? 0 : computedGrandTotal,
+            orderDate: new Date(),
+            isActive: true,
+            isDeleted: false,
+            isPaid: false,
+            ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+            ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
+            items: {
+              create: initialItems
+            }
+          }
+        });
       }
 
       // 8. Update lead
@@ -1464,21 +1870,28 @@ async function createCustomer(req, res, next) {
         if (expiryDate) attributes.Expiration = expiryDate;
 
         let selectedNasName = null;
-        if (createdCustomer.nasId || req.body.nasId) {
-          const nasRecord = await prisma.nas.findFirst({
-            where: { id: Number(createdCustomer.nasId || req.body.nasId), ispId: req.ispId, isActive: true, isDeleted: false }
-          });
-          if (nasRecord) selectedNasName = nasRecord.nasname;
-        }
-        if (!selectedNasName) {
-          const defaultNas = await prisma.nas.findFirst({
-            where: { ispId: req.ispId, isActive: true, isDeleted: false },
-            orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
-          });
-          if (defaultNas) selectedNasName = defaultNas.nasname;
-        }
-        if (selectedNasName) {
-          attributes['NAS-IP-Address'] = selectedNasName;
+        const nasModeSetting = await prisma.iSPSettings.findFirst({
+          where: { ispId: req.ispId ? Number(req.ispId) : null, key: 'radiusNasMode' }
+        });
+        const isCentralizedNas = String(nasModeSetting?.value || '').toLowerCase() === 'centralized';
+
+        if (!isCentralizedNas) {
+          if (createdCustomer.nasId || req.body.nasId) {
+            const nasRecord = await prisma.nas.findFirst({
+              where: { id: Number(createdCustomer.nasId || req.body.nasId), ispId: req.ispId, isActive: true, isDeleted: false }
+            });
+            if (nasRecord) selectedNasName = nasRecord.nasname;
+          }
+          if (!selectedNasName) {
+            const defaultNas = await prisma.nas.findFirst({
+              where: { ispId: req.ispId, isActive: true, isDeleted: false },
+              orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
+            });
+            if (defaultNas) selectedNasName = defaultNas.nasname;
+          }
+          if (selectedNasName) {
+            attributes['NAS-IP-Address'] = selectedNasName;
+          }
         }
 
         const groups = radiusGroupName ? [radiusGroupName] : [];
@@ -1610,6 +2023,26 @@ async function createCustomer(req, res, next) {
         }
       } catch (err) {
         console.error('Failed to send customer creation SMS:', err.message);
+      }
+
+      try {
+        const { triggerEventByKey } = require('../services/notificationEvents.service');
+        await triggerEventByKey(prisma, req.ispId, 'new_customer', {
+          customerId: createdCustomer.id,
+          branchId: createdCustomer.branchId || lead?.branchId || null,
+          subBranchId: createdCustomer.subBranchId || lead?.subBranchId || null,
+          phone: lead.phoneNumber,
+          email: lead.email || null,
+          vars: {
+            customerName,
+            customerId: createdCustomer.customerUniqueId || String(createdCustomer.id),
+            username: createdCustomer.connectionUsers?.[0]?.username || '',
+            planName: customerTemplateData?.packageName || '',
+            expiryDate: subscription?.planEnd ? new Date(subscription.planEnd).toISOString().slice(0, 10) : ''
+          }
+        });
+      } catch (eventErr) {
+        console.warn('Failed to trigger new_customer notification event:', eventErr?.message || eventErr);
       }
     }
 
@@ -1790,12 +2223,22 @@ async function findPortalUserForCustomer(prisma, customer) {
 async function upsertRadiusPassword(ispId, username, password) {
   const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, ispId);
   const entries = await client.getRadcheckByUsername(username);
-  const passwordEntry = Array.isArray(entries)
-    ? entries.find((entry) => ['Cleartext-Password', 'User-Password', 'Password'].includes(entry.attribute))
-    : null;
+  const passwordEntries = Array.isArray(entries)
+    ? entries.filter((entry) => ['cleartext-password', 'user-password', 'md5-password', 'password'].includes(String(entry.attribute || '').toLowerCase()))
+    : [];
 
-  if (passwordEntry) {
-    return client.updateRadcheck(passwordEntry.id, { value: password, op: passwordEntry.op || ':=' });
+  if (passwordEntries.length > 0) {
+    const [primary, ...duplicates] = passwordEntries;
+    const updated = await client.updateRadcheck(primary.id, {
+      username,
+      attribute: 'Cleartext-Password',
+      value: password,
+      op: primary.op || ':='
+    });
+    for (const dup of duplicates) {
+      if (dup?.id) await client.deleteRadcheck(dup.id).catch(() => {});
+    }
+    return updated;
   }
 
   return client.createRadcheck({
@@ -1839,111 +2282,317 @@ async function renameRadiusUsername(ispId, oldUsername, newUsername) {
   return { radcheck: radcheck.length, radreply: radreply.length, radusergroup: radusergroup.length };
 }
 
-async function getRealtimeNetworkStatus(prisma, customer) {
-  let primaryDevice = null;
-  let ontRealtimeStatus = 'offline';
-  let radiusRealtimeStatus = 'offline';
-  let radiusAccounting = null;
+const ACTIVE_RADIUS_SESSIONS_CACHE = new Map();
+const ACTIVE_RADIUS_SESSIONS_TTL_MS = 30 * 1000;
+const STALE_DISCONNECTED_SESSIONS = new Map(); // sessionId -> expiresAt (24h)
+const STALE_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
+function markSessionDisconnected(sessionId) {
+  const id = String(sessionId || '').trim();
+  if (!id) return;
+  STALE_DISCONNECTED_SESSIONS.set(id, Date.now() + STALE_SESSION_TTL_MS);
+}
+
+function getSessionLatestActivityMs(session) {
+  const candidates = [
+    session?.acctupdatetime,
+    session?.acctUpdateTime,
+    session?.acctstarttime,
+    session?.acctStartTime,
+    session?.started_at
+  ];
+  for (const val of candidates) {
+    if (!val) continue;
+    const ms = new Date(val).getTime();
+    if (!Number.isNaN(ms) && ms > 0) return ms;
+  }
+  return 0;
+}
+
+function getSessionStartMs(session) {
+  const raw = session?.acctstarttime ?? session?.acctStartTime ?? session?.started_at;
+  if (!raw) return 0;
+  const ms = new Date(raw).getTime();
+  return !Number.isNaN(ms) && ms > 0 ? ms : 0;
+}
+
+function getLatestClosedSessionInfo(radacctRows) {
+  if (!Array.isArray(radacctRows) || radacctRows.length === 0) {
+    return { latestClosedStartMs: 0, latestClosedId: 0 };
+  }
+  let latestClosedStartMs = 0;
+  let latestClosedId = 0;
+  for (const row of radacctRows) {
+    const stopTime = row?.acctstoptime ?? row?.acctStopTime;
+    const isClosed = Boolean(stopTime && stopTime !== '0000-00-00 00:00:00');
+    if (!isClosed) continue;
+    const startMs = getSessionStartMs(row);
+    const idNum = Number(row?.radacctid ?? row?.id ?? 0) || 0;
+    if (startMs > latestClosedStartMs) latestClosedStartMs = startMs;
+    if (idNum > latestClosedId) latestClosedId = idNum;
+  }
+  return { latestClosedStartMs, latestClosedId };
+}
+
+function isSessionSupersededByClosedRow(session, closedInfo) {
+  if (!session || !closedInfo) return false;
+  const { latestClosedStartMs, latestClosedId } = closedInfo;
+  const sessionStartMs = getSessionStartMs(session);
+  const sessionId = Number(session?.radacctid ?? session?.id ?? 0) || 0;
+  if (latestClosedStartMs > 0 && sessionStartMs > 0 && sessionStartMs < latestClosedStartMs) {
+    return true;
+  }
+  if (latestClosedId > 0 && sessionId > 0 && sessionId < latestClosedId) {
+    return true;
+  }
+  return false;
+}
+
+function isStaleDisconnectedSession(session) {
+  const sid = String(session?.acctsessionid || session?.acctSessionId || session?.session_id || session?.sessionId || '').trim();
+  if (!sid) return false;
+  const exp = STALE_DISCONNECTED_SESSIONS.get(sid);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    STALE_DISCONNECTED_SESSIONS.delete(sid);
+    return false;
+  }
+  return true;
+}
+
+function withTimeout(promise, ms = 2500, fallback = null) {
+  return Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(() => resolve(fallback), ms))
+  ]);
+}
+
+const RADIUS_FETCH_TIMEOUT = Symbol('RADIUS_FETCH_TIMEOUT');
+
+async function getCachedActiveRadiusSessions(ispId, radiusClient = null) {
+  const key = String(ispId || 'default');
+  const cached = ACTIVE_RADIUS_SESSIONS_CACHE.get(key);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.sessions;
+  }
   try {
-    const { serials, tr069Devices } = await getCustomerOwnedDeviceSerials(prisma, customer);
-    const assignedSerials = new Set((customer?.devices || [])
-      .flatMap(device => [device.serialNumber, device.ponSerial])
-      .filter(Boolean)
-      .map(serial => String(serial).trim().toUpperCase()));
-    primaryDevice = tr069Devices.find(device => assignedSerials.has(String(device.serialNumber || '').trim().toUpperCase()))
-      || (assignedSerials.size === 0 ? tr069Devices.find(device => device.serialNumber) : null)
-      || null;
-    
-    if (primaryDevice && primaryDevice.serialNumber) {
-      const genieClient = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, customer.ispId).catch(() => null);
-      if (genieClient) {
-        const acsDevice = await genieClient.getDeviceBySerial(primaryDevice.serialNumber, {
-          projection: '_id,_deviceId,_lastInform'
-        }).catch(() => null);
-        if (acsDevice) {
-          const lastInform = acsDevice._lastInform;
-          const isOnline = lastInform && (Date.now() - new Date(lastInform).getTime() < 5 * 60 * 1000);
-          ontRealtimeStatus = isOnline ? 'online' : 'offline';
-
-          // Auto-sync back to the database
-          await prisma.tr069Device.updateMany({
-            where: {
-              serialNumber: primaryDevice.serialNumber,
-              ispId: customer.ispId,
-              isDeleted: false
-            },
-            data: {
-              status: ontRealtimeStatus,
-              lastContact: lastInform ? new Date(lastInform) : null,
-              updatedAt: new Date()
-            }
-          }).catch((err) => console.error("Error auto-syncing TR-069 device status:", err.message));
-        }
-      } else {
-        ontRealtimeStatus = primaryDevice.status || 'offline';
-      }
-    } else {
-      ontRealtimeStatus = 'N/A';
+    let client = radiusClient;
+    if (!client) {
+      const { RadiusClient } = require('../services/radiusClient');
+      client = await RadiusClient.create(ispId);
     }
-  } catch (err) {
-    console.error('Error fetching realtime ONT status from ACS:', err.message);
-    ontRealtimeStatus = 'N/A';
+    if (!client) return cached?.sessions || [];
+    const sessions = await withTimeout(
+      client.getActiveSessions().catch(() => RADIUS_FETCH_TIMEOUT),
+      10000,
+      RADIUS_FETCH_TIMEOUT
+    );
+    if (sessions === RADIUS_FETCH_TIMEOUT || !Array.isArray(sessions)) {
+      // Stale-while-revalidate fallback: keep returning previous cached sessions on timeout/error
+      if (cached && Array.isArray(cached.sessions)) {
+        return cached.sessions;
+      }
+      return [];
+    }
+    const list = sessions.filter(s => !isStaleDisconnectedSession(s));
+    ACTIVE_RADIUS_SESSIONS_CACHE.set(key, {
+      sessions: list,
+      expiresAt: Date.now() + ACTIVE_RADIUS_SESSIONS_TTL_MS
+    });
+    return list;
+  } catch (_) {
+    if (cached && Array.isArray(cached.sessions)) {
+      return cached.sessions;
+    }
+    return [];
+  }
+}
+
+const REALTIME_NETWORK_STATUS_CACHE = new Map();
+const REALTIME_NETWORK_STATUS_TTL_MS = 15 * 1000;
+
+async function getRealtimeNetworkStatus(prisma, customer) {
+  const cacheKey = customer?.id ? `${customer.ispId || 'default'}:${customer.id}` : null;
+  if (cacheKey) {
+    const cached = REALTIME_NETWORK_STATUS_CACHE.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.value;
+    }
   }
 
-  try {
-    const username = customer.connectionUsers?.[0]?.username;
-    if (username) {
-      const radiusClient = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, customer.ispId).catch(() => null);
-      if (radiusClient) {
-        const [sessions, postAuthLogs] = await Promise.all([
-          radiusClient.getRadacctByUsername(username).catch(() => []),
-          radiusClient.getRadpostauthByUsername(username).catch(() => [])
-        ]);
-        // For the customer profile, a successful RADIUS authentication is the
-        // source of truth requested by operations. Accounting records are used
-        // for traffic details only and do not decide the online/offline badge.
-        const hasAccessAccept = Array.isArray(postAuthLogs) && postAuthLogs.some(
-          log => String(log.reply || '').trim().toLowerCase() === 'access-accept'
-        );
-        radiusRealtimeStatus = hasAccessAccept ? 'online' : 'offline';
-        if (Array.isArray(sessions)) {
-          const activeSession = sessions.find(session => {
+  let primaryDevice = null;
+
+  const checkOntStatus = async () => {
+    let ontStatus = 'offline';
+    try {
+      const { tr069Devices } = await getCustomerOwnedDeviceSerials(prisma, customer);
+      const assignedSerials = new Set((customer?.devices || [])
+        .flatMap(device => [device.serialNumber, device.ponSerial])
+        .filter(Boolean)
+        .map(serial => String(serial).trim().toUpperCase()));
+      primaryDevice = tr069Devices.find(device => assignedSerials.has(String(device.serialNumber || '').trim().toUpperCase()))
+        || (assignedSerials.size === 0 ? tr069Devices.find(device => device.serialNumber) : null)
+        || null;
+
+      if (primaryDevice && primaryDevice.serialNumber) {
+        const genieClient = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.GENIEACS, customer.ispId).catch(() => null), 1000, null);
+        if (genieClient) {
+          const acsDevice = await withTimeout(
+            genieClient.getDeviceBySerial(primaryDevice.serialNumber, {
+              projection: '_id,_deviceId,_lastInform'
+            }).catch(() => null),
+            1200,
+            null
+          );
+          if (acsDevice) {
+            const lastInform = acsDevice._lastInform;
+            const isOnline = lastInform && (Date.now() - new Date(lastInform).getTime() < 5 * 60 * 1000);
+            ontStatus = isOnline ? 'online' : 'offline';
+
+            // Fire-and-forget DB status sync so profile response is never delayed
+            prisma.tr069Device.updateMany({
+              where: {
+                serialNumber: primaryDevice.serialNumber,
+                ispId: customer.ispId,
+                isDeleted: false
+              },
+              data: {
+                status: ontStatus,
+                lastContact: lastInform ? new Date(lastInform) : null,
+                updatedAt: new Date()
+              }
+            }).catch((err) => console.error("Error auto-syncing TR-069 device status:", err.message));
+          } else {
+            ontStatus = primaryDevice.status || 'offline';
+          }
+        } else {
+          ontStatus = primaryDevice.status || 'offline';
+        }
+      } else {
+        ontStatus = 'N/A';
+      }
+    } catch (err) {
+      console.error('Error fetching realtime ONT status from ACS:', err.message);
+      ontStatus = primaryDevice?.status || 'N/A';
+    }
+    return ontStatus;
+  };
+
+  const checkRadiusStatus = async () => {
+    let radiusStatus = 'offline';
+    let radiusAccountingData = null;
+    try {
+      const usernames = (customer.connectionUsers || [])
+        .map(cu => String(cu?.username || '').trim())
+        .filter(Boolean);
+      const username = usernames[0];
+      if (username) {
+        const usernameSet = new Set(usernames.map(u => u.toLowerCase()));
+        const radiusClient = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.RADIUS, customer.ispId).catch(() => null), 1000, null);
+        if (radiusClient) {
+          const cachedActiveEntry = ACTIVE_RADIUS_SESSIONS_CACHE.get(String(customer.ispId || 'default'));
+          const [activeSessionsList, sessions, postAuthLogs] = await Promise.all([
+            withTimeout(getCachedActiveRadiusSessions(customer.ispId, radiusClient).catch(() => cachedActiveEntry?.sessions || []), 1000, cachedActiveEntry?.sessions || []),
+            withTimeout(radiusClient.getRadacctByUsername(username).catch(() => []), 1200, []),
+            withTimeout(radiusClient.getRadpostauthByUsername(username).catch(() => []), 1200, [])
+          ]);
+          const sortedSessions = Array.isArray(sessions)
+            ? [...sessions].sort((a, b) => {
+                const timeA = getSessionStartMs(a);
+                const timeB = getSessionStartMs(b);
+                if (timeB !== timeA) return timeB - timeA;
+                return (Number(b?.radacctid ?? b?.id ?? 0) || 0) - (Number(a?.radacctid ?? a?.id ?? 0) || 0);
+              })
+            : [];
+          const closedInfo = getLatestClosedSessionInfo(sortedSessions);
+
+          const matchedLiveSession = Array.isArray(activeSessionsList)
+            ? activeSessionsList.find(s => {
+                const sUser = String(s?.username || s?.UserName || s?.userName || '').trim().toLowerCase();
+                const stopTime = s?.acctstoptime ?? s?.acctStopTime;
+                return usernameSet.has(sUser)
+                  && (!stopTime || stopTime === '0000-00-00 00:00:00')
+                  && !isStaleDisconnectedSession(s)
+                  && !isSessionSupersededByClosedRow(s, closedInfo);
+              })
+            : null;
+          const activeRadacctSession = sortedSessions.find(session => {
             const stopTime = session.acctstoptime ?? session.acctStopTime;
-            return !stopTime || stopTime === '0000-00-00 00:00:00';
-          });
-          const sortedSessions = [...sessions].sort((a, b) => {
-            const timeA = a.acctstarttime ? new Date(a.acctstarttime).getTime() : 0;
-            const timeB = b.acctstarttime ? new Date(b.acctstarttime).getTime() : 0;
-            return timeB - timeA;
-          });
+            if (stopTime && stopTime !== '0000-00-00 00:00:00') return false;
+            if (isStaleDisconnectedSession(session)) return false;
+            if (isSessionSupersededByClosedRow(session, closedInfo)) return false;
+            if (Array.isArray(activeSessionsList) && activeSessionsList.length > 0 && !matchedLiveSession) {
+              const startMs = getSessionStartMs(session);
+              const activityMs = getSessionLatestActivityMs(session);
+              const newestActivity = Math.max(startMs, activityMs);
+              if (!newestActivity || (Date.now() - newestActivity > 2 * 60 * 1000)) {
+                return false;
+              }
+            }
+            return true;
+          }) || null;
+          const activeSession = matchedLiveSession || activeRadacctSession;
+          const isRadiusOnline = Boolean(activeSession);
+          radiusStatus = isRadiusOnline ? 'online' : 'offline';
+
           const latestSession = sortedSessions[0] || null;
           const targetSession = activeSession || latestSession;
 
-          radiusAccounting = {
-            status: hasAccessAccept ? 'online' : 'offline',
-            sessionDownload: targetSession ? (Number(targetSession.acctoutputoctets || 0) + Number(targetSession.acctoutputoctets64 || 0)) : 0,
-            sessionUpload: targetSession ? (Number(targetSession.acctinputoctets || 0) + Number(targetSession.acctinputoctets64 || 0)) : 0,
-            nasIp: targetSession ? (targetSession.nasipaddress || 'N/A') : 'N/A',
-            framedIp: targetSession ? (targetSession.framedipaddress || 'N/A') : 'N/A',
-            onlineDuration: targetSession ? (Number(targetSession.acctsessiontime || 0)) : 0
+          const rawDuration = targetSession ? Number(targetSession.acctsessiontime ?? targetSession.sessionTime ?? 0) : 0;
+          const computedDuration =
+            rawDuration > 0
+              ? rawDuration
+              : targetSession?.acctstarttime
+                ? Math.max(0, Math.floor((Date.now() - new Date(targetSession.acctstarttime).getTime()) / 1000))
+                : 0;
+
+          const disconnectTime = !isRadiusOnline
+            ? (targetSession?.acctstoptime && targetSession.acctstoptime !== '0000-00-00 00:00:00'
+                ? targetSession.acctstoptime
+                : (closedInfo?.stopTime || null))
+            : null;
+
+          radiusAccountingData = {
+            status: isRadiusOnline ? 'online' : 'offline',
+            sessionDownload: targetSession ? (Number(targetSession.acctoutputoctets || targetSession.outputOctets || 0) + Number(targetSession.acctoutputoctets64 || 0)) : 0,
+            sessionUpload: targetSession ? (Number(targetSession.acctinputoctets || targetSession.inputOctets || 0) + Number(targetSession.acctinputoctets64 || 0)) : 0,
+            nasIp: targetSession ? (targetSession.nasipaddress || targetSession.nasIpAddress || 'N/A') : 'N/A',
+            framedIp: targetSession ? (targetSession.framedipaddress || targetSession.framedIpAddress || 'N/A') : 'N/A',
+            onlineDuration: computedDuration,
+            disconnectTime,
+            lastSessionStart: targetSession?.acctstarttime || null
           };
         }
+      } else {
+        radiusStatus = 'N/A';
       }
-    } else {
-      radiusRealtimeStatus = 'N/A';
+    } catch (err) {
+      console.error('Error fetching realtime Radius status:', err.message);
+      radiusStatus = 'N/A';
     }
-  } catch (err) {
-    console.error('Error fetching realtime Radius status:', err.message);
-    radiusRealtimeStatus = 'N/A';
-  }
+    return { radiusRealtimeStatus: radiusStatus, radiusAccounting: radiusAccountingData };
+  };
 
-  return {
+  const [ontRealtimeStatus, radiusResult] = await Promise.all([
+    checkOntStatus(),
+    checkRadiusStatus()
+  ]);
+
+  const result = {
     ontRealtimeStatus,
-    radiusRealtimeStatus,
-    radiusAccounting,
+    radiusRealtimeStatus: radiusResult.radiusRealtimeStatus,
+    radiusAccounting: radiusResult.radiusAccounting,
     acsSerial: primaryDevice?.serialNumber || null
   };
+
+  if (cacheKey) {
+    REALTIME_NETWORK_STATUS_CACHE.set(cacheKey, {
+      value: result,
+      expiresAt: Date.now() + REALTIME_NETWORK_STATUS_TTL_MS
+    });
+  }
+
+  return result;
 }
 
 async function attachPaymentMethodNames(prisma, ispId, orders = []) {
@@ -1990,6 +2639,26 @@ async function getCustomerProfile(req, res, next) {
       return d;
     });
 
+    // Fetch all duration packages (1m, 3m, 6m, 12m, etc.) created for the customer's assigned plan
+    const { fetchPlanPackagesForCustomer } = require('../utils/gatewayPackagesHelper');
+    const basePkg = customer.subscribedPkg || customer.packagePrice || null;
+    const rawAvailablePackages = basePkg
+      ? await fetchPlanPackagesForCustomer(req.prisma, customer, basePkg).catch(() => [])
+      : [];
+    const availablePackages = rawAvailablePackages.map(({ raw, ...rest }) => rest);
+
+    const enabledGatewayServices = await req.prisma.iSPService.findMany({
+      where: {
+        ispId: Number(customer.ispId),
+        isDeleted: false,
+        isActive: true,
+        isEnabled: true,
+        service: { code: { in: ['ESEWA', 'KHALTI'] } }
+      },
+      include: { service: { select: { code: true } } }
+    }).catch(() => []);
+    const enabledGatewayCodes = new Set(enabledGatewayServices.map((s) => String(s?.service?.code || '').toUpperCase()));
+
     return res.json({
       success: true,
       data: {
@@ -1998,6 +2667,11 @@ async function getCustomerProfile(req, res, next) {
         deviceSerials: serials,
         tr069Devices: enrichedTr069Devices,
         activeSubscription,
+        availablePackages,
+        paymentGateways: {
+          esewa: enabledGatewayCodes.has('ESEWA'),
+          khalti: enabledGatewayCodes.has('KHALTI')
+        },
         billingSummary: {
           outstandingAmount,
           unpaidCount: unpaidOrders.length,
@@ -2165,36 +2839,44 @@ async function provisionCustomer(req, res, next) {
                 }
                 break;
               }
-              case SERVICE_CODES.RADIUS:
+              case SERVICE_CODES.RADIUS: {
                 data.attributes = {
                   ...(data.attributes || {}),
                   Expiration: formatRadiusExpiration(testSubscription.planEnd)
                 };
-                let nasIp = data.attributes?.['NAS-IP-Address'];
-                if (!nasIp) {
-                  const availableNas = await prisma.nas.findMany({
-                    where: { ispId: req.ispId, isActive: true, isDeleted: false },
-                    orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
-                  });
-                  let selectedNas = null;
-                  if (data.nasId) {
-                    selectedNas = availableNas.find(n => n.id === Number(data.nasId));
+                const nasModeSetting = await prisma.iSPSettings.findFirst({
+                  where: { ispId: req.ispId ? Number(req.ispId) : null, key: 'radiusNasMode' }
+                });
+                const isCentralizedNas = String(nasModeSetting?.value || '').toLowerCase() === 'centralized';
+                if (!isCentralizedNas) {
+                  let nasIp = data.attributes?.['NAS-IP-Address'];
+                  if (!nasIp) {
+                    const availableNas = await prisma.nas.findMany({
+                      where: { ispId: req.ispId, isActive: true, isDeleted: false },
+                      orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
+                    });
+                    let selectedNas = null;
+                    if (data.nasId) {
+                      selectedNas = availableNas.find(n => n.id === Number(data.nasId));
+                    }
+                    if (!selectedNas) {
+                      selectedNas = availableNas.find(nas => nas.isDefault) || availableNas[0] || null;
+                    }
+                    if (selectedNas) {
+                      nasIp = selectedNas.nasname;
+                    }
                   }
-                  if (!selectedNas) {
-                    selectedNas = availableNas.find(nas => nas.isDefault) || availableNas[0] || null;
+                  if (nasIp) {
+                    data.attributes = { ...(data.attributes || {}), 'NAS-IP-Address': nasIp };
                   }
-                  if (selectedNas) {
-                    nasIp = selectedNas.nasname;
-                  }
-                }
-                if (nasIp) {
-                  data.attributes = { ...(data.attributes || {}), 'NAS-IP-Address': nasIp };
+                } else if (data.attributes && 'NAS-IP-Address' in data.attributes) {
+                  delete data.attributes['NAS-IP-Address'];
                 }
                 if (testSubscription?.packagePrice) {
                   const radiusGroupName =
-                    data.planCode ||
                     testSubscription.packagePrice.packagePlanDetails?.planCode ||
                     testSubscription.packagePrice.packagePlanDetails?.planName ||
+                    data.planCode ||
                     testSubscription.packagePrice.packageName;
                   if (radiusGroupName) data.groups = [radiusGroupName];
                 }
@@ -2211,6 +2893,7 @@ async function provisionCustomer(req, res, next) {
                   value: '1'
                 });
                 break;
+              }
               case SERVICE_CODES.NETTV: {
                 const nettvUsername = String(data?.username || '').trim();
                 if (!nettvUsername) throw new Error('NetTV username is required');
@@ -2418,11 +3101,12 @@ async function listCustomers(req, res, next) {
     await deactivateExpiredCustomers(req.prisma, req.ispId);
     const roleName = String(req.user?.role?.name || "").toLowerCase();
     const isFieldStaff = roleName.includes("field staff") || roleName.includes("field_staff");
-    if (isFieldStaff && (!req.query.search || !String(req.query.search).trim())) {
+    if (isFieldStaff && (!req.query.search || !String(req.query.search).trim()) && (!req.query.exactUsername || !String(req.query.exactUsername).trim())) {
       return res.json({ data: [], pagination: { total: 0, page: 1, limit: 20, totalPages: 0 } });
     }
     const {
       search,
+      exactUsername,
       status,
       onboardStatus,
       page = 1,
@@ -2434,25 +3118,75 @@ async function listCustomers(req, res, next) {
       oltPort,
       subBranchId,
       branchId: queryBranchId,
+      branchIds,
+      organizationId,
       area,
       packageId,
       planId,
-      connectionType
+      planIds,
+      duration,
+      poolNames,
+      connectionType,
+      onlineStatus,
+      expiryFilter,
+      from,
+      to,
+      skipSessions,
+      light
     } = req.query;
 
-    const branchFilter = await getBranchFilter(req);
-    const where = { 
-      isDeleted: false, 
-      ispId: req.ispId,
-      ...(branchFilter || {})
+    const isLightQuery = String(light || '').toLowerCase() === 'true';
+    const shouldSkipSessions = String(skipSessions || '').toLowerCase() === 'true';
+
+    const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+    const canSearchAllBranches = userPerms.includes('search_all_branches');
+    const branchFilter = (canSearchAllBranches && search && !req.selectedBranchId)
+      ? null
+      : await getBranchFilter(req);
+    const branchScopeClause = branchFilter?.branchId
+      ? { OR: [{ branchId: branchFilter.branchId }, { subBranchId: branchFilter.branchId }] }
+      : (branchFilter ? branchFilter : null);
+    const andConditions = [];
+    if (branchScopeClause) {
+      andConditions.push(branchScopeClause);
+    }
+    const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+    const isAdminForDeleted = ['administrator', 'admin', 'isp_admin', 'isp admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
+    const canViewDeleted = isAdminForDeleted || userPerms.includes('customer_restore');
+    const isDeletedFilter = String(status || '').toLowerCase() === 'deleted' && canViewDeleted;
+    const where = {
+      isDeleted: isDeletedFilter ? true : false,
+      ispId: req.ispId
     };
-    if (status && status !== 'all') where.status = status;
+    if (status && status !== 'all' && !isDeletedFilter) where.status = status;
     if (onboardStatus && onboardStatus !== 'all') where.onboardStatus = onboardStatus;
 
-    // Extra filters for SMS campaign targeting
-    // Only apply query-provided branchId if branchFilter didn't already set one (i.e. admin/global users)
-    if (queryBranchId && queryBranchId !== 'all' && !branchFilter) {
-      where.branchId = parseInt(queryBranchId);
+    // Extra filters for SMS campaign targeting / Customer Management
+    if (branchIds && !branchFilter) {
+      const parsedBranchIds = String(branchIds)
+        .split(',')
+        .map(v => parseInt(v.trim(), 10))
+        .filter(v => !isNaN(v));
+      if (parsedBranchIds.length > 0) {
+        andConditions.push({
+          OR: [
+            { branchId: { in: parsedBranchIds } },
+            { subBranchId: { in: parsedBranchIds } }
+          ]
+        });
+      }
+    } else if (queryBranchId && queryBranchId !== 'all' && !branchFilter) {
+      const bId = parseInt(queryBranchId);
+      if (!isNaN(bId)) {
+        const subIds = await getAllSubBranchIds(req.prisma, bId).catch(() => [bId]);
+        const targetIds = subIds.length > 0 ? subIds : [bId];
+        andConditions.push({
+          OR: [
+            { branchId: { in: targetIds } },
+            { subBranchId: { in: targetIds } }
+          ]
+        });
+      }
     }
     if (subBranchId && subBranchId !== 'all') where.subBranchId = parseInt(subBranchId);
 
@@ -2486,23 +3220,88 @@ async function listCustomers(req, res, next) {
       }
     }
 
-    const andConditions = [];
-
     if (search && String(search).trim()) {
       const q = String(search).trim();
       const parts = q.split(/\s+/);
+      const cleanedMacHex = q.replace(/[^0-9A-Fa-f]/g, '').toLowerCase();
+      const looksLikeMac = q.includes(':') || q.includes('-') || (/^[0-9a-f]{4,}$/i.test(cleanedMacHex) && cleanedMacHex.length <= 12);
+
       const orList = [
         { lead: { firstName: { contains: q } } },
         { lead: { lastName: { contains: q } } },
         { lead: { email: { contains: q } } },
         { lead: { phoneNumber: { contains: q } } },
         { lead: { secondaryContactNumber: { contains: q } } },
+        { lead: { address: { contains: q } } },
+        { lead: { street: { contains: q } } },
+        { lead: { district: { contains: q } } },
+        { lead: { province: { contains: q } } },
         { portalUser: { email: { contains: q } } },
         { connectionUsers: { some: { username: { contains: q }, isDeleted: false } } },
         { customerUniqueId: { contains: q } },
         { idNumber: { contains: q } },
-        { panNo: { contains: q } }
+        { panNo: { contains: q } },
+        { devices: { some: { macAddress: { contains: q } } } },
+        { devices: { some: { serialNumber: { contains: q } } } },
+        { devices: { some: { ponSerial: { contains: q } } } }
       ];
+
+      if (looksLikeMac && cleanedMacHex.length >= 4) {
+        const colonGrouped = cleanedMacHex.match(/.{1,2}/g)?.join(':') || '';
+        const dashGrouped = cleanedMacHex.match(/.{1,2}/g)?.join('-') || '';
+        if (colonGrouped && colonGrouped.toLowerCase() !== q.toLowerCase()) {
+          orList.push({ devices: { some: { macAddress: { contains: colonGrouped.toUpperCase() } } } });
+        }
+        if (dashGrouped && dashGrouped.toLowerCase() !== q.toLowerCase()) {
+          orList.push({ devices: { some: { macAddress: { contains: dashGrouped.toUpperCase() } } } });
+        }
+
+        try {
+          const acsMacRows = await req.prisma.tr069Device.findMany({
+            where: {
+              ispId: req.ispId,
+              isDeleted: false,
+              macAddress: { not: null }
+            },
+            select: { leadId: true, serialNumber: true, macAddress: true }
+          });
+          const matchedLeadIds = [];
+          const matchedSerials = [];
+          for (const row of acsMacRows) {
+            const norm = String(row.macAddress || '').replace(/[^0-9A-Fa-f]/g, '').toLowerCase();
+            if (norm && norm.includes(cleanedMacHex)) {
+              if (row.leadId) matchedLeadIds.push(row.leadId);
+              if (row.serialNumber) matchedSerials.push(row.serialNumber);
+            }
+          }
+          if (matchedLeadIds.length > 0) orList.push({ leadId: { in: matchedLeadIds } });
+          if (matchedSerials.length > 0) orList.push({ devices: { some: { serialNumber: { in: matchedSerials } } } });
+        } catch (_) {}
+
+        try {
+          const liveSessions = await getCachedActiveRadiusSessions(req.ispId);
+          const matchedUsernames = [];
+          for (const s of (Array.isArray(liveSessions) ? liveSessions : [])) {
+            const macCandidate = findMacAddress(
+              s?.callingstationid || s?.callingStationId || s?.mac,
+              eui64ToMac(s?.framedinterfaceid || s?.framedInterfaceId)
+            );
+            const norm = String(macCandidate || '').replace(/[^0-9A-Fa-f]/g, '').toLowerCase();
+            if (norm && norm !== 'n/a' && norm.includes(cleanedMacHex)) {
+              const uname = String(s?.username || s?.UserName || '').trim();
+              if (uname) matchedUsernames.push(uname);
+            }
+          }
+          if (matchedUsernames.length > 0) {
+            orList.push({
+              connectionUsers: {
+                some: { username: { in: Array.from(new Set(matchedUsernames)) }, isDeleted: false }
+              }
+            });
+          }
+        } catch (_) {}
+      }
+
       if (parts.length > 1) {
         orList.push({
           AND: [
@@ -2514,16 +3313,255 @@ async function listCustomers(req, res, next) {
       andConditions.push({ OR: orList });
     }
 
-    const targetPkg = packageId || planId;
-    if (targetPkg && targetPkg !== 'all') {
-      const parsedPkgId = parseInt(targetPkg);
-      if (!isNaN(parsedPkgId)) {
+    if (exactUsername && String(exactUsername).trim()) {
+      const cleanExactUser = String(exactUsername).trim();
+      andConditions.push({
+        connectionUsers: {
+          some: {
+            username: { equals: cleanExactUser },
+            isDeleted: false
+          }
+        }
+      });
+    }
+
+    if (planIds && planIds !== 'all') {
+      const parsedPlanIds = String(planIds)
+        .split(',')
+        .map(v => parseInt(v.trim(), 10))
+        .filter(v => !isNaN(v));
+      if (parsedPlanIds.length > 0) {
         andConditions.push({
           OR: [
-            { subscribedPkgId: parsedPkgId },
-            { assignedPkg: parsedPkgId },
-            { packagePrice: { id: parsedPkgId } },
-            { customerSubscriptions: { some: { package: parsedPkgId, isActive: true } } }
+            { subscribedPkg: { planId: { in: parsedPlanIds } } },
+            { packagePrice: { planId: { in: parsedPlanIds } } },
+            { customerSubscriptions: { some: { isActive: true, packagePrice: { planId: { in: parsedPlanIds } } } } }
+          ]
+        });
+      }
+    } else {
+      const targetPkg = packageId || planId;
+      if (targetPkg && targetPkg !== 'all') {
+        const parsedPkgId = parseInt(targetPkg);
+        if (!isNaN(parsedPkgId)) {
+          andConditions.push({
+            OR: [
+              { subscribedPkgId: parsedPkgId },
+              { assignedPkg: parsedPkgId },
+              { packagePrice: { id: parsedPkgId } },
+              { subscribedPkg: { planId: parsedPkgId } },
+              { packagePrice: { planId: parsedPkgId } },
+              { customerSubscriptions: { some: { package: parsedPkgId, isActive: true } } },
+              { customerSubscriptions: { some: { isActive: true, packagePrice: { planId: parsedPkgId } } } }
+            ]
+          });
+        }
+      }
+    }
+
+    if (duration && duration !== 'all') {
+      const cleanDuration = String(duration).trim();
+      andConditions.push({
+        OR: [
+          { subscribedPkg: { packageDuration: cleanDuration } },
+          { packagePrice: { packageDuration: cleanDuration } },
+          { customerSubscriptions: { some: { isActive: true, packagePrice: { packageDuration: cleanDuration } } } }
+        ]
+      });
+    }
+
+    if (poolNames && poolNames !== 'all') {
+      const parsedPools = String(poolNames)
+        .split(',')
+        .map(v => v.trim())
+        .filter(Boolean);
+      if (parsedPools.length > 0) {
+        andConditions.push({
+          OR: [
+            { subscribedPkg: { packagePlanDetails: { framedPoolValue: { in: parsedPools } } } },
+            { packagePrice: { packagePlanDetails: { framedPoolValue: { in: parsedPools } } } },
+            { customerSubscriptions: { some: { isActive: true, packagePrice: { packagePlanDetails: { framedPoolValue: { in: parsedPools } } } } } }
+          ]
+        });
+      }
+    }
+
+    const normalizedExpiryFilter = String(expiryFilter || 'all').trim().toLowerCase();
+    if (normalizedExpiryFilter && normalizedExpiryFilter !== 'all') {
+      const now = new Date();
+      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      const tomorrowStart = new Date(todayStart);
+      tomorrowStart.setDate(tomorrowStart.getDate() + 1);
+      const tomorrowEnd = new Date(todayEnd);
+      tomorrowEnd.setDate(tomorrowEnd.getDate() + 1);
+      const soon3DaysEnd = new Date(todayEnd);
+      soon3DaysEnd.setDate(soon3DaysEnd.getDate() + 3);
+      const soon7DaysEnd = new Date(todayEnd);
+      soon7DaysEnd.setDate(soon7DaysEnd.getDate() + 7);
+
+      const parseDateStart = (val) => {
+        if (!val) return todayStart;
+        const d = new Date(val);
+        if (isNaN(d.getTime())) return todayStart;
+        d.setHours(0, 0, 0, 0);
+        return d;
+      };
+      const parseDateEnd = (val) => {
+        if (!val) return todayEnd;
+        const d = new Date(val);
+        if (isNaN(d.getTime())) return todayEnd;
+        d.setHours(23, 59, 59, 999);
+        return d;
+      };
+
+      if (normalizedExpiryFilter === 'expired') {
+        andConditions.push({
+          OR: [
+            {
+              customerSubscriptions: {
+                some: {
+                  isActive: true,
+                  planEnd: { lt: todayStart }
+                }
+              }
+            },
+            {
+              onboardStatus: 'expired_package'
+            }
+          ]
+        });
+      } else if (normalizedExpiryFilter === 'expiring_today') {
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              planEnd: { gte: todayStart, lte: todayEnd }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'expiring_tomorrow') {
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              planEnd: { gte: tomorrowStart, lte: tomorrowEnd }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'expiring_soon') {
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              planEnd: { gte: todayStart, lte: soon3DaysEnd }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'expiring_7_days') {
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              planEnd: { gte: todayStart, lte: soon7DaysEnd }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'expiring_custom') {
+        const rangeStart = parseDateStart(from);
+        const rangeEnd = parseDateEnd(to || from);
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              planEnd: { gte: rangeStart, lte: rangeEnd }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'free') {
+        andConditions.push({ isFree: true });
+      } else if (normalizedExpiryFilter === 'new_range') {
+        const rangeStart = parseDateStart(from);
+        const rangeEnd = parseDateEnd(to);
+        andConditions.push({ createdAt: { gte: rangeStart, lte: rangeEnd } });
+      } else if (normalizedExpiryFilter === 'renewed_range') {
+        const rangeStart = parseDateStart(from);
+        const rangeEnd = parseDateEnd(to);
+        andConditions.push({
+          createdAt: { lt: rangeStart },
+          customerSubscriptions: {
+            some: {
+              isActive: true,
+              planStart: { gte: rangeStart, lte: rangeEnd }
+            }
+          }
+        });
+      }
+    }
+
+    const fetchAll = String(limit).toLowerCase() === 'all';
+    const parsedLimit = Math.max(1, parseInt(limit) || 20);
+    const parsedPage = Math.max(1, parseInt(page) || 1);
+    const skip = (parsedPage - 1) * parsedLimit;
+
+    const onlineFilter = String(onlineStatus || 'all').trim().toLowerCase();
+    let prefetchedActiveUsernameSet = null;
+    if (onlineFilter === 'online' || onlineFilter === 'offline') {
+      let activeUsernames = [];
+      try {
+        const { RadiusClient } = require('../services/radiusClient');
+        const radius = await RadiusClient.create(req.ispId);
+        if (radius) {
+          const sessions = await radius.getActiveSessions();
+          const active = Array.isArray(sessions)
+            ? sessions.filter(s => !s?.acctstoptime || s.acctstoptime === '0000-00-00 00:00:00')
+            : [];
+          activeUsernames = Array.from(new Set(
+            active.map(s => String(s?.username || s?.UserName || '').trim()).filter(Boolean)
+          ));
+          prefetchedActiveUsernameSet = new Set(activeUsernames.map(u => u.toLowerCase()));
+        }
+      } catch (rErr) {
+        console.warn('[listCustomers] onlineStatus lookup warning:', rErr.message);
+      }
+
+      if (onlineFilter === 'online') {
+        if (activeUsernames.length === 0) {
+          return res.json({
+            data: [],
+            pagination: {
+              page: fetchAll ? 1 : parsedPage,
+              limit: fetchAll ? 0 : parsedLimit,
+              total: 0,
+              totalPages: 0
+            }
+          });
+        }
+        andConditions.push({
+          connectionUsers: {
+            some: {
+              username: { in: activeUsernames },
+              isDeleted: false
+            }
+          }
+        });
+      } else if (onlineFilter === 'offline' && activeUsernames.length > 0) {
+        andConditions.push({
+          NOT: {
+            connectionUsers: {
+              some: {
+                username: { in: activeUsernames },
+                isDeleted: false
+              }
+            }
+          }
+        });
+      }
+    }
+
+    if (organizationId && organizationId !== 'all' && !branchFilter) {
+      const orgId = parseInt(organizationId);
+      if (!isNaN(orgId)) {
+        andConditions.push({
+          OR: [
+            { branchId: orgId },
+            { branch: { parentId: orgId } },
+            { subBranch: { parentId: orgId } }
           ]
         });
       }
@@ -2532,15 +3570,51 @@ async function listCustomers(req, res, next) {
     if (andConditions.length > 0) {
       where.AND = andConditions;
     }
+    let activeUsernameSet = prefetchedActiveUsernameSet || new Set();
+    const activeMacByUsername = new Map();
+    if (!shouldSkipSessions) {
+      try {
+        const sessions = await getCachedActiveRadiusSessions(req.ispId);
+        const active = Array.isArray(sessions)
+          ? sessions.filter(s => !s?.acctstoptime || s.acctstoptime === '0000-00-00 00:00:00')
+          : [];
+        if (!prefetchedActiveUsernameSet) {
+          activeUsernameSet = new Set(
+            active.map(s => String(s?.username || s?.UserName || '').trim().toLowerCase()).filter(Boolean)
+          );
+        }
+        for (const s of active) {
+          const uname = String(s?.username || s?.UserName || '').trim().toLowerCase();
+          if (!uname || activeMacByUsername.has(uname)) continue;
+          const resolvedMac = findMacAddress(
+            s?.callingstationid || s?.callingStationId || s?.mac,
+            eui64ToMac(s?.framedinterfaceid || s?.framedInterfaceId)
+          );
+          if (resolvedMac && resolvedMac !== 'N/A') {
+            activeMacByUsername.set(uname, resolvedMac);
+          }
+        }
+      } catch (_) {}
+    }
 
-    const fetchAll = String(limit).toLowerCase() === 'all';
-    const parsedLimit = Math.max(1, parseInt(limit) || 20);
-    const parsedPage = Math.max(1, parseInt(page) || 1);
-    const skip = (parsedPage - 1) * parsedLimit;
-    const [customers, total] = await Promise.all([
+    const [customers, total, statusGroups] = await Promise.all([
       req.prisma.customer.findMany({
         where,
-        include: {
+        include: isLightQuery ? {
+          lead: true,
+          packagePrice: { include: { packagePlanDetails: true } },
+          subscribedPkg: { include: { packagePlanDetails: true } },
+          membership: true,
+          connectionUsers: { where: { isDeleted: false } },
+          customerSubscriptions: {
+            where: { isActive: true },
+            take: 1,
+            orderBy: { createdAt: 'desc' },
+            include: { packagePrice: { include: { packagePlanDetails: true } } }
+          },
+          branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } }
+        } : {
           lead: true,
           packagePrice: { include: { packagePlanDetails: true } },
           subscribedPkg: { include: { packagePlanDetails: true } },
@@ -2560,20 +3634,27 @@ async function listCustomers(req, res, next) {
             include: { service: true }
           },
           customerType: true,
-          branch: { select: { id: true, name: true } },
-          subBranch: { select: { id: true, name: true } }
+          branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } }
         },
         orderBy: { [sortBy]: sortOrder },
         ...(fetchAll ? {} : { skip, take: parsedLimit })
       }),
-      req.prisma.customer.count({ where })
+      isLightQuery ? Promise.resolve(0) : req.prisma.customer.count({ where }),
+      isLightQuery ? Promise.resolve([]) : req.prisma.customer.groupBy({
+        by: ['status'],
+        where,
+        _count: { _all: true }
+      }).catch(() => [])
     ]);
 
     // Enrich serviceDetails with VLAN objects
-    await enrichServiceDetailsWithVlans(req.prisma, customers);
+    if (!isLightQuery) {
+      await enrichServiceDetailsWithVlans(req.prisma, customers);
+    }
 
     // Flatten lead fields for API consistency
-    const portalUsers = await req.prisma.user.findMany({
+    const portalUsers = isLightQuery ? [] : await req.prisma.user.findMany({
       where: {
         ispId: req.ispId,
         isDeleted: false,
@@ -2587,11 +3668,128 @@ async function listCustomers(req, res, next) {
     });
     const portalUserMap = new Map(portalUsers.map(user => [user.customerId, user]));
 
+    // Batch-lookup TR-069 / ACS & OLT ONT status + RX/TX power + MAC for the current page's customers/devices
+    const pageCustomerIds = customers.map(c => c.id);
+    const pageLeadIds = Array.from(new Set(customers.map(c => c.leadId).filter(Boolean)));
+    const pageSerials = Array.from(new Set(
+      customers.flatMap(c => (c.devices || []).flatMap(d => [
+        String(d?.serialNumber || '').trim(),
+        String(d?.ponSerial || '').trim()
+      ])).filter(s => s && !['null', 'undefined', 'n/a'].includes(s.toLowerCase()))
+    ));
+    const tr069StatusBySerial = new Map();
+    const tr069PowerBySerial = new Map();
+    const tr069MacBySerial = new Map();
+    const tr069MacByLeadId = new Map();
+    if ((pageSerials.length > 0 || pageLeadIds.length > 0) && req.prisma.tr069Device) {
+      try {
+        const trOr = [];
+        if (pageSerials.length > 0) trOr.push({ serialNumber: { in: pageSerials } });
+        if (pageLeadIds.length > 0) trOr.push({ leadId: { in: pageLeadIds } });
+        const acsRows = await req.prisma.tr069Device.findMany({
+          where: { isDeleted: false, OR: trOr },
+          select: { leadId: true, serialNumber: true, status: true, lastContact: true, rxPower: true, macAddress: true }
+        });
+        const fiveMinAgo = Date.now() - 5 * 60 * 1000;
+        for (const row of acsRows) {
+          const snKey = String(row.serialNumber || '').trim().toLowerCase();
+          const isOnline =
+            String(row.status || '').toLowerCase() === 'online' ||
+            (row.lastContact && new Date(row.lastContact).getTime() > fiveMinAgo);
+          if (snKey) tr069StatusBySerial.set(snKey, isOnline ? 'online' : 'offline');
+          if (snKey && row.rxPower !== null && row.rxPower !== undefined && Number.isFinite(Number(row.rxPower))) {
+            tr069PowerBySerial.set(snKey, Number(row.rxPower));
+          }
+          const mac = findMacAddress(row.macAddress);
+          if (mac && mac !== 'N/A') {
+            if (snKey && !tr069MacBySerial.has(snKey)) tr069MacBySerial.set(snKey, mac);
+            if (row.leadId && !tr069MacByLeadId.has(row.leadId)) tr069MacByLeadId.set(row.leadId, mac);
+          }
+        }
+      } catch (_) {}
+    }
+
+    const ontPowerByCustomerId = new Map();
+    const ontPowerBySerial = new Map();
+    if ((pageCustomerIds.length > 0 || pageSerials.length > 0) && req.prisma.oNT) {
+      try {
+        const ontOrFilters = [];
+        if (pageCustomerIds.length > 0) ontOrFilters.push({ customerId: { in: pageCustomerIds } });
+        if (pageSerials.length > 0) ontOrFilters.push({ serialNumber: { in: pageSerials } });
+        const ontRows = await req.prisma.oNT.findMany({
+          where: {
+            ispId: req.ispId,
+            isDeleted: false,
+            OR: ontOrFilters
+          },
+          orderBy: { lastSync: 'desc' },
+          select: {
+            customerId: true,
+            serialNumber: true,
+            rxPower: true,
+            txPower: true
+          }
+        });
+        for (const row of ontRows) {
+          const rx = row.rxPower !== null && row.rxPower !== undefined && Number.isFinite(Number(row.rxPower)) ? Number(row.rxPower) : null;
+          const tx = row.txPower !== null && row.txPower !== undefined && Number.isFinite(Number(row.txPower)) ? Number(row.txPower) : null;
+          if (row.customerId && !ontPowerByCustomerId.has(row.customerId) && (rx !== null || tx !== null)) {
+            ontPowerByCustomerId.set(row.customerId, { rxPower: rx, txPower: tx });
+          }
+          if (row.serialNumber) {
+            const snKey = String(row.serialNumber).trim().toLowerCase();
+            if (snKey && !ontPowerBySerial.has(snKey) && (rx !== null || tx !== null)) {
+              ontPowerBySerial.set(snKey, { rxPower: rx, txPower: tx });
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
     const transformed = customers.map(c => {
       const meta = c.lead?.metadata ? (typeof c.lead.metadata === 'string' ? JSON.parse(c.lead.metadata) : c.lead.metadata) : null;
       const portalUser = portalUserMap.get(c.id) || null;
+      const isRadiusOnline = (c.connectionUsers || []).some(cu => activeUsernameSet.has(String(cu.username || '').trim().toLowerCase()));
+      const validDeviceSerials = (c.devices || [])
+        .flatMap(d => [String(d?.serialNumber || '').trim(), String(d?.ponSerial || '').trim()])
+        .filter(s => s && !['null', 'undefined', 'n/a'].includes(s.toLowerCase()));
+      let ontRealtimeStatus = 'N/A';
+      if (validDeviceSerials.length > 0) {
+        const anyAcsOnline = validDeviceSerials.some(s => tr069StatusBySerial.get(s.toLowerCase()) === 'online');
+        ontRealtimeStatus = anyAcsOnline ? 'online' : 'offline';
+      }
+      const customerOntPower = ontPowerByCustomerId.get(c.id);
+      const serialOntPower = validDeviceSerials.map(s => ontPowerBySerial.get(s.toLowerCase())).find(Boolean);
+      const acsRxPower = validDeviceSerials.map(s => tr069PowerBySerial.get(s.toLowerCase())).find(v => v !== undefined);
+      const rxPower = customerOntPower?.rxPower ?? serialOntPower?.rxPower ?? acsRxPower ?? null;
+      const txPower = customerOntPower?.txPower ?? serialOntPower?.txPower ?? null;
+      const resolvedBranch = c.subBranch || c.branch || null;
+      const resolvedOrg = c.subBranch?.parent || c.branch?.parent || c.branch || null;
+      const constructedAddress = [c.lead?.street, meta?.city, c.lead?.district, c.lead?.province].filter(Boolean).join(', ');
+      const resolvedAddress = c.lead?.address || constructedAddress || null;
+      const sessionMac = (c.connectionUsers || [])
+        .map(cu => activeMacByUsername.get(String(cu.username || '').trim().toLowerCase()))
+        .find(Boolean) || null;
+      const deviceMacRaw = (c.devices || [])
+        .map(d => findMacAddress(d?.macAddress))
+        .find(m => m && m !== 'N/A') || null;
+      const acsMac = validDeviceSerials.map(s => tr069MacBySerial.get(s.toLowerCase())).find(Boolean)
+        || (c.leadId ? tr069MacByLeadId.get(c.leadId) : null)
+        || null;
+      const resolvedMacAddress = sessionMac || deviceMacRaw || acsMac || null;
+
       return {
         ...c,
+        radiusRealtimeStatus: (c.connectionUsers && c.connectionUsers.length > 0) ? (isRadiusOnline ? 'online' : 'offline') : 'N/A',
+        macAddress: resolvedMacAddress,
+        radiusMacAddress: sessionMac,
+        ontRealtimeStatus,
+        rxPower,
+        txPower,
+        organizationName: resolvedOrg?.name || null,
+        organizationCode: resolvedOrg?.code || null,
+        branchName: resolvedBranch?.name || null,
+        branchCode: resolvedBranch?.code || null,
         portalUser,
         profilePicture: portalUser?.profilePicture || null,
         firstName: c.lead?.firstName,
@@ -2607,15 +3805,58 @@ async function listCustomers(req, res, next) {
         district: c.lead?.district,
         state: c.lead?.province,
         zipCode: meta?.zipCode || null,
-        address: c.lead?.address,
+        address: resolvedAddress,
         convertedAt: c.lead?.convertedAt,
         source: c.lead?.source || null,
         notes: c.lead?.notes || null,
         age: meta?.age || null,
-        fullAddress: meta?.fullAddress || c.lead?.address || null,
+        fullAddress: meta?.fullAddress || resolvedAddress || null,
         lead: undefined
       };
     });
+
+    const summaryCounts = { total: 0, active: 0, inactive: 0, suspended: 0 };
+    if (Array.isArray(statusGroups)) {
+      for (const g of statusGroups) {
+        const cnt = Number(g._count?._all || 0);
+        const st = String(g.status || '').toLowerCase();
+        summaryCounts.total += cnt;
+        if (st === 'active') summaryCounts.active += cnt;
+        else if (st === 'suspended') summaryCounts.suspended += cnt;
+        else summaryCounts.inactive += cnt;
+      }
+    }
+
+    let matchedCustomerOnline = 0;
+    if (activeUsernameSet.size > 0 && !isLightQuery) {
+      const connRows = await req.prisma.connectionUser.findMany({
+        where: {
+          isDeleted: false,
+          customer: where
+        },
+        select: { customerId: true, username: true }
+      }).catch(() => []);
+      const matchedCustomerIds = new Set();
+      for (const row of connRows) {
+        const uname = String(row.username || '').trim().toLowerCase();
+        if (uname && activeUsernameSet.has(uname)) {
+          matchedCustomerIds.add(row.customerId);
+        }
+      }
+      matchedCustomerOnline = matchedCustomerIds.size;
+    }
+    const hasFilterQuery = Boolean(
+      (search && String(search).trim()) ||
+      (area && String(area).trim()) ||
+      (status && status !== 'all') ||
+      (onlineStatus && onlineStatus !== 'all') ||
+      (expiryFilter && expiryFilter !== 'all') ||
+      (packageId && packageId !== 'all') ||
+      (planId && planId !== 'all') ||
+      (queryBranchId && queryBranchId !== 'all') ||
+      (organizationId && organizationId !== 'all')
+    );
+    const scopedOnlineCount = matchedCustomerOnline || (branchFilter || hasFilterQuery ? 0 : activeUsernameSet.size);
 
     return res.json({
       data: transformed,
@@ -2624,6 +3865,13 @@ async function listCustomers(req, res, next) {
         limit: fetchAll ? total : parsedLimit,
         total,
         totalPages: fetchAll ? 1 : Math.ceil(total / parsedLimit)
+      },
+      summary: {
+        ...summaryCounts,
+        online: scopedOnlineCount,
+        activeConnections: activeUsernameSet.size,
+        matchedCustomerOnline,
+        isBranchScoped: Boolean(branchFilter)
       }
     });
   } catch (err) {
@@ -2638,7 +3886,9 @@ async function listCustomers(req, res, next) {
  */
 async function getCustomerById(req, res, next) {
   try {
-    await deactivateExpiredCustomers(req.prisma, req.ispId);
+    const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+    await ensureFinanceSchemaOnce(req.prisma);
+    deactivateExpiredCustomers(req.prisma, req.ispId).catch(() => {});
     const id = Number(req.params.id);
     if (isNaN(id)) return res.status(400).json({ error: "Invalid ID" });
 
@@ -2663,9 +3913,10 @@ async function getCustomerById(req, res, next) {
           include: { service: true }
         },
         customerType: true,
-        subBranch: { select: { id: true, name: true } },
+        branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true } } } } } },
+        subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true } } } } } },
         orders: {
-          where: { isActive: true, isDeleted: false },
+          where: { isDeleted: false },
           include: { items: true, packagePrice: { include: { packagePlanDetails: true } } },
           orderBy: { orderDate: 'desc' }
         },
@@ -2677,55 +3928,378 @@ async function getCustomerById(req, res, next) {
       return res.status(404).json({ error: "Customer not found" });
     }
 
+    // Keep customer's subBranch/branch in sync if Lead has a subBranchId that wasn't copied to customer yet
+    if (!customer.subBranchId && customer.lead?.subBranchId) {
+      const syncedBranchId = customer.lead.branchId || customer.branchId || null;
+      const syncedSubBranchId = Number(customer.lead.subBranchId);
+      await req.prisma.customer.update({
+        where: { id: customer.id },
+        data: {
+          subBranchId: syncedSubBranchId,
+          ...(syncedBranchId && !customer.branchId ? { branchId: Number(syncedBranchId) } : {})
+        }
+      }).catch(() => {});
+      const syncedSubBranch = await req.prisma.branch.findUnique({
+        where: { id: syncedSubBranchId },
+        select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } }
+      });
+      if (syncedSubBranch) {
+        customer.subBranchId = syncedSubBranchId;
+        customer.subBranch = syncedSubBranch;
+      }
+    }
+
+    // Fallback: if no active subscription row exists (e.g. imported/migrated/deactivated),
+    // surface the latest subscription record so Grace Period / Set Expiry controls remain accessible.
+    if (!customer.customerSubscriptions || customer.customerSubscriptions.length === 0) {
+      const latestAnySub = await req.prisma.customerSubscription.findFirst({
+        where: { customerId: id },
+        include: { packagePrice: { include: { packagePlanDetails: true } } },
+        orderBy: [{ id: 'desc' }]
+      });
+      if (latestAnySub) {
+        customer.customerSubscriptions = [latestAnySub];
+      }
+    }
+
     // Package creation stores its configured add-ons in the explicit join
     // table. Attach those definitions to every order so profile billing can
     // show the same itemized amounts, tax and TSC rules as the invoice.
+    const pkgChargeJoinModel = req.prisma.packageOneTimeCharge || req.prisma.packageonetimecharges;
     const packageIds = [...new Set((customer.orders || []).map(order => order.package).filter(Boolean))];
-    const packagesWithCharges = packageIds.length
-      ? await req.prisma.packagePrice.findMany({
-          where: { id: { in: packageIds } },
-          include: { oneTimeCharges: { where: { isDeleted: false }, orderBy: { id: 'asc' } } }
-        })
+    const packageLinks = (packageIds.length && pkgChargeJoinModel)
+      ? await pkgChargeJoinModel.findMany({ where: { A: { in: packageIds } } }).catch(() => [])
       : [];
+    const chargeIds = [...new Set(packageLinks.map(link => link.B))];
+    const packageCharges = chargeIds.length
+      ? await req.prisma.OneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false }, orderBy: { id: 'asc' } })
+      : [];
+    const chargeById = new Map(packageCharges.map(charge => [charge.id, charge]));
     const chargesByPackage = new Map();
-    for (const pkg of packagesWithCharges) {
-      chargesByPackage.set(pkg.id, pkg.oneTimeCharges || []);
+    for (const link of packageLinks) {
+      const charge = chargeById.get(link.B);
+      if (!charge) continue;
+      const charges = chargesByPackage.get(link.A) || [];
+      charges.push(charge);
+      chargesByPackage.set(link.A, charges);
     }
-    const firstOrderIdByPackage = new Map();
+    const { resolveCustomerReseller, formatPaymentModeLabel } = require('../services/accountingInvoice.service');
+    const isResellerCustomer = resolveCustomerReseller(customer);
+    const customerPaymentMethodIds = [...new Set((customer.orders || []).map(o => o.paymentMethodId).filter(Boolean))];
+    const customerPaymentMethods = customerPaymentMethodIds.length
+      ? await req.prisma.billingPaymentMethod.findMany({ where: { id: { in: customerPaymentMethodIds }, ispId: customer.ispId }, select: { id: true, name: true } }).catch(() => [])
+      : [];
+    const paymentMethodNameById = new Map(customerPaymentMethods.map(m => [m.id, m.name]));
+
+    let firstNonTrialOrderId = null;
+    let earliestAnyNonZeroOrderId = null;
     for (const order of customer.orders || []) {
-      if (!order.package || Number(order.totalAmount || 0) <= 0) continue;
-      const current = firstOrderIdByPackage.get(order.package);
-      if (current === undefined || order.id < current) firstOrderIdByPackage.set(order.package, order.id);
+      if (order.package && Number(order.totalAmount || 0) > 0) {
+        if (earliestAnyNonZeroOrderId === null || order.id < earliestAnyNonZeroOrderId) {
+          earliestAnyNonZeroOrderId = order.id;
+        }
+      }
+      const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
+      if (isCancelledOrder || !order.package || Number(order.totalAmount || 0) <= 0) continue;
+      if (firstNonTrialOrderId === null || order.id < firstNonTrialOrderId) {
+        firstNonTrialOrderId = order.id;
+      }
     }
-    customer.orders = (customer.orders || []).map(order => {
-      const isTrialOrder = Number(order.totalAmount || 0) === 0;
-      const isRenewalOrder = !isTrialOrder && firstOrderIdByPackage.has(order.package) && order.id !== firstOrderIdByPackage.get(order.package);
-      const customPrices = order.packagePrice?.addonPricesJson ? JSON.parse(order.packagePrice.addonPricesJson) : {};
-      return {
-        ...order,
+    const { isDropWireCharge: isDropWireOtc } = require('../utils/dropWireHelper');
+    const customerDropWireMeters = Number(customer.dropWireMeters || 0);
+    const isTaxItemName = (name = '') => {
+      const cleaned = String(name || '').trim().toLowerCase();
+      return cleaned === 'taxes & vat' || cleaned === 'tax & vat' || cleaned === 'vat' || cleaned === 'tax' || cleaned === 'taxes' || /^taxes\s*&\s*vat/i.test(cleaned);
+    };
+    let tscRateForHeal = null;
+    const mappedOrders = [];
+    for (const order of (customer.orders || [])) {
+      const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
+      const cancelDetailItem = (order.items || []).find(it => String(it.referenceId || '').toUpperCase() === 'CANCELLED' || /^cancelled:/i.test(String(it.itemName || '')));
+      const isTrialOrder = !isCancelledOrder && Number(order.totalAmount || 0) === 0;
+      const matchesRenewPricing = Boolean(
+        customer.isRechargeable &&
+        Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
+        Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
+        Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
+          Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
+      );
+      const isRenewalOrder = !isCancelledOrder && !isTrialOrder && Boolean(
+        (firstNonTrialOrderId !== null && order.id !== firstNonTrialOrderId) ||
+        (customer.isRechargeable && earliestAnyNonZeroOrderId !== null && order.id > earliestAnyNonZeroOrderId) ||
+        (customer.isRechargeable && !order.isPaid) ||
+        matchesRenewPricing
+      );
+      const customPrices = order.packagePrice?.addonPricesJson
+        ? (typeof order.packagePrice.addonPricesJson === 'string' ? JSON.parse(order.packagePrice.addonPricesJson) : order.packagePrice.addonPricesJson)
+        : {};
+      const allPkgChargesForOrder = chargesByPackage.get(order.package) || order.packagePrice?.oneTimeCharges || [];
+      const nonRecurringRefs = new Set(
+        allPkgChargesForOrder
+          .filter(c => c && c.isRenewal !== true && c.referenceId)
+          .map(c => String(c.referenceId).trim().toUpperCase())
+      );
+      const nonRecurringNames = new Set(
+        allPkgChargesForOrder
+          .filter(c => c && c.isRenewal !== true && c.name)
+          .map(c => String(c.name).trim().toLowerCase())
+      );
+      const packageItems = isTrialOrder ? [] : allPkgChargesForOrder
+        .filter(item => !isRenewalOrder || item.isRenewal === true)
+        .map(item => {
+          const unitRate = Number(customPrices[String(item.id)] !== undefined ? customPrices[String(item.id)] : (item.amount || 0));
+          const isDw = !isRenewalOrder && customerDropWireMeters > 0 && isDropWireOtc(item);
+          const qty = isDw ? customerDropWireMeters : 1;
+          const amount = Math.round(unitRate * qty * 100) / 100;
+          return {
+            ...item,
+            name: isDw ? `${item.name || 'Drop Wire'} (${customerDropWireMeters}m x ${unitRate})` : item.name,
+            qty,
+            unitPrice: unitRate,
+            amount
+          };
+        });
+
+      let hydratedOrder = order;
+      // On renewal/rechargeable orders, never show non-recurring hardware/one-time charges (Drop Wire, Router, Service Charge)
+      // that may have been mistakenly attached when order.totalAmount equals renewal pricing.
+      if (isRenewalOrder && Array.isArray(order.items) && order.items.length > 0 && (nonRecurringRefs.size > 0 || nonRecurringNames.size > 0)) {
+        const isNonRecurringChargeItem = (it) => {
+          if (!it || Number(it.itemPrice || 0) < 0 || isTaxItemName(it.itemName)) return false;
+          const rKey = it.referenceId ? String(it.referenceId).trim().toUpperCase() : '';
+          const nKey = String(it.itemName || '').trim().toLowerCase().replace(/\s*\([^)]*\)\s*$/, '').trim();
+          return (rKey && nonRecurringRefs.has(rKey)) || (nKey && nonRecurringNames.has(nKey)) || isDropWireOtc(it);
+        };
+        const strayNonRecurring = order.items.filter(isNonRecurringChargeItem);
+        if (strayNonRecurring.length > 0 && (matchesRenewPricing || !order.isPaid)) {
+          const keptItems = order.items.filter(it => !isNonRecurringChargeItem(it));
+          hydratedOrder = { ...order, items: keptItems };
+        }
+      }
+      // Auto-heal unpaid initial orders that either:
+      // (a) only saved a single legacy package summary row, OR
+      // (b) saved package items without Taxes & VAT (causing totalAmount mismatch like 12656.25 vs 18613.25), OR
+      // (c) point to an older package after the customer's subscribedPkgId was changed before payment.
+      if (!isCancelledOrder && !order.isPaid && !isTrialOrder && !isRenewalOrder && !customer.isFree) {
+        const nonTaxItems = (order.items || []).filter(it => !isTaxItemName(it.itemName));
+        const hasTaxRow = (order.items || []).some(it => isTaxItemName(it.itemName));
+        const hasManualDiscount = nonTaxItems.some(it => Number(it.itemPrice || 0) < 0);
+
+        // If the customer's current subscribedPkgId differs from this unpaid initial order's package (and no manual discount was applied),
+        // align packageItems to the customer's active subscribedPkgId so the invoice matches Package Creation.
+        let effectivePkgId = order.package;
+        let effectivePackageItems = packageItems;
+        if (!hasManualDiscount && customer.subscribedPkgId && Number(customer.subscribedPkgId) !== Number(order.package)) {
+          const subLinks = pkgChargeJoinModel
+            ? await pkgChargeJoinModel.findMany({ where: { A: Number(customer.subscribedPkgId) } }).catch(() => [])
+            : [];
+          const subChargeIds = subLinks.map(l => Number(l.B)).filter(Boolean);
+          const subCharges = subChargeIds.length
+            ? await req.prisma.oneTimeCharge.findMany({ where: { id: { in: subChargeIds }, isDeleted: false }, orderBy: { id: 'asc' } }).catch(() => [])
+            : [];
+          if (subCharges.length > 0 && customer.subscribedPkg) {
+            const subCustomPrices = customer.subscribedPkg.addonPricesJson
+              ? (typeof customer.subscribedPkg.addonPricesJson === 'string'
+                  ? JSON.parse(customer.subscribedPkg.addonPricesJson)
+                  : customer.subscribedPkg.addonPricesJson)
+              : {};
+            effectivePkgId = Number(customer.subscribedPkgId);
+            effectivePackageItems = subCharges.map(item => {
+              const unitRate = Number(subCustomPrices[String(item.id)] !== undefined ? subCustomPrices[String(item.id)] : (item.amount || 0));
+              const isDw = customerDropWireMeters > 0 && isDropWireOtc(item);
+              const qty = isDw ? customerDropWireMeters : 1;
+              return {
+                ...item,
+                name: isDw ? `${item.name || 'Drop Wire'} (${customerDropWireMeters}m x ${unitRate})` : item.name,
+                qty,
+                unitPrice: unitRate,
+                amount: Math.round(unitRate * qty * 100) / 100
+              };
+            });
+          }
+        }
+
+        if (effectivePackageItems.length > 0) {
+          const pkgItemRefs = new Set(effectivePackageItems.filter(p => p.referenceId).map(p => String(p.referenceId).trim().toUpperCase()));
+          const isLegacySinglePkgRow =
+            nonTaxItems.length === 0 ||
+            (
+              nonTaxItems.length === 1 &&
+              !(nonTaxItems[0].referenceId && pkgItemRefs.has(String(nonTaxItems[0].referenceId).trim().toUpperCase())) &&
+              (
+                (order.packagePrice?.referenceId && String(nonTaxItems[0].referenceId || '').trim().toUpperCase() === String(order.packagePrice.referenceId).trim().toUpperCase()) ||
+                (order.packagePrice?.packageName && String(nonTaxItems[0].itemName || '').trim().toLowerCase() === String(order.packagePrice.packageName).trim().toLowerCase())
+              )
+            );
+          const pkgOutOfSync = Number(effectivePkgId || 0) !== Number(order.package || 0);
+
+          if (tscRateForHeal === null) {
+            const tscSetting = await req.prisma.iSPSettings.findFirst({
+              where: { ispId: req.ispId, key: 'tscPercentage' },
+              select: { value: true }
+            }).catch(() => null);
+            const parsedTsc = parseFloat(tscSetting?.value);
+            tscRateForHeal = !isNaN(parsedTsc) && parsedTsc >= 0 ? parsedTsc : 10;
+          }
+
+          let itemsSubtotal = 0;
+          let itemsTsc = 0;
+          let taxableAmount = 0;
+          const nextDetails = [];
+          const customerDevicesList = Array.isArray(customer.devices) ? customer.devices : [];
+          for (const pItem of effectivePackageItems) {
+            const amt = Number(pItem.amount || 0);
+            const itemTsc = pItem.isTscApplicable === true && amt > 0 ? (amt * tscRateForHeal) / 100 : 0;
+            itemsSubtotal += amt;
+            itemsTsc += itemTsc;
+            if (pItem.isTaxable !== false) taxableAmount += amt + itemTsc;
+
+            const cType = String(pItem.itemType || '').toUpperCase();
+            const baseOtcName = String(pItem.name || 'One-Time Charge').trim();
+            const isDwOtc = cType === 'DROP_WIRE' || /drop\s*wire/i.test(baseOtcName) || String(pItem.referenceId || '').toUpperCase() === 'INT-DW';
+            const isOntOtc = cType === 'ONT' || /\bont\b/i.test(baseOtcName) || String(pItem.referenceId || '').toUpperCase() === 'INT-DR';
+            const isRouterOtc = cType === 'ROUTER' || /router/i.test(baseOtcName);
+            const isStbOtc = cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(baseOtcName);
+
+            let matchedDev = null;
+            if (isDwOtc) {
+              matchedDev = customerDevicesList.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
+            } else if (isOntOtc || isRouterOtc) {
+              matchedDev = customerDevicesList.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || '').toUpperCase()))
+                || customerDevicesList.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
+            } else if (isStbOtc) {
+              matchedDev = customerDevicesList.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
+            }
+
+            const selectedDevName = String(matchedDev?.accountingItemName || [matchedDev?.brand, matchedDev?.model].filter(Boolean).join(' ') || '').trim();
+            const matchedDevSerial = String(matchedDev?.serialNumber || matchedDev?.ponSerial || '').trim();
+            const matchedDevType = String(matchedDev?.deviceType || '').toUpperCase();
+
+            let resolvedItemName = baseOtcName;
+            if (selectedDevName) {
+              if (isOntOtc || isRouterOtc) {
+                const typePrefix = ['ONT', 'ONU'].includes(matchedDevType) ? 'ONT' : (matchedDevType === 'ROUTER' ? 'Router' : 'ONT');
+                resolvedItemName = matchedDevSerial
+                  ? `${typePrefix} - ${selectedDevName} - ${matchedDevSerial}`
+                  : `${typePrefix} - ${selectedDevName}`;
+              } else if (isDwOtc && selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()) {
+                resolvedItemName = `Drop Wire - ${selectedDevName}`;
+              } else if (selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()) {
+                resolvedItemName = matchedDevSerial
+                  ? `${baseOtcName} - ${selectedDevName} - ${matchedDevSerial}`
+                  : `${baseOtcName} - ${selectedDevName}`;
+              }
+            }
+
+            nextDetails.push({
+              itemName: resolvedItemName,
+              referenceId: pItem.referenceId || null,
+              itemPrice: amt
+            });
+          }
+          const vatAmount = Math.max(0, taxableAmount) * 0.13;
+          const totalTax = Math.max(0, Math.round((itemsTsc + vatAmount) * 100) / 100);
+          const computedGrandTotal = Math.max(0, Math.round((itemsSubtotal + itemsTsc + vatAmount) * 100) / 100);
+          if (totalTax > 0) {
+            nextDetails.push({ itemName: 'Taxes & VAT', referenceId: null, itemPrice: totalTax });
+          }
+
+          const isMissingTaxWithMismatch = !hasTaxRow && !hasManualDiscount && Math.abs(computedGrandTotal - Number(order.totalAmount || 0)) > 0.5;
+
+          if (isLegacySinglePkgRow || pkgOutOfSync || isMissingTaxWithMismatch) {
+            try {
+              const healed = await req.prisma.$transaction(async (tx) => {
+                await tx.orderDetail.deleteMany({ where: { orderId: order.id } });
+                await tx.orderDetail.createMany({
+                  data: nextDetails.map(d => ({ orderId: order.id, ...d }))
+                });
+                return await tx.customerOrderManagement.update({
+                  where: { id: order.id },
+                  data: {
+                    ...(pkgOutOfSync ? { package: effectivePkgId } : {}),
+                    totalAmount: computedGrandTotal
+                  },
+                  include: { items: { orderBy: { id: 'asc' } }, packagePrice: { include: { packagePlanDetails: true } } }
+                });
+              });
+              hydratedOrder = healed;
+              packageItems.splice(0, packageItems.length, ...effectivePackageItems);
+            } catch (healErr) {
+              console.warn('[getCustomerById] Failed to auto-heal unpaid initial order:', order.id, healErr.message);
+            }
+          }
+        }
+      }
+
+      const isCreditOrder = !isCancelledOrder && !hydratedOrder.isPaid && String(hydratedOrder.paymentId || '').toUpperCase().includes('CREDIT');
+      const paymentMethodLabel = isCancelledOrder
+        ? 'Cancelled'
+        : hydratedOrder.isPaid
+          ? formatPaymentModeLabel({
+              value: hydratedOrder.paymentId,
+              methodName: paymentMethodNameById.get(hydratedOrder.paymentMethodId) || hydratedOrder.paymentMethodName,
+              isReseller: isResellerCustomer
+            })
+          : isCreditOrder
+            ? formatPaymentModeLabel({ value: 'CREDIT', isCredit: true, isReseller: isResellerCustomer })
+            : null;
+
+      mappedOrders.push({
+        ...hydratedOrder,
+        isCancelled: isCancelledOrder,
+        isCredit: isCreditOrder,
+        isReseller: isResellerCustomer,
+        paymentMethodName: paymentMethodLabel,
+        cancelNote: cancelDetailItem?.itemName || null,
         isTrialOrder,
         isRenewalOrder,
-        packageItems: isTrialOrder ? [] : (chargesByPackage.get(order.package) || order.packagePrice?.oneTimeCharges || [])
-          .filter(item => !isRenewalOrder || item.isRenewal)
-          .map(item => ({
-            ...item,
-            amount: customPrices[String(item.id)] !== undefined ? customPrices[String(item.id)] : item.amount
-          }))
-      };
-    });
+        packageItems
+      });
+    }
+    customer.orders = mappedOrders;
 
-    // Enrich serviceDetails with VLAN objects
-    await enrichServiceDetailsWithVlans(req.prisma, customer);
+    // Enrich serviceDetails, inventoryItems, portalUser, realtime network status, and ONT optical levels in parallel
+    const deviceSerials = Array.from(new Set(
+      (customer.devices || [])
+        .flatMap(d => [String(d?.serialNumber || '').trim(), String(d?.ponSerial || '').trim()])
+        .filter(s => s && !['null', 'undefined', 'n/a'].includes(s.toLowerCase()))
+    ));
+    const ontWhereOr = [{ customerId: id }];
+    if (deviceSerials.length > 0) ontWhereOr.push({ serialNumber: { in: deviceSerials } });
 
-    const inventoryItems = await req.prisma.InventoryItem.findMany({
-      where: { customerId: id, ispId: req.ispId },
-      orderBy: { updatedAt: 'desc' }
-    });
+    const [, inventoryItems, portalUser, realtimeNet, ontRows, tr069Rows] = await Promise.all([
+      enrichServiceDetailsWithVlans(req.prisma, customer),
+      req.prisma.InventoryItem.findMany({
+        where: { customerId: id, ispId: req.ispId },
+        orderBy: { updatedAt: 'desc' }
+      }),
+      findPortalUserForCustomer(req.prisma, customer),
+      getRealtimeNetworkStatus(req.prisma, customer),
+      req.prisma.oNT
+        ? req.prisma.oNT.findMany({
+            where: { ispId: customer.ispId, isDeleted: false, OR: ontWhereOr },
+            orderBy: { lastSync: 'desc' },
+            select: { serialNumber: true, rxPower: true, txPower: true }
+          }).catch(() => [])
+        : Promise.resolve([]),
+      deviceSerials.length > 0 && req.prisma.tr069Device
+        ? req.prisma.tr069Device.findMany({
+            where: { serialNumber: { in: deviceSerials }, isDeleted: false },
+            select: { serialNumber: true, rxPower: true }
+          }).catch(() => [])
+        : Promise.resolve([])
+    ]);
 
-    const portalUser = await findPortalUserForCustomer(req.prisma, customer);
-
-    // Fetch realtime ONT and Radius statuses
-    const realtimeNet = await getRealtimeNetworkStatus(req.prisma, customer);
+    const matchedOntWithPower = (ontRows || []).find(
+      row =>
+        (row.rxPower !== null && row.rxPower !== undefined && Number.isFinite(Number(row.rxPower))) ||
+        (row.txPower !== null && row.txPower !== undefined && Number.isFinite(Number(row.txPower)))
+    );
+    const matchedAcsWithPower = (tr069Rows || []).find(
+      row => row.rxPower !== null && row.rxPower !== undefined && Number.isFinite(Number(row.rxPower))
+    );
+    const rxPower = matchedOntWithPower?.rxPower ?? matchedAcsWithPower?.rxPower ?? null;
+    const txPower = matchedOntWithPower?.txPower ?? null;
 
     // Let's enrich tr069Devices in response with realtime status if available
     const enrichedDevices = (customer.devices || []).map(d => {
@@ -2738,10 +4312,19 @@ async function getCustomerById(req, res, next) {
       return d;
     });
 
+    const resolvedBranch = customer.subBranch || customer.branch || null;
+    const resolvedOrg = customer.subBranch?.parent || customer.branch?.parent || customer.branch || null;
+
     // Flatten lead fields
     const leadMeta = customer.lead?.metadata ? (typeof customer.lead.metadata === 'string' ? JSON.parse(customer.lead.metadata) : customer.lead.metadata) : null;
+    const constructedAddress = [customer.lead?.street, leadMeta?.city || customer.city, customer.lead?.district, customer.lead?.province].filter(Boolean).join(', ');
+    const resolvedAddress = customer.lead?.address || constructedAddress || null;
     const response = {
       ...enrichCustomerDocumentFields(customer),
+      organizationName: resolvedOrg?.name || null,
+      organizationCode: resolvedOrg?.code || null,
+      branchName: resolvedBranch?.name || null,
+      branchCode: resolvedBranch?.code || null,
       devices: enrichedDevices,
       portalUser,
       profilePicture: portalUser?.profilePicture || null,
@@ -2758,6 +4341,10 @@ async function getCustomerById(req, res, next) {
       district: customer.lead?.district,
       state: customer.lead?.province,
       zipCode: leadMeta?.zipCode || customer.zipCode || '',
+      address: resolvedAddress,
+      fullAddress: leadMeta?.fullAddress || resolvedAddress || null,
+      rxPower,
+      txPower,
       // Keep the source lead available to provisioning forms. Location data is
       // commonly stored in lead.metadata and was previously discarded here.
       lead: customer.lead,
@@ -2782,28 +4369,42 @@ async function getCustomerById(req, res, next) {
 async function getCustomerByPhoneNumber(req, res, next) {
   try {
     const { phoneNumber } = req.body;
-    if (!phoneNumber) return res.status(400).json({ error: "Phone number is required" });
-
-    const cleanPhoneNumber = phoneNumber
-      .replace(/^\+977/, '')
-      .replace(/^977/, '')
-      .replace(/\D/g, '');
-
-    if (cleanPhoneNumber.length < 10) {
-      return res.status(400).json({ error: "Invalid phone number format" });
+    if (!phoneNumber || !String(phoneNumber).trim()) {
+      return res.status(400).json({ error: "Phone number is required" });
     }
+
+    const rawDigits = String(phoneNumber).replace(/\D/g, '');
+    // Strip international (00977 / 977) and domestic trunk (0) prefixes to normalize landlines & mobiles
+    let cleanPhoneNumber = rawDigits.replace(/^00977/, '').replace(/^977/, '');
+    if (cleanPhoneNumber.startsWith('0') && cleanPhoneNumber.length >= 8) {
+      cleanPhoneNumber = cleanPhoneNumber.slice(1);
+    }
+
+    // Internal PBX extensions (< 7 digits) or non-numeric caller IDs should not throw 400
+    if (cleanPhoneNumber.length < 7) {
+      return res.status(404).json({
+        error: "Customer not found",
+        message: `No customer found with phone number: ${phoneNumber}`
+      });
+    }
+
+    const candidates = [...new Set([
+      cleanPhoneNumber,
+      `0${cleanPhoneNumber}`,
+      `+977${cleanPhoneNumber}`,
+      `977${cleanPhoneNumber}`,
+      rawDigits,
+      ...(cleanPhoneNumber.length > 10 ? [cleanPhoneNumber.slice(-10)] : []),
+      ...(cleanPhoneNumber.length > 9 ? [cleanPhoneNumber.slice(-9)] : [])
+    ].filter(c => c && c.length >= 7))];
 
     const customer = await req.prisma.customer.findFirst({
       where: {
         lead: {
-          OR: [
-            { phoneNumber: { contains: cleanPhoneNumber } },
-            { phoneNumber: { contains: `+977${cleanPhoneNumber}` } },
-            { phoneNumber: { contains: `977${cleanPhoneNumber}` } },
-            { secondaryContactNumber: { contains: cleanPhoneNumber } },
-            { secondaryContactNumber: { contains: `+977${cleanPhoneNumber}` } },
-            { secondaryContactNumber: { contains: `977${cleanPhoneNumber}` } }
-          ]
+          OR: candidates.flatMap((val) => ([
+            { phoneNumber: { contains: val } },
+            { secondaryContactNumber: { contains: val } }
+          ]))
         },
         isDeleted: false,
         ispId: req.ispId
@@ -2823,7 +4424,7 @@ async function getCustomerByPhoneNumber(req, res, next) {
           orderBy: { createdAt: 'desc' }
         },
         orders: {
-          where: { isActive: true, isDeleted: false },
+          where: { isDeleted: false },
           include: { items: true, packagePrice: { include: { packagePlanDetails: true } } },
           orderBy: { orderDate: 'desc' }
         },
@@ -2884,12 +4485,12 @@ async function updateCustomer(req, res, next) {
       // Lead fields
       firstName, middleName, lastName,
       email, phoneNumber, secondaryPhone, secondaryContactNumber, gender,
-      streetAddress, street, city, district, state, province, zipCode, lat, lon,
+      address, streetAddress, street, city, district, state, province, zipCode, lat, lon,
 
       // Customer fields
       idNumber, panNumber,
       status, onboardStatus,
-      membershipId, existingISPId, customerTypeId, subBranchId, installedById, subscribedPkgId,
+      membershipId, existingISPId, customerTypeId, branchId, subBranchId, installedById, subscribedPkgId,
       isFree, freeCustomerSecretKey,
       deviceName, deviceMac, deviceBrand, deviceSerial, devicePonSerial,
       connectionType, vlanId, vlanPriority, oltId, splitterId, oltPort, splitterPort,
@@ -2950,16 +4551,36 @@ async function updateCustomer(req, res, next) {
     if (panNumber !== undefined) {
       customerUpdate.panNo = (panNumber && String(panNumber).trim()) || null;
     }
-    if (status !== undefined) customerUpdate.status = status;
+    if (status !== undefined) {
+      if (String(status).trim().toLowerCase() === 'trial' && String(existing.status || '').trim().toLowerCase() !== 'trial') {
+        const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+        const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin', 'isp admin'].includes(roleStr);
+        const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+        const denied = Array.isArray(req.user?.deniedPermissions) ? req.user.deniedPermissions : [];
+        const canChangeToTrial = isAdmin || (perms.includes('customer_change_to_trial') && !denied.includes('customer_change_to_trial'));
+        if (!canChangeToTrial) {
+          return res.status(403).json({
+            success: false,
+            error: 'Your role does not have permission to change customer status to Trial.'
+          });
+        }
+      }
+      customerUpdate.status = status;
+    }
     if (onboardStatus !== undefined) customerUpdate.onboardStatus = onboardStatus;
     if (membershipId !== undefined) customerUpdate.membershipId = membershipId ? Number(membershipId) : null;
     if (existingISPId !== undefined) customerUpdate.existingISPId = existingISPId ? Number(existingISPId) : null;
     if (customerTypeId !== undefined) customerUpdate.customerTypeId = customerTypeId ? Number(customerTypeId) : null;
+    if (branchId !== undefined) customerUpdate.branchId = branchId ? Number(branchId) : null;
     if (subBranchId !== undefined) customerUpdate.subBranchId = subBranchId ? Number(subBranchId) : null;
     if (installedById !== undefined) customerUpdate.installedById = installedById ? Number(installedById) : null;
     if (subscribedPkgId !== undefined) {
       customerUpdate.subscribedPkgId = subscribedPkgId ? Number(subscribedPkgId) : null;
       customerUpdate.assignedPkg = subscribedPkgId ? Number(subscribedPkgId) : null;
+    }
+    if (req.body.dropWireMeters !== undefined) {
+      const parsedDw = req.body.dropWireMeters === '' || req.body.dropWireMeters === null ? null : parseFloat(req.body.dropWireMeters);
+      customerUpdate.dropWireMeters = parsedDw !== null && !isNaN(parsedDw) && parsedDw >= 0 ? parsedDw : null;
     }
     if (isFree !== undefined) {
       const parsedIsFree = isFree === true || isFree === 'true';
@@ -2998,6 +4619,8 @@ async function updateCustomer(req, res, next) {
     if (rawStreet !== undefined) leadUpdate.street = (rawStreet && String(rawStreet).trim()) || null;
     if (district !== undefined) leadUpdate.district = (district && String(district).trim()) || null;
     if (rawProvince !== undefined) leadUpdate.province = (rawProvince && String(rawProvince).trim()) || null;
+    if (branchId !== undefined) leadUpdate.branchId = branchId ? Number(branchId) : null;
+    if (subBranchId !== undefined) leadUpdate.subBranchId = subBranchId ? Number(subBranchId) : null;
 
     // city, zipCode, lat, lon belong in Lead.metadata (NOT direct columns on Lead)
     let existingMeta = {};
@@ -3035,14 +4658,21 @@ async function updateCustomer(req, res, next) {
       leadUpdate.metadata = existingMeta;
     }
 
-    // Update formatted address if any address component is changed
-    if (rawStreet !== undefined || city !== undefined || district !== undefined || rawProvince !== undefined) {
+    // Update formatted address if explicit address or any address component is changed
+    if (address !== undefined) {
+      const cleanedAddress = (address && String(address).trim()) || null;
+      leadUpdate.address = cleanedAddress;
+      existingMeta.fullAddress = cleanedAddress;
+      leadUpdate.metadata = existingMeta;
+    } else if (rawStreet !== undefined || city !== undefined || district !== undefined || rawProvince !== undefined) {
       const curStreet = rawStreet !== undefined ? ((rawStreet && String(rawStreet).trim()) || null) : existing.lead?.street;
       const curCity = city !== undefined ? ((city && String(city).trim()) || null) : existingMeta.city;
       const curDistrict = district !== undefined ? ((district && String(district).trim()) || null) : existing.lead?.district;
       const curProvince = rawProvince !== undefined ? ((rawProvince && String(rawProvince).trim()) || null) : existing.lead?.province;
       const fullAddress = [curStreet, curCity, curDistrict, curProvince].filter(Boolean).join(', ');
       leadUpdate.address = fullAddress || null;
+      existingMeta.fullAddress = fullAddress || null;
+      leadUpdate.metadata = existingMeta;
     }
 
     // Update Device (find first ONT device or create)
@@ -3101,40 +4731,43 @@ async function updateCustomer(req, res, next) {
 
     // Update Connection User (PPPoE / Radius Credentials)
     if (connectionUsername !== undefined && connectionPassword !== undefined) {
-      if (connectionUsername || connectionPassword) {
+      const trimmedConnUsername = typeof connectionUsername === 'string' ? connectionUsername.trim() : '';
+      if (trimmedConnUsername || connectionPassword) {
         // Validate required fields if one is provided
-        if (!connectionUsername || !connectionPassword) {
+        if (!trimmedConnUsername || !connectionPassword) {
           return res.status(400).json({ error: "Both connection username and password are required to update credentials." });
-        }
-
-        // Check duplicate
-        const duplicateUser = await req.prisma.connectionUser.findFirst({
-          where: {
-            username: connectionUsername,
-            customerId: { not: id },
-            isDeleted: false
-          }
-        });
-        if (duplicateUser) {
-          return res.status(400).json({ error: `Connection username '${connectionUsername}' is already in use by another customer.` });
         }
 
         const existingConnectionUser = await req.prisma.connectionUser.findFirst({
           where: { customerId: id, isDeleted: false }
         });
 
+        // Check duplicate across active ConnectionUser records
+        const duplicateUser = await req.prisma.connectionUser.findFirst({
+          where: {
+            username: trimmedConnUsername,
+            customerId: { not: id },
+            isDeleted: false
+          }
+        });
+        if (duplicateUser) {
+          return res.status(409).json({ error: `Username '${trimmedConnUsername}' already exists.` });
+        }
+
+        await releaseSoftDeletedConnectionUsername(req.prisma, trimmedConnUsername, existingConnectionUser?.id || null);
+
         const oldUsername = existingConnectionUser?.username;
 
         if (existingConnectionUser) {
           await req.prisma.connectionUser.update({
             where: { id: existingConnectionUser.id },
-            data: { username: connectionUsername, password: connectionPassword }
+            data: { username: trimmedConnUsername, password: connectionPassword }
           });
         } else {
           await req.prisma.connectionUser.create({
             data: {
               customerId: id,
-              username: connectionUsername,
+              username: trimmedConnUsername,
               password: connectionPassword,
               branchId: existing.branchId,
               ispId: req.ispId
@@ -3247,7 +4880,8 @@ async function updateCustomer(req, res, next) {
           serviceDetails: true,
           documents: { where: { isDeleted: false }, take: 1 },
           customerType: true,
-          subBranch: { select: { id: true, name: true } }
+          branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } }
         }
       });
     });
@@ -3256,8 +4890,14 @@ async function updateCustomer(req, res, next) {
     const updatedMeta = updated?.lead?.metadata
       ? (typeof updated.lead.metadata === 'string' ? JSON.parse(updated.lead.metadata) : updated.lead.metadata)
       : {};
+    const updatedResolvedBranch = updated?.subBranch || updated?.branch || null;
+    const updatedResolvedOrg = updated?.subBranch?.parent || updated?.branch?.parent || updated?.branch || null;
     const response = {
       ...updated,
+      organizationName: updatedResolvedOrg?.name || null,
+      organizationCode: updatedResolvedOrg?.code || null,
+      branchName: updatedResolvedBranch?.name || null,
+      branchCode: updatedResolvedBranch?.code || null,
       firstName: updated?.lead?.firstName || '',
       lastName: updated?.lead?.lastName || '',
       middleName: updated?.lead?.middleName || '',
@@ -3273,6 +4913,7 @@ async function updateCustomer(req, res, next) {
       province: updated?.lead?.province || '',
       zipCode: updatedMeta?.zipCode || '',
       address: updated?.lead?.address || '',
+      fullAddress: updatedMeta?.fullAddress || updated?.lead?.address || '',
       lead: undefined
     };
 
@@ -3561,6 +5202,14 @@ const subscribePackage = async (req, res, next) => {
             price: true,
             initialTotalWithTax: true,
             renewAmountWithTax: true,
+            planId: true,
+            packagePlanDetails: {
+              select: {
+                id: true,
+                planName: true,
+                upgradePlanIds: true
+              }
+            },
             packageDuration: true,
             referenceId: true,
             oneTimeCharges: {
@@ -3574,8 +5223,39 @@ const subscribePackage = async (req, res, next) => {
 
     if (!customer) return res.status(404).json({ error: "Customer not found" });
 
-    const pkg = customer.subscribedPkg;
+    let pkg = customer.subscribedPkg;
     if (!pkg) return res.status(404).json({ error: "Customer has no subscribed package" });
+    const rawUpgradePlanIds = pkg.packagePlanDetails?.upgradePlanIds;
+    const upgradePlanIds = Array.isArray(rawUpgradePlanIds)
+      ? rawUpgradePlanIds.map(Number).filter(id => Number.isInteger(id) && id > 0 && id !== pkg.planId)
+      : [];
+    if (customer.isRechargeable && upgradePlanIds.length > 0) {
+      const upgradedCandidates = await req.prisma.packagePrice.findMany({
+        where: {
+          planId: { in: upgradePlanIds },
+          isDeleted: false,
+          isActive: true
+        },
+        select: {
+          id: true,
+          packageName: true,
+          price: true,
+          initialTotalWithTax: true,
+          renewAmountWithTax: true,
+          packageDuration: true,
+          referenceId: true,
+          planId: true,
+          oneTimeCharges: {
+            where: { isDeleted: false },
+            select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true }
+          }
+        }
+      });
+      if (upgradedCandidates.length > 0) {
+        const durNorm = String(pkg.packageDuration || "").trim().toLowerCase();
+        pkg = upgradedCandidates.find(c => String(c.packageDuration || "").trim().toLowerCase() === durNorm) || upgradedCandidates[0];
+      }
+    }
 
     // FIX: use the correct database field 'isRechargeable'
     const isRechargeable = Boolean(customer.isRechargeable);
@@ -3670,6 +5350,9 @@ const subscribePackage = async (req, res, next) => {
       if (subscription.isTrial) {
         updatedSubData.planStart = previousPlanEnd;
       }
+      if (pkg.id !== subscription.package) {
+        updatedSubData.package = pkg.id;
+      }
 
       const updatedSubscription = await tx.customerSubscription.update({
         where: { id: subscription.id },
@@ -3681,7 +5364,8 @@ const subscribePackage = async (req, res, next) => {
         data: {
           isRechargeable: true,
           status: 'active',
-          onboardStatus: 'fully_onboarded'
+          onboardStatus: 'fully_onboarded',
+          ...(pkg.id !== customer.subscribedPkgId ? { subscribedPkgId: pkg.id, assignedPkg: pkg.id } : {})
         }
       });
       await tx.customerServiceConnection.updateMany({
@@ -3692,6 +5376,15 @@ const subscribePackage = async (req, res, next) => {
         where: { customerId: customer.id, isDeleted: false },
         data: { isActive: true }
       });
+
+      const allocated = totalAmount > 0
+        ? await allocateNextBranchInvoiceNumber(tx, {
+            ispId: req.ispId,
+            customerId: customer.id,
+            branchId: customer.branchId,
+            subBranchId: customer.subBranchId
+          })
+        : { invoiceId: null, fiscalYearId: null };
 
       const order = await tx.customerOrderManagement.create({
         data: {
@@ -3705,6 +5398,8 @@ const subscribePackage = async (req, res, next) => {
           isActive: true,
           isDeleted: false,
           isPaid: true,
+          ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+          ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
           items: {
             create: orderItemsData.map(it => ({
               itemName: it.itemName,
@@ -3792,9 +5487,12 @@ async function changeUsername(req, res, next) {
     if (!connectionUser) return res.status(404).json({ error: "Connection user not found" });
 
     const existing = await req.prisma.connectionUser.findFirst({
-      where: { username: newUsername, isDeleted: false, ispId: req.ispId, id: { not: connectionUserId } }
+      where: { username: newUsername, isDeleted: false, id: { not: connectionUserId } }
     });
     if (existing) return res.status(409).json({ error: "Username already exists" });
+
+    // If a soft-deleted ConnectionUser holds this globally unique username, release it before rename
+    await releaseSoftDeletedConnectionUsername(req.prisma, newUsername, connectionUserId);
 
     if (connectionUser.username === newUsername) {
       return res.json({ success: true, message: "Radius username is already up to date" });
@@ -3881,9 +5579,10 @@ async function changePortalPassword(req, res, next) {
       if (requestedEmail) {
         const normalizedEmail = toCustomerLoginEmail(requestedEmail);
         if (!normalizedEmail) return res.status(400).json({ error: "Portal email/username is required" });
+        const emailCandidates = getPortalEmailCandidates(normalizedEmail);
         const existing = await req.prisma.user.findFirst({
           where: {
-            email: normalizedEmail,
+            email: { in: emailCandidates },
             isDeleted: false,
             id: { not: portalUser.id }
           }
@@ -3891,6 +5590,7 @@ async function changePortalPassword(req, res, next) {
         if (existing) {
           return res.status(409).json({ error: "Email/username is already used by another user" });
         }
+        await releaseSoftDeletedPortalEmail(req.prisma, normalizedEmail, portalUser.id);
         updateData.email = normalizedEmail;
       }
 
@@ -3907,10 +5607,17 @@ async function changePortalPassword(req, res, next) {
       }
       let email = requestedEmail ? toCustomerLoginEmail(requestedEmail) : getCustomerPortalLoginEmail(customer);
       if (!email) return res.status(400).json({ error: "Unable to build portal login email/username" });
-      const existing = await req.prisma.user.findUnique({ where: { email } });
-      if (existing && existing.isDeleted === false) {
+      const emailCandidates = getPortalEmailCandidates(email);
+      const existing = await req.prisma.user.findFirst({
+        where: {
+          email: { in: emailCandidates },
+          isDeleted: false
+        }
+      });
+      if (existing) {
         return res.status(409).json({ error: "Portal login email is already used by another user" });
       }
+      await releaseSoftDeletedPortalEmail(req.prisma, email);
       const passwordHash = await bcrypt.hash(newPassword, 10);
       updatedUser = await req.prisma.user.create({
         data: {
@@ -4367,10 +6074,85 @@ async function uploadCustomerDocuments(req, res, next) {
     });
     if (!customer) return res.status(404).json({ error: "Customer not found" });
 
-    const documents = await saveCustomerDocuments(req.prisma, customerId, req.files, req.ispId);
-    return res.json({ success: true, message: "Documents uploaded successfully", documents });
+    const documents = await saveCustomerDocuments(req.prisma, customerId, req.files, req.ispId, {
+      documentTag: req.body?.documentTag || req.body?.tag,
+      documentType: req.body?.documentType,
+      replaceDocumentId: req.body?.replaceDocumentId
+    });
+    return res.json({ success: true, message: "Documents uploaded successfully", documents: enrichCustomerDocuments(documents) });
   } catch (err) {
     console.error("uploadCustomerDocuments error:", err);
+    return next(err);
+  }
+}
+
+async function verifyCustomerDocument(req, res, next) {
+  try {
+    const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+    await ensureFinanceSchemaOnce(req.prisma);
+
+    const customerId = Number(req.params.id);
+    const documentId = Number(req.params.documentId);
+    if (isNaN(customerId) || isNaN(documentId)) {
+      return res.status(400).json({ error: 'Invalid customer or document ID' });
+    }
+
+    const rawRole = typeof req.user?.role === 'string' ? req.user.role : (req.user?.role?.name || '');
+    const roleClean = String(rawRole).trim().toLowerCase();
+    const isAdminOrGlobal = [
+      'administrator',
+      'admin',
+      'super admin',
+      'superadmin',
+      'super_admin',
+      'isp_admin',
+      'isp admin',
+      'system admin',
+      'system administrator',
+      'global admin',
+      'global_admin',
+      'global support',
+      'global_support',
+      'global manager'
+    ].includes(roleClean) || roleClean.startsWith('global ') || roleClean.startsWith('global_');
+
+    if (!isAdminOrGlobal) {
+      return res.status(403).json({ error: 'Only Admin or Global users can approve or reject customer documents' });
+    }
+
+    const nextStatus = String(req.body?.status || '').trim().toUpperCase();
+    if (!['APPROVED', 'REJECTED'].includes(nextStatus)) {
+      return res.status(400).json({ error: 'status must be APPROVED or REJECTED' });
+    }
+
+    const existing = await req.prisma.customerDocument.findFirst({
+      where: { id: documentId, customerId, ispId: req.ispId, isDeleted: false }
+    });
+    if (!existing) {
+      return res.status(404).json({ error: 'Document not found' });
+    }
+
+    const reason = nextStatus === 'REJECTED'
+      ? String(req.body?.rejectionReason || req.body?.reason || 'Document rejected by reviewer. Please re-upload.').trim()
+      : null;
+
+    const updated = await req.prisma.customerDocument.update({
+      where: { id: existing.id },
+      data: {
+        verificationStatus: nextStatus,
+        verifiedById: req.user?.id ? Number(req.user.id) : null,
+        verifiedAt: new Date(),
+        rejectionReason: reason
+      }
+    });
+
+    return res.json({
+      success: true,
+      message: `Document ${nextStatus.toLowerCase()} successfully`,
+      document: enrichCustomerDocument(updated)
+    });
+  } catch (err) {
+    console.error('verifyCustomerDocument error:', err);
     return next(err);
   }
 }
@@ -4542,11 +6324,16 @@ async function createOwnReferral(req, res, next) {
 async function getCustomerStatusSummary(req, res, next) {
   try {
     const ispId = req.ispId;
+    const branchFilter = await getBranchFilter(req);
+    const branchScopeClause = branchFilter?.branchId
+      ? { OR: [{ branchId: branchFilter.branchId }, { subBranchId: branchFilter.branchId }] }
+      : (branchFilter ? branchFilter : {});
+    const baseWhere = { ispId, isDeleted: false, ...branchScopeClause };
     const [total, draft, active, inactive] = await Promise.all([
-      req.prisma.customer.count({ where: { ispId, isDeleted: false } }),
-      req.prisma.customer.count({ where: { ispId, status: 'draft', isDeleted: false } }),
-      req.prisma.customer.count({ where: { ispId, status: 'active', isDeleted: false } }),
-      req.prisma.customer.count({ where: { ispId, status: 'inactive', isDeleted: false } })
+      req.prisma.customer.count({ where: baseWhere }),
+      req.prisma.customer.count({ where: { ...baseWhere, status: 'draft' } }),
+      req.prisma.customer.count({ where: { ...baseWhere, status: 'active' } }),
+      req.prisma.customer.count({ where: { ...baseWhere, status: 'inactive' } })
     ]);
 
     return res.json({
@@ -4761,55 +6548,60 @@ async function deleteCustomerDevice(req, res, next) {
         });
       }
 
-      // Unlink and remove from TR069 device
+      // Unlink and remove from TR069 device (Tr069Device links via leadId/serialNumber/macAddress, no customerId column)
       const tr069Serials = [...new Set([device.serialNumber, device.ponSerial].filter(Boolean).map(s => String(s).trim()))];
-      if (tr069Serials.length > 0) {
+      const tr069Or = [
+        ...(tr069Serials.length > 0 ? [{ serialNumber: { in: tr069Serials } }] : []),
+        ...(device.macAddress ? [{ macAddress: String(device.macAddress).trim() }] : [])
+      ];
+      if (tr069Or.length > 0) {
         await tx.tr069Device.updateMany({
           where: {
             ispId: req.ispId,
-            OR: [
-              { serialNumber: { in: tr069Serials } },
-              device.macAddress ? { macAddress: String(device.macAddress).trim() } : undefined
-            ].filter(Boolean)
+            OR: tr069Or
           },
           data: {
             isDeleted: true,
             isActive: false,
             leadId: null,
-            customerId: null,
             updatedAt: new Date()
           }
         });
 
         // Also delete from GenieACS if present
-        try {
-          const genieClient = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId).catch(() => null);
-          if (genieClient) {
-            for (const s of tr069Serials) {
-              await genieClient.deleteDevice(s).catch(err => {
-                console.warn(`[deleteCustomerDevice] Could not delete ${s} from GenieACS:`, err.message);
-              });
+        if (tr069Serials.length > 0) {
+          try {
+            const genieClient = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId).catch(() => null);
+            if (genieClient) {
+              for (const s of tr069Serials) {
+                await genieClient.deleteDevice(s).catch(err => {
+                  console.warn(`[deleteCustomerDevice] Could not delete ${s} from GenieACS:`, err.message);
+                });
+              }
             }
+          } catch (gErr) {
+            console.warn(`[deleteCustomerDevice] GenieACS deletion warning:`, gErr.message);
           }
-        } catch (gErr) {
-          console.warn(`[deleteCustomerDevice] GenieACS deletion warning:`, gErr.message);
         }
       }
 
       // 2. Unassign corresponding InventoryItem if it exists and is assigned to this customer
-      const invSerials = [...new Set([device.serialNumber, device.ponSerial].filter(Boolean).map(s => String(s).trim()))];
-      for (const s of invSerials) {
-        const invItem = await tx.InventoryItem.findFirst({
+      const invOr = [
+        ...(device.inventoryItemId ? [{ id: Number(device.inventoryItemId) }] : []),
+        ...[...new Set([device.serialNumber, device.ponSerial].filter(Boolean).map(s => String(s).trim()))].flatMap(s => [
+          { serialNumber: s },
+          { ponSerialNumber: s }
+        ])
+      ];
+      if (invOr.length > 0) {
+        const matchedInvItems = await tx.InventoryItem.findMany({
           where: {
             ispId: req.ispId,
-            OR: [
-              { serialNumber: s },
-              { ponSerialNumber: s }
-            ],
-            customerId
+            customerId,
+            OR: invOr
           }
         });
-        if (invItem) {
+        for (const invItem of matchedInvItems) {
           const targetStatus = invItem.branchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
           await tx.InventoryItem.update({
             where: { id: invItem.id },
@@ -4819,7 +6611,7 @@ async function deleteCustomerDevice(req, res, next) {
               updatedAt: new Date()
             }
           });
-          
+
           await tx.InventoryLog.create({
             data: {
               inventoryItemId: invItem.id,
@@ -4828,7 +6620,7 @@ async function deleteCustomerDevice(req, res, next) {
               toEntityId: invItem.branchId,
               entityType: invItem.branchId ? 'BRANCH' : 'HEAD_OFFICE',
               actionByUserId: req.user?.id || null,
-              note: `Unassigned via customer device deletion of serial: ${s}`
+              note: `Unassigned via customer device deletion${device.serialNumber ? ` of serial: ${device.serialNumber}` : ''}`
             }
           });
         }
@@ -4868,19 +6660,18 @@ function eui64ToMac(eui) {
 }
 
 function findMacAddress(...values) {
-  const macRegex = /^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$/;
+  const embeddedMacRegex = /([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/;
   for (const val of values) {
-    if (val && typeof val === 'string' && macRegex.test(val)) {
-      return val.toUpperCase();
+    if (!val || typeof val !== 'string') continue;
+    const trimmed = val.trim();
+    if (!trimmed || /^\d+$/.test(trimmed)) continue; // Ignore pure numeric VLAN IDs like "208"
+    const match = trimmed.match(embeddedMacRegex);
+    if (match) {
+      return match[0].replace(/-/g, ':').toUpperCase();
     }
-  }
-  // Try to find any value that contains a mac-like substring
-  for (const val of values) {
-    if (val && typeof val === 'string') {
-      const cleaned = val.replace(/[:-]/g, '');
-      if (cleaned.length === 12 && /^[0-9A-Fa-f]{12}$/.test(cleaned)) {
-        return cleaned.match(/.{1,2}/g).join(':').toUpperCase();
-      }
+    const cleaned = trimmed.replace(/[:.-]/g, '');
+    if (cleaned.length === 12 && /^[0-9A-Fa-f]{12}$/.test(cleaned)) {
+      return cleaned.match(/.{1,2}/g).join(':').toUpperCase();
     }
   }
   return 'N/A';
@@ -4897,6 +6688,11 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       include: {
         connectionUsers: {
           where: { isDeleted: false }
+        },
+        customerSubscriptions: {
+          where: { isActive: true },
+          orderBy: { createdAt: 'desc' },
+          take: 1
         },
         devices: true
       }
@@ -4936,34 +6732,110 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
     const allLogs = [];
     for (const user of customer.connectionUsers) {
       const username = user.username;
-      
-      const [postAuth, radAcct, radChecks] = await Promise.all([
-        client.getRadpostauthByUsername(username).catch(() => []),
-        client.getRadacctByUsername(username).catch(() => []),
-        client.getRadcheckByUsername(username).catch(() => [])
-      ]);
-      const macBinding = (Array.isArray(radChecks) ? radChecks : []).find(
-        (entry) => String(entry.attribute || '').trim().toLowerCase() === 'calling-station-id'
-      );
-      const normalizedBoundMac = macBinding?.value ? findMacAddress(String(macBinding.value)) : null;
-      const boundMac = normalizedBoundMac === 'N/A' ? null : normalizedBoundMac;
 
-      // Sort and take only the latest Access-Accept and latest Access-Reject
-      const sortedPostAuth = [...postAuth].sort((a, b) => new Date(b.authdate).getTime() - new Date(a.authdate).getTime());
-      const filteredPostAuth = [];
-      const latestAccept = sortedPostAuth.find(log => log.reply === 'Access-Accept');
-      const latestReject = sortedPostAuth.find(log => log.reply === 'Access-Reject');
-      if (latestAccept) filteredPostAuth.push(latestAccept);
-      if (latestReject) filteredPostAuth.push(latestReject);
+      const [postAuth, radAcct, radChecks, radUserGroups, sessionInfo] = await Promise.all([
+        withTimeout(client.getRadpostauthByUsername(username).catch(() => []), 25000, []),
+        withTimeout(client.getRadacctByUsername(username).catch(() => []), 25000, []),
+        withTimeout(client.getRadcheckByUsername(username).catch(() => []), 25000, []),
+        withTimeout(client.getRadusergroupByUsername(username).catch(() => []), 15000, []),
+        withTimeout(client.getSessionInfo(username).catch(() => null), 15000, null)
+      ]);
+
+      const checksArr = Array.isArray(radChecks) ? radChecks : [];
+      const findRadcheckAttr = (attrName) =>
+        checksArr.find((entry) => String(entry?.attribute || '').trim().toLowerCase() === attrName.toLowerCase()) || null;
+
+      const passwordCheck =
+        findRadcheckAttr('Cleartext-Password') ||
+        findRadcheckAttr('User-Password') ||
+        findRadcheckAttr('NT-Password');
+      const expirationCheck = findRadcheckAttr('Expiration');
+      const authTypeCheck = findRadcheckAttr('Auth-Type');
+      const macBinding = findRadcheckAttr('Calling-Station-Id');
+      const simultaneousUseCheck = findRadcheckAttr('Simultaneous-Use');
+
+      const normalizedBoundMac = macBinding?.value ? findMacAddress(String(macBinding.value)) : null;
+      let boundMac = normalizedBoundMac === 'N/A' ? null : normalizedBoundMac;
+      const groups = (Array.isArray(radUserGroups) ? radUserGroups : [])
+        .map((g) => g?.groupname || g?.groupName)
+        .filter(Boolean);
+
+      const expirationRaw = expirationCheck?.value ? String(expirationCheck.value).trim() : null;
+      const radiusExpiryDate = expirationRaw ? new Date(expirationRaw) : null;
+      const hasValidRadiusExpiry = Boolean(radiusExpiryDate && !isNaN(radiusExpiryDate.getTime()));
+      const isRadiusExpired = hasValidRadiusExpiry && radiusExpiryDate < new Date();
+      const subExpiryDate = customer.customerSubscriptions?.[0]?.planEnd ? new Date(customer.customerSubscriptions[0].planEnd) : null;
+      const hasValidSubExpiry = Boolean(subExpiryDate && !isNaN(subExpiryDate.getTime()));
+      const isSubExpired = hasValidSubExpiry && subExpiryDate < new Date();
+      const isExpired = isRadiusExpired || isSubExpired;
+      const formattedExpiry = expirationRaw || (hasValidSubExpiry ? subExpiryDate.toLocaleString() : 'N/A');
+
+      const customerStatusLower = String(customer.status || '').toLowerCase();
+      const isAuthTypeReject = String(authTypeCheck?.value || '').trim().toLowerCase() === 'reject';
+      const isDisabledOrSuspended = isAuthTypeReject || customerStatusLower === 'suspended' || customerStatusLower === 'disabled';
+
+      // Sort and keep latest 20 auth records so both Access-Accept and Access-Reject history appear
+      const sortedPostAuth = [...(Array.isArray(postAuth) ? postAuth : [])].sort((a, b) => new Date(b.authdate).getTime() - new Date(a.authdate).getTime());
+      const filteredPostAuth = sortedPostAuth.slice(0, 20);
+
+      // Note: First-MAC auto-binding is handled atomically by FreeRADIUS post-auth (0ms, no duplicate race).
+
+      // Sort radacct newest-first to resolve secondary valid MAC if matched session has a numeric VLAN ID (e.g. "208")
+      const sortedRadAcct = [...(Array.isArray(radAcct) ? radAcct : [])].sort((a, b) => {
+        const aTime = Math.max(getSessionStartMs(a), getSessionLatestActivityMs(a));
+        const bTime = Math.max(getSessionStartMs(b), getSessionLatestActivityMs(b));
+        if (bTime !== aTime) return bTime - aTime;
+        return (Number(b?.radacctid ?? b?.id ?? 0) || 0) - (Number(a?.radacctid ?? a?.id ?? 0) || 0);
+      });
+      const closedInfo = getLatestClosedSessionInfo(sortedRadAcct);
+      const liveSessionsList = await withTimeout(getCachedActiveRadiusSessions(req.ispId, client).catch(() => []), 1500, []);
+      const targetLower = String(username || '').trim().toLowerCase();
+      const matchedLive = Array.isArray(liveSessionsList) && liveSessionsList.some(s => {
+        const sUser = String(s?.username || s?.UserName || s?.userName || '').trim().toLowerCase();
+        return sUser === targetLower && !isStaleDisconnectedSession(s) && !isSessionSupersededByClosedRow(s, closedInfo);
+      });
+      const sessionInfoStop = sessionInfo?.acctstoptime ?? sessionInfo?.acctStopTime ?? sessionInfo?.stop_time;
+      const isLiveSessionValid = Boolean(
+        sessionInfo?.online &&
+        (!sessionInfoStop || sessionInfoStop === '0000-00-00 00:00:00') &&
+        !isStaleDisconnectedSession(sessionInfo) &&
+        !isSessionSupersededByClosedRow(sessionInfo, closedInfo) &&
+        (matchedLive || !Array.isArray(liveSessionsList) || liveSessionsList.length === 0 || (Date.now() - Math.max(getSessionStartMs(sessionInfo), getSessionLatestActivityMs(sessionInfo)) <= 2 * 60 * 1000))
+      );
+      const latestValidRadacctMac = (() => {
+        for (const s of sortedRadAcct) {
+          const candidate = findMacAddress(
+            s?.callingstationid || s?.callingStationId,
+            eui64ToMac(s?.framedinterfaceid || s?.framedInterfaceId)
+          );
+          if (candidate !== 'N/A') return candidate;
+        }
+        return null;
+      })();
+
+      // Decode FreeRADIUS SQL hex escapes (=3DXX and =XX) before parsing reply / module failure messages
+      const decodeFreeRadiusSqlEscapes = (value) => {
+        if (typeof value !== 'string' || !value) return '';
+        return value
+          .replace(/=3D([0-9A-Fa-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+          .replace(/=([0-9A-Fa-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+      };
 
       const enriched = filteredPostAuth.map(log => {
         const logTime = new Date(log.authdate).getTime();
-        
+        const rawReply = decodeFreeRadiusSqlEscapes(String(log.reply || '')).trim();
+        let normalizedReply = rawReply || 'N/A';
+        let moduleFailureMessage = '';
+
+        if (/^access-reject\s*:/i.test(rawReply)) {
+          normalizedReply = 'Access-Reject';
+          moduleFailureMessage = rawReply.replace(/^access-reject\s*:\s*/i, '').trim();
+        } else if (/^access-accept\s*:/i.test(rawReply)) {
+          normalizedReply = 'Access-Accept';
+        }
+
         let matchedSession = null;
-        if (log.reply === 'Access-Accept' && Array.isArray(radAcct) && radAcct.length > 0) {
-          // An Access-Accept can be written while a PPP session that started days
-          // earlier is still active. Prefer that active session; otherwise use the
-          // accounting record whose start/update time is closest to the auth event.
+        if (normalizedReply === 'Access-Accept' && Array.isArray(radAcct) && radAcct.length > 0) {
           const activeSessions = radAcct.filter(session => !session.acctstoptime && !session.acctStopTime);
           const candidates = activeSessions.length > 0 ? activeSessions : radAcct;
           matchedSession = [...candidates].sort((a, b) => {
@@ -4973,9 +6845,16 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
           })[0] || null;
         }
 
+        // Strict MAC priority order:
+        // 1. Primary: matched/live radacct session callingstationid (or EUI-64) / active sessionInfo MAC
+        // 2. Secondary: latest valid radacct history MAC (ignoring numeric VLAN IDs like "208")
+        // 3. PostAuth callingstationid / mac
+        // 4. Last fallback: customer device MAC in CMS database
         const mac = findMacAddress(
-          eui64ToMac(matchedSession?.framedinterfaceid || matchedSession?.framedInterfaceId),
           matchedSession?.callingstationid || matchedSession?.callingStationId,
+          eui64ToMac(matchedSession?.framedinterfaceid || matchedSession?.framedInterfaceId),
+          isLiveSessionValid ? sessionInfo?.mac : null,
+          latestValidRadacctMac,
           log.callingstationid || log.callingStationId,
           log.mac,
           deviceMac
@@ -4984,58 +6863,217 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
         const framedIp = log.framedipaddress || log.framedIpAddress || matchedSession?.framedipaddress || matchedSession?.framedIpAddress || 'N/A';
         const nasIp = log.nasipaddress || log.nasIpAddress || log.nas || matchedSession?.nasipaddress || matchedSession?.nasIpAddress || 'N/A';
         const nasPort = log.nasportid || log.nasPortId || matchedSession?.nasportid || matchedSession?.nasPortId || 'N/A';
-        const reason = log.reply === 'Access-Accept' ? 'Login Success' : 'Incorrect credentials / access-reject';
+
+        const rawReason = decodeFreeRadiusSqlEscapes(String(
+          moduleFailureMessage ||
+          log.replymessage ||
+          log.reply_message ||
+          log.reason ||
+          log.error ||
+          log.message ||
+          log.class ||
+          ''
+        )).trim();
+
+        let reason = '';
+        if (normalizedReply === 'Access-Accept') {
+          reason = rawReason || 'Login Success';
+        } else if (normalizedReply === 'Access-Reject') {
+          const expMatch = rawReason.match(/expiration\s*:\s*(.+)/i);
+          if (expMatch && expMatch[1] && expMatch[1].trim()) {
+            reason = `Expired (${expMatch[1].trim()})`;
+          } else if (/expiration|maximum never usage/i.test(rawReason)) {
+            reason = `Expired on ${formattedExpiry}`;
+          } else if (/(?:^|\b)(?:pap|chap)\s*:|cleartext password does not match|password/i.test(rawReason)) {
+            reason = 'Invalid PPPoE password';
+          } else if (/multiple logins|simultaneous-use/i.test(rawReason)) {
+            reason = 'Simultaneous-Use limit reached (already online)';
+          } else if (/calling-station-id/i.test(rawReason)) {
+            reason = 'MAC address mismatch';
+          } else if (/user not found|no known good password/i.test(rawReason) && boundMac) {
+            reason = (mac !== 'N/A' && boundMac.toLowerCase() !== mac.toLowerCase())
+              ? `MAC address mismatch (bound: ${boundMac})`
+              : `MAC / Check-Item mismatch (bound: ${boundMac})`;
+          } else if (rawReason) {
+            reason = rawReason.replace(/^access-reject\s*:\s*/i, '').trim();
+          } else if (isRadiusExpired || isSubExpired) {
+            reason = `Expired on ${formattedExpiry}`;
+          } else if (isDisabledOrSuspended) {
+            reason = 'Account suspended / Auth-Type Reject';
+          } else if (boundMac && mac !== 'N/A' && boundMac.toLowerCase() !== mac.toLowerCase()) {
+            reason = 'MAC address mismatch';
+          } else if (customerStatusLower === 'inactive') {
+            reason = 'Account is inactive';
+          } else {
+            reason = 'Incorrect credentials / Access-Reject';
+          }
+        } else {
+          reason = rawReason || 'Unknown reply';
+        }
+
+        const hitMac = findMacAddress(
+          log.callingstationid || log.callingStationId,
+          log.mac,
+          matchedSession?.callingstationid || matchedSession?.callingStationId,
+          eui64ToMac(matchedSession?.framedinterfaceid || matchedSession?.framedInterfaceId)
+        );
+        const isMacMismatch = Boolean(boundMac && hitMac !== 'N/A' && hitMac.toLowerCase() !== boundMac.toLowerCase());
+        if (isMacMismatch && !/mac/i.test(reason)) {
+          reason = `${reason ? `${reason} — ` : ''}MAC mismatch (Attempted: ${hitMac}, Locked: ${boundMac})`;
+        }
+
+        const matchedStopTime = matchedSession?.acctstoptime ?? matchedSession?.acctStopTime ?? null;
+        const disconnectTime = matchedStopTime && matchedStopTime !== '0000-00-00 00:00:00' ? matchedStopTime : null;
+        const downloadBytes = matchedSession
+          ? (Number(matchedSession.acctoutputoctets || matchedSession.outputOctets || 0) + Number(matchedSession.acctoutputoctets64 || 0))
+          : 0;
+        const uploadBytes = matchedSession
+          ? (Number(matchedSession.acctinputoctets || matchedSession.inputOctets || 0) + Number(matchedSession.acctinputoctets64 || 0))
+          : 0;
+        const sessionDuration = matchedSession ? Number(matchedSession.acctsessiontime || matchedSession.sessionTime || 0) : 0;
 
         return {
           id: log.id,
           date: log.authdate,
           username: log.username,
-          password: log.reply === 'Access-Reject' ? (log.pass || 'N/A') : '••••••••',
+          password: normalizedReply === 'Access-Reject' ? (log.pass || 'N/A') : '••••••••',
           mac,
+          hitMac: hitMac !== 'N/A' ? hitMac : null,
+          macMismatch: isMacMismatch,
           calledId,
           framedIp,
           nasIp,
           nasPort,
-          reply: log.reply,
-          reason: log.class || reason,
-          boundMac
+          disconnectTime,
+          downloadBytes,
+          uploadBytes,
+          sessionDuration,
+          reply: normalizedReply,
+          reason,
+          boundMac,
+          groups,
+          simultaneousUse: simultaneousUseCheck?.value || null
         };
       });
+
+      const mismatchedHit = enriched.find(item => item.macMismatch && item.hitMac);
+      if (mismatchedHit) {
+        prisma.auditLog.create({
+          data: {
+            ispId: customer.ispId,
+            userId: req.user?.id || null,
+            action: 'RADIUS_MAC_MISMATCH',
+            entity: 'Customer',
+            entityId: String(customer.id),
+            details: JSON.stringify({
+              username,
+              lockedMac: boundMac,
+              attemptedMac: mismatchedHit.hitMac,
+              authDate: mismatchedHit.date
+            })
+          }
+        }).catch(() => {});
+      }
 
       allLogs.push(...enriched);
 
       if (enriched.length === 0 && Array.isArray(radAcct) && radAcct.length > 0) {
-        allLogs.push(...radAcct.map((session) => ({
-          id: session.radacctid || session.id || `acct-${username}-${session.acctsessionid || Math.random()}`,
-          date: session.acctstarttime || session.acctupdatetime || session.acctstoptime || null,
-          username,
-          password: 'N/A',
-          mac: findMacAddress(session.callingstationid),
-          calledId: session.calledstationid || 'N/A',
-          framedIp: session.framedipaddress || 'N/A',
-          nasIp: session.nasipaddress || 'N/A',
-          nasPort: session.nasportid || 'N/A',
-          reply: 'Accounting',
-          reason: session.acctterminatecause || (session.acctstoptime ? 'Session stopped' : 'Session active'),
-          boundMac
-        })));
+        allLogs.push(...sortedRadAcct.slice(0, 20).map((session) => {
+          const stopTime = session.acctstoptime ?? session.acctStopTime;
+          const isClosed = Boolean(stopTime && stopTime !== '0000-00-00 00:00:00');
+          const isSuperseded = !isClosed && (
+            isSessionSupersededByClosedRow(session, closedInfo) ||
+            isStaleDisconnectedSession(session) ||
+            (Array.isArray(liveSessionsList) && liveSessionsList.length > 0 && !matchedLive && (Date.now() - Math.max(getSessionStartMs(session), getSessionLatestActivityMs(session)) > 2 * 60 * 1000))
+          );
+          const stopLabel = isClosed ? ` (${new Date(stopTime).toLocaleString()})` : '';
+          const sessionMac = findMacAddress(
+            session.callingstationid || session.callingStationId,
+            eui64ToMac(session.framedinterfaceid || session.framedInterfaceId),
+            latestValidRadacctMac,
+            deviceMac
+          );
+          const isAcctMacMismatch = Boolean(boundMac && sessionMac !== 'N/A' && sessionMac.toLowerCase() !== boundMac.toLowerCase());
+          const downloadBytes = Number(session.acctoutputoctets || session.outputOctets || 0) + Number(session.acctoutputoctets64 || 0);
+          const uploadBytes = Number(session.acctinputoctets || session.inputOctets || 0) + Number(session.acctinputoctets64 || 0);
+          const sessionDuration = Number(session.acctsessiontime || session.sessionTime || 0);
+          return {
+            id: session.radacctid || session.id || `acct-${username}-${session.acctsessionid || Math.random()}`,
+            date: session.acctstarttime || session.acctstoptime || session.acctupdatetime || null,
+            disconnectTime: isClosed ? stopTime : null,
+            downloadBytes,
+            uploadBytes,
+            sessionDuration,
+            username,
+            password: 'N/A',
+            mac: sessionMac,
+            macMismatch: isAcctMacMismatch,
+            calledId: session.calledstationid || 'N/A',
+            framedIp: session.framedipaddress || 'N/A',
+            nasIp: session.nasipaddress || 'N/A',
+            nasPort: session.nasportid || 'N/A',
+            reply: isClosed ? 'Session Ended' : (isSuperseded ? 'Stale Session (Offline)' : 'Accounting (Active)'),
+            reason: isClosed
+              ? `Disconnected: ${session.acctterminatecause || 'Session stopped'}${stopLabel}`
+              : (isSuperseded ? 'Orphan/stale session superseded by newer session (Offline)' : 'Session active'),
+            boundMac,
+            groups,
+            simultaneousUse: simultaneousUseCheck?.value || null
+          };
+        }));
       }
 
       if (enriched.length === 0 && (!Array.isArray(radAcct) || radAcct.length === 0)) {
-        allLogs.push({
-          id: `missing-${user.id}`,
-          date: null,
-          username,
-          password: 'N/A',
-          mac: 'N/A',
-          calledId: 'N/A',
-          framedIp: 'N/A',
-          nasIp: 'N/A',
-          nasPort: 'N/A',
-          reply: 'N/A',
-          reason: 'No Radius post-auth or accounting records found',
-          boundMac
-        });
+        const liveSession = isLiveSessionValid ? sessionInfo : null;
+        if (liveSession) {
+          allLogs.push({
+            id: `live-${liveSession.session_id || user.id}`,
+            date: liveSession.started_at || liveSession.updated_at || new Date().toISOString(),
+            username,
+            password: '••••••••',
+            mac: findMacAddress(liveSession.mac, latestValidRadacctMac, deviceMac),
+            calledId: 'N/A',
+            framedIp: liveSession.framed_ip || 'N/A',
+            nasIp: liveSession.nas_ip || 'N/A',
+            nasPort: liveSession.nas_port || 'N/A',
+            reply: 'Access-Accept',
+            reason: 'Active RADIUS session',
+            boundMac,
+            groups,
+            simultaneousUse: simultaneousUseCheck?.value || null
+          });
+        } else {
+          let diagReply = 'Not Dialed';
+          let diagReason = `Not dialed (ONT offline, WAN unconfigured, or OLT/VLAN drop — valid until ${formattedExpiry})`;
+
+          if (!passwordCheck || !String(passwordCheck.value || '').trim()) {
+            diagReply = 'Not Provisioned';
+            diagReason = 'Missing RADIUS credentials in radcheck';
+          } else if (isDisabledOrSuspended) {
+            diagReply = 'Disabled';
+            diagReason = 'Account suspended / Auth-Type Reject';
+          } else if (isExpired) {
+            diagReply = 'Expired';
+            diagReason = `Expired on ${formattedExpiry}`;
+          }
+
+          allLogs.push({
+            id: `diag-${user.id}`,
+            date: null,
+            username,
+            password: 'N/A',
+            mac: 'N/A',
+            calledId: 'N/A',
+            framedIp: 'N/A',
+            nasIp: 'N/A',
+            nasPort: 'N/A',
+            reply: diagReply,
+            reason: diagReason,
+            boundMac,
+            groups,
+            simultaneousUse: simultaneousUseCheck?.value || null
+          });
+        }
       }
     }
 
@@ -5114,6 +7152,19 @@ async function bindCustomerRadiusMac(req, res, next) {
         value: macAddress
       });
     }
+
+    if (shouldBind) {
+      const targetDevice = await req.prisma.customerDevice.findFirst({
+        where: { customerId },
+        orderBy: [{ deviceType: 'asc' }, { id: 'asc' }]
+      }).catch(() => null);
+      if (targetDevice) {
+        await req.prisma.customerDevice.update({
+          where: { id: targetDevice.id },
+          data: { macAddress, updatedAt: new Date() }
+        }).catch(() => {});
+      }
+    }
     await radius.disconnectAllSessions(username).catch((disconnectError) => {
       console.warn(`[RADIUS MAC] Binding updated but disconnect failed for ${username}: ${disconnectError.message}`);
     });
@@ -5151,34 +7202,37 @@ async function reprovisionRadius(req, res, next) {
 
     if (!customer) return res.status(404).json({ error: 'Customer not found' });
 
-    let finalUsername = username;
+    const trimmedUsername = typeof username === 'string' ? username.trim() : '';
+    let finalUsername = trimmedUsername || username;
     let finalPassword = password;
     let finalSubscribedPkgId = subscribedPkgId ? Number(subscribedPkgId) : customer.subscribedPkgId;
 
     // If username and password are provided, validate and update/insert ConnectionUser
-    if (username && password) {
-      // Check duplicate username
+    if (trimmedUsername && password) {
+      // Check duplicate username across active ConnectionUser records
       const duplicateUser = await prisma.connectionUser.findFirst({
         where: {
-          username: username,
+          username: trimmedUsername,
           customerId: { not: customerId },
           isDeleted: false
         }
       });
       if (duplicateUser) {
-        return res.status(400).json({ error: `Username '${username}' is already in use by another customer.` });
+        return res.status(409).json({ error: `Username '${trimmedUsername}' already exists.` });
       }
 
       // Update or create connection user
       const existingConnectionUser = customer.connectionUsers[0];
+      await releaseSoftDeletedConnectionUsername(prisma, trimmedUsername, existingConnectionUser?.id || null);
+
       if (existingConnectionUser) {
         await prisma.connectionUser.update({
           where: { id: existingConnectionUser.id },
-          data: { username, password }
+          data: { username: trimmedUsername, password }
         });
       } else {
         await prisma.connectionUser.upsert({
-          where: { username },
+          where: { username: trimmedUsername },
           update: {
             password,
             customerId,
@@ -5188,7 +7242,7 @@ async function reprovisionRadius(req, res, next) {
           },
           create: {
             customerId,
-            username,
+            username: trimmedUsername,
             password,
             branchId: customer.branchId,
             ispId: req.ispId
@@ -5262,21 +7316,28 @@ async function reprovisionRadius(req, res, next) {
     if (expiryDate) attributes.Expiration = expiryDate;
 
     let selectedNasName = null;
-    if (customer.nasId) {
-      const nasRecord = await prisma.nas.findFirst({
-        where: { id: Number(customer.nasId), ispId: req.ispId, isActive: true, isDeleted: false }
-      });
-      if (nasRecord) selectedNasName = nasRecord.nasname;
-    }
-    if (!selectedNasName) {
-      const defaultNas = await prisma.nas.findFirst({
-        where: { ispId: req.ispId, isActive: true, isDeleted: false },
-        orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
-      });
-      if (defaultNas) selectedNasName = defaultNas.nasname;
-    }
-    if (selectedNasName) {
-      attributes['NAS-IP-Address'] = selectedNasName;
+    const nasModeSetting = await prisma.iSPSettings.findFirst({
+      where: { ispId: req.ispId ? Number(req.ispId) : null, key: 'radiusNasMode' }
+    });
+    const isCentralizedNas = String(nasModeSetting?.value || '').toLowerCase() === 'centralized';
+
+    if (!isCentralizedNas) {
+      if (customer.nasId) {
+        const nasRecord = await prisma.nas.findFirst({
+          where: { id: Number(customer.nasId), ispId: req.ispId, isActive: true, isDeleted: false }
+        });
+        if (nasRecord) selectedNasName = nasRecord.nasname;
+      }
+      if (!selectedNasName) {
+        const defaultNas = await prisma.nas.findFirst({
+          where: { ispId: req.ispId, isActive: true, isDeleted: false },
+          orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
+        });
+        if (defaultNas) selectedNasName = defaultNas.nasname;
+      }
+      if (selectedNasName) {
+        attributes['NAS-IP-Address'] = selectedNasName;
+      }
     }
 
     const groups = radiusGroupName ? [radiusGroupName] : [];
@@ -5736,6 +7797,7 @@ async function disconnectRadiusSession(req, res, next) {
 
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.sendCoA(connectionUser.username, { action: 'disconnect' });
+    ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
 
     return res.json({
       success: true,
@@ -5754,21 +7816,6 @@ async function listNasDevices(req, res, next) {
     const result = await client.listNasDevices();
     return res.json(result);
   } catch (error) {
-    const isConfigError = error.message && (
-      error.message.includes('not configured or enabled') ||
-      error.message.includes('not configured') ||
-      error.message.includes('not found')
-    );
-    if (isConfigError) {
-      return res.json({
-        success: true,
-        connected: false,
-        isConfigured: false,
-        data: [],
-        total: 0,
-        message: error.message
-      });
-    }
     console.error('Error listing NAS devices:', error);
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -5780,24 +7827,17 @@ async function listActiveSessions(req, res, next) {
     const offset = parseInt(req.query.offset) || 0;
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.listActiveSessions(limit, offset);
+    if (Array.isArray(result)) {
+      return res.json(result.filter(s => !isStaleDisconnectedSession(s)));
+    }
+    if (result && Array.isArray(result.sessions)) {
+      return res.json({ ...result, sessions: result.sessions.filter(s => !isStaleDisconnectedSession(s)) });
+    }
+    if (result && Array.isArray(result.data)) {
+      return res.json({ ...result, data: result.data.filter(s => !isStaleDisconnectedSession(s)) });
+    }
     return res.json(result);
   } catch (error) {
-    const isConfigError = error.message && (
-      error.message.includes('not configured or enabled') ||
-      error.message.includes('not configured') ||
-      error.message.includes('not found')
-    );
-    if (isConfigError) {
-      return res.json({
-        success: true,
-        connected: false,
-        isConfigured: false,
-        data: [],
-        sessions: [],
-        total: 0,
-        message: error.message
-      });
-    }
     console.error('Error listing active sessions:', error);
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -5807,24 +7847,51 @@ async function getSessionInfoForUser(req, res, next) {
   const username = req.params.username;
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
-    const result = await client.getSessionInfo(username);
+    const [result, radacctRows, liveSessionsList] = await Promise.all([
+      client.getSessionInfo(username),
+      withTimeout(client.getRadacctByUsername(username, 30).catch(() => []), 2000, []),
+      withTimeout(getCachedActiveRadiusSessions(req.ispId, client).catch(() => []), 1500, [])
+    ]);
+
+    const sortedRadacct = Array.isArray(radacctRows)
+      ? [...radacctRows].sort((a, b) => {
+          const tb = getSessionStartMs(b);
+          const ta = getSessionStartMs(a);
+          if (tb !== ta) return tb - ta;
+          return (Number(b?.radacctid ?? b?.id ?? 0) || 0) - (Number(a?.radacctid ?? a?.id ?? 0) || 0);
+        })
+      : [];
+    const closedInfo = getLatestClosedSessionInfo(sortedRadacct);
+    const targetLower = String(username || '').trim().toLowerCase();
+    const matchedInLiveCache = Array.isArray(liveSessionsList) && liveSessionsList.some(s => {
+      const sUser = String(s?.username || s?.UserName || s?.userName || '').trim().toLowerCase();
+      return sUser === targetLower && !isStaleDisconnectedSession(s) && !isSessionSupersededByClosedRow(s, closedInfo);
+    });
+
+    const isValidLiveSession = (s) => {
+      if (!s) return false;
+      const stopTime = s.acctstoptime ?? s.acctStopTime ?? s.stop_time;
+      if (stopTime && stopTime !== '0000-00-00 00:00:00') return false;
+      if (isStaleDisconnectedSession(s)) return false;
+      if (isSessionSupersededByClosedRow(s, closedInfo)) return false;
+      if (Array.isArray(liveSessionsList) && liveSessionsList.length > 0 && !matchedInLiveCache) {
+        const activityMs = Math.max(getSessionStartMs(s), getSessionLatestActivityMs(s));
+        if (!activityMs || (Date.now() - activityMs > 2 * 60 * 1000)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (result?.online && !isValidLiveSession(result)) {
+      return res.json({ success: true, online: false, username, sessions: [], staleCleared: true });
+    }
+    if (result && Array.isArray(result.sessions)) {
+      const filtered = result.sessions.filter(isValidLiveSession);
+      return res.json({ ...result, sessions: filtered, online: filtered.length > 0 });
+    }
     return res.json(result);
   } catch (error) {
-    const isConfigError = error.message && (
-      error.message.includes('not configured or enabled') ||
-      error.message.includes('not configured') ||
-      error.message.includes('not found')
-    );
-    if (isConfigError) {
-      return res.json({
-        success: true,
-        connected: false,
-        isConfigured: false,
-        data: null,
-        session: null,
-        message: error.message
-      });
-    }
     console.error(`Error getting session info for user ${username}:`, error);
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -5835,24 +7902,19 @@ async function disconnectLatestSession(req, res, next) {
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.disconnectUser(username);
+    if (result?.session_id || result?.sessionId) markSessionDisconnected(result.session_id || result.sessionId);
+    ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
     return res.json({ success: true, ...result });
   } catch (error) {
-    const isConfigError = error.message && (
-      error.message.includes('not configured or enabled') ||
-      error.message.includes('not configured') ||
-      error.message.includes('not found')
-    );
-    if (isConfigError) {
-      return res.status(400).json({
-        success: false,
-        isConfigured: false,
-        error: error.message,
-        message: 'Radius service is not configured or enabled'
-      });
-    }
     console.error(`Error disconnecting latest session for user ${username}:`, error);
     const message = error.message || 'Disconnect failed';
     const radiusData = error.responseData || null;
+    const rawText = `${message} ${radiusData?.raw || ''} ${radiusData?.stdout || ''}`;
+    if (/Session-Context-Not-Found/i.test(rawText)) {
+      if (radiusData?.session_id || radiusData?.sessionId) markSessionDisconnected(radiusData.session_id || radiusData.sessionId);
+      ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
+      return res.json({ success: true, alreadyDisconnected: true, message: 'Session already disconnected on NAS', username, ...(radiusData || {}) });
+    }
     const isUpstreamError = message.includes('Disconnect failed') || message.includes('ERROR');
     return res.status(isUpstreamError ? 502 : 500).json({ 
       success: false, 
@@ -5870,24 +7932,19 @@ async function disconnectAllSessions(req, res, next) {
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.disconnectAllSessions(username);
+    if (result?.session_id || result?.sessionId) markSessionDisconnected(result.session_id || result.sessionId);
+    ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
     return res.json({ success: true, ...result });
   } catch (error) {
-    const isConfigError = error.message && (
-      error.message.includes('not configured or enabled') ||
-      error.message.includes('not configured') ||
-      error.message.includes('not found')
-    );
-    if (isConfigError) {
-      return res.status(400).json({
-        success: false,
-        isConfigured: false,
-        error: error.message,
-        message: 'Radius service is not configured or enabled'
-      });
-    }
     console.error(`Error disconnecting all sessions for user ${username}:`, error);
     const message = error.message || 'Disconnect failed';
     const radiusData = error.responseData || null;
+    const rawText = `${message} ${radiusData?.raw || ''} ${radiusData?.stdout || ''}`;
+    if (/Session-Context-Not-Found/i.test(rawText)) {
+      if (radiusData?.session_id || radiusData?.sessionId) markSessionDisconnected(radiusData.session_id || radiusData.sessionId);
+      ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
+      return res.json({ success: true, alreadyDisconnected: true, message: 'Session already disconnected on NAS', username, ...(radiusData || {}) });
+    }
     const isUpstreamError = message.includes('Disconnect failed') || message.includes('ERROR');
     return res.status(isUpstreamError ? 502 : 500).json({ 
       success: false, 
@@ -5899,6 +7956,7 @@ async function disconnectAllSessions(req, res, next) {
     });
   }
 }
+
 async function disconnectBranchSessions(req, res, next) {
   const branchId = Number(req.params.branchId);
   if (isNaN(branchId)) return res.status(400).json({ success: false, error: 'Invalid branch ID' });
@@ -6286,6 +8344,12 @@ async function disconnectFilteredCustomerSessions(req, res, next) {
       const username = String(user.username || '').trim();
       if (username) usersByUsername.set(username, user);
     });
+    // Ensure direct usernames passed by the operator are always attempted even if not in connectionUser
+    requestedUsernames.forEach(u => {
+      if (u && !usersByUsername.has(u)) {
+        usersByUsername.set(u, { username: u, customerId: null });
+      }
+    });
 
     const usernames = Array.from(usersByUsername.keys());
     if (usernames.length === 0) {
@@ -6301,20 +8365,64 @@ async function disconnectFilteredCustomerSessions(req, res, next) {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const disconnected = [];
     const failed = [];
+    const CONCURRENCY = 15;
 
-    for (const username of usernames) {
-      try {
-        const result = await client.disconnectAllSessions(username);
-        disconnected.push({ username, customerId: usersByUsername.get(username)?.customerId || null, result });
-      } catch (error) {
-        failed.push({ username, customerId: usersByUsername.get(username)?.customerId || null, error: error.message || 'Disconnect failed' });
-      }
+    for (let i = 0; i < usernames.length; i += CONCURRENCY) {
+      const batch = usernames.slice(i, i + CONCURRENCY);
+      await Promise.all(batch.map(async (username) => {
+        try {
+          const result = await client.disconnectAllSessions(username);
+          if (result?.session_id || result?.sessionId) {
+            markSessionDisconnected(result.session_id || result.sessionId);
+          }
+          const serverMsg =
+            result?.message ||
+            (result?.code ? `RADIUS ${result.code}` : null) ||
+            'RADIUS session disconnect command sent successfully.';
+          disconnected.push({
+            username,
+            customerId: usersByUsername.get(username)?.customerId || null,
+            message: serverMsg,
+            result
+          });
+        } catch (error) {
+          const radiusData = error.responseData || null;
+          const rawText = `${error.message || ''} ${radiusData?.raw || ''} ${radiusData?.stdout || ''}`;
+          if (/Session-Context-Not-Found/i.test(rawText)) {
+            if (radiusData?.session_id || radiusData?.sessionId) {
+              markSessionDisconnected(radiusData.session_id || radiusData.sessionId);
+            }
+            disconnected.push({
+              username,
+              customerId: usersByUsername.get(username)?.customerId || null,
+              message: 'Already disconnected on NAS (Session-Context-Not-Found)',
+              alreadyDisconnected: true,
+              result: radiusData
+            });
+          } else {
+            const reason =
+              radiusData?.error ||
+              radiusData?.message ||
+              radiusData?.detail ||
+              error.message ||
+              'Disconnect failed';
+            failed.push({
+              username,
+              customerId: usersByUsername.get(username)?.customerId || null,
+              error: reason,
+              result: radiusData
+            });
+          }
+        }
+      }));
     }
 
-    return res.status(failed.length > 0 && disconnected.length === 0 ? 502 : 200).json({
+    ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
+
+    return res.status(200).json({
       success: failed.length === 0,
       partialSuccess: failed.length > 0 && disconnected.length > 0,
-      message: `Disconnected sessions for ${disconnected.length} of ${usernames.length} customer RADIUS users.`,
+      message: `Disconnected sessions for ${disconnected.length} of ${usernames.length} customer RADIUS users (${failed.length} failed).`,
       totalUsers: usernames.length,
       disconnected,
       failed
@@ -6330,11 +8438,19 @@ async function disconnectBySessionId(req, res, next) {
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.disconnectBySessionId(sessionId);
+    markSessionDisconnected(sessionId);
+    ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
     return res.json({ success: true, ...result });
   } catch (error) {
     console.error(`Error disconnecting session ${sessionId}:`, error);
     const message = error.message || 'Disconnect failed';
     const radiusData = error.responseData || null;
+    const rawText = `${message} ${radiusData?.raw || ''} ${radiusData?.stdout || ''}`;
+    if (/Session-Context-Not-Found/i.test(rawText)) {
+      markSessionDisconnected(sessionId);
+      ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
+      return res.json({ success: true, alreadyDisconnected: true, message: 'Session already disconnected on NAS', sessionId, ...(radiusData || {}) });
+    }
     const isUpstreamError = message.includes('Disconnect failed') || message.includes('ERROR');
     return res.status(isUpstreamError ? 502 : 500).json({ 
       success: false, 
@@ -6351,6 +8467,557 @@ async function disconnectBySessionId(req, res, next) {
 // ----------------------------------------------------------------------
 // Exports
 // ----------------------------------------------------------------------
+async function checkUsernameAvailability(req, res, next) {
+  try {
+    const raw = String(req.query.username || '').trim();
+    const type = String(req.query.type || 'radius').trim().toLowerCase();
+    const excludeCustomerId = Number(req.query.excludeCustomerId || 0) || null;
+    const excludeConnectionUserId = Number(req.query.excludeConnectionUserId || 0) || null;
+
+    if (!raw) {
+      return res.json({ available: false, reason: 'Username is required' });
+    }
+    if (type === 'portal') {
+      const normalized = normalizeCustomerLoginUsername(raw);
+      if (!normalized) {
+        return res.json({ available: false, reason: 'Invalid portal username' });
+      }
+      const emailCandidates = [...new Set([
+        normalized,
+        ...(!normalized.includes('@') ? [`${normalized}@customer.local`] : [])
+      ])];
+      const existingPortal = await req.prisma.user.findFirst({
+        where: {
+          email: { in: emailCandidates },
+          isDeleted: false
+        },
+        select: { id: true, customerId: true }
+      });
+      const ownedByCurrent = Boolean(
+        existingPortal &&
+        excludeCustomerId &&
+        Number(existingPortal.customerId) === excludeCustomerId
+      );
+      const conflict = Boolean(existingPortal && !ownedByCurrent);
+      return res.json({
+        available: !conflict,
+        isCurrent: ownedByCurrent,
+        username: normalized,
+        reason: conflict
+          ? 'Username already exists'
+          : (ownedByCurrent ? 'Current username (available)' : 'Username available')
+      });
+    }
+
+    const existingConn = await req.prisma.connectionUser.findFirst({
+      where: { username: raw, isDeleted: false },
+      select: { id: true, customerId: true }
+    });
+    const ownedByCurrent = Boolean(
+      existingConn &&
+      ((excludeConnectionUserId && Number(existingConn.id) === excludeConnectionUserId) ||
+       (excludeCustomerId && Number(existingConn.customerId) === excludeCustomerId))
+    );
+    const conflict = Boolean(existingConn && !ownedByCurrent);
+    return res.json({
+      available: !conflict,
+      isCurrent: ownedByCurrent,
+      username: raw,
+      reason: conflict
+        ? 'Username already exists'
+        : (ownedByCurrent ? 'Current username (available)' : 'Username available')
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+let customerNotesSchemaEnsured = false;
+async function ensureCustomerNotesTable(prisma) {
+  if (customerNotesSchemaEnsured) return;
+  try {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS customer_notes (
+        id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        customerId INT NOT NULL,
+        title VARCHAR(255) NULL,
+        content TEXT NOT NULL,
+        color VARCHAR(32) NOT NULL DEFAULT 'yellow',
+        isPinned BOOLEAN NOT NULL DEFAULT FALSE,
+        createdById INT NULL,
+        createdAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        updatedAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        INDEX idx_customer_notes_lookup (customerId, isPinned, updatedAt)
+      )
+    `);
+    customerNotesSchemaEnsured = true;
+  } catch (err) {
+    console.warn('[ensureCustomerNotesTable] warning:', err.message);
+  }
+}
+
+async function listCustomerNotes(req, res, next) {
+  const customerId = Number(req.params.id);
+  if (isNaN(customerId)) return res.status(400).json({ error: 'Invalid customer ID' });
+  try {
+    await ensureCustomerNotesTable(req.prisma);
+    const customer = await req.prisma.customer.findFirst({
+      where: { id: customerId, ispId: req.ispId, isDeleted: false },
+      select: { id: true }
+    });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const rows = await req.prisma.$queryRawUnsafe(`
+      SELECT n.id, n.customerId, n.title, n.content, n.color, n.isPinned, n.createdById,
+             n.createdAt, n.updatedAt, u.name AS createdByName, u.email AS createdByEmail
+      FROM customer_notes n
+      LEFT JOIN User u ON u.id = n.createdById
+      WHERE n.customerId = ?
+      ORDER BY n.isPinned DESC, n.updatedAt DESC, n.id DESC
+    `, customerId);
+
+    const data = (Array.isArray(rows) ? rows : []).map(r => ({
+      ...r,
+      id: Number(r.id),
+      customerId: Number(r.customerId),
+      createdById: r.createdById !== null && r.createdById !== undefined ? Number(r.createdById) : null,
+      isPinned: Boolean(r.isPinned),
+      createdBy: r.createdById ? { id: Number(r.createdById), name: r.createdByName || null, email: r.createdByEmail || null } : null
+    }));
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createCustomerNote(req, res, next) {
+  const customerId = Number(req.params.id);
+  const { title = null, content, color = 'yellow', isPinned = false } = req.body || {};
+  if (isNaN(customerId)) return res.status(400).json({ error: 'Invalid customer ID' });
+  if (!content || !String(content).trim()) {
+    return res.status(400).json({ error: 'Note content is required' });
+  }
+  try {
+    await ensureCustomerNotesTable(req.prisma);
+    const customer = await req.prisma.customer.findFirst({
+      where: { id: customerId, ispId: req.ispId, isDeleted: false },
+      select: { id: true }
+    });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const allowedColors = new Set(['yellow', 'amber', 'blue', 'green', 'pink', 'purple']);
+    const safeColor = allowedColors.has(String(color || '').toLowerCase()) ? String(color).toLowerCase() : 'yellow';
+    const cleanTitle = title && String(title).trim() ? String(title).trim().slice(0, 255) : null;
+    const cleanContent = String(content).trim();
+    const createdById = req.user?.id ? Number(req.user.id) : null;
+
+    await req.prisma.$executeRawUnsafe(
+      `INSERT INTO customer_notes (customerId, title, content, color, isPinned, createdById, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, NOW(3), NOW(3))`,
+      customerId,
+      cleanTitle,
+      cleanContent,
+      safeColor,
+      isPinned ? 1 : 0,
+      createdById
+    );
+    const inserted = await req.prisma.$queryRawUnsafe(`
+      SELECT n.id, n.customerId, n.title, n.content, n.color, n.isPinned, n.createdById,
+             n.createdAt, n.updatedAt, u.name AS createdByName, u.email AS createdByEmail
+      FROM customer_notes n
+      LEFT JOIN User u ON u.id = n.createdById
+      WHERE n.customerId = ?
+      ORDER BY n.id DESC
+      LIMIT 1
+    `, customerId);
+    const row = Array.isArray(inserted) && inserted[0] ? inserted[0] : null;
+    res.status(201).json({
+      success: true,
+      data: row ? {
+        ...row,
+        id: Number(row.id),
+        customerId: Number(row.customerId),
+        createdById: row.createdById ? Number(row.createdById) : null,
+        isPinned: Boolean(row.isPinned),
+        createdBy: row.createdById ? { id: Number(row.createdById), name: row.createdByName || null, email: row.createdByEmail || null } : null
+      } : null
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateCustomerNote(req, res, next) {
+  const customerId = Number(req.params.id);
+  const noteId = Number(req.params.noteId);
+  const { title, content, color, isPinned } = req.body || {};
+  if (isNaN(customerId) || isNaN(noteId)) return res.status(400).json({ error: 'Invalid customer or note ID' });
+  try {
+    await ensureCustomerNotesTable(req.prisma);
+    const customer = await req.prisma.customer.findFirst({
+      where: { id: customerId, ispId: req.ispId, isDeleted: false },
+      select: { id: true }
+    });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const existingRows = await req.prisma.$queryRawUnsafe(
+      `SELECT * FROM customer_notes WHERE id = ? AND customerId = ? LIMIT 1`,
+      noteId,
+      customerId
+    );
+    const existing = Array.isArray(existingRows) && existingRows[0] ? existingRows[0] : null;
+    if (!existing) return res.status(404).json({ error: 'Note not found' });
+
+    const allowedColors = new Set(['yellow', 'amber', 'blue', 'green', 'pink', 'purple']);
+    const nextTitle = title !== undefined ? (title && String(title).trim() ? String(title).trim().slice(0, 255) : null) : existing.title;
+    const nextContent = content !== undefined ? String(content).trim() : existing.content;
+    if (!nextContent) return res.status(400).json({ error: 'Note content cannot be empty' });
+    const nextColor = color !== undefined && allowedColors.has(String(color).toLowerCase()) ? String(color).toLowerCase() : existing.color;
+    const nextPinned = isPinned !== undefined ? (isPinned ? 1 : 0) : (existing.isPinned ? 1 : 0);
+
+    await req.prisma.$executeRawUnsafe(
+      `UPDATE customer_notes SET title = ?, content = ?, color = ?, isPinned = ?, updatedAt = NOW(3) WHERE id = ? AND customerId = ?`,
+      nextTitle,
+      nextContent,
+      nextColor,
+      nextPinned,
+      noteId,
+      customerId
+    );
+    const updatedRows = await req.prisma.$queryRawUnsafe(`
+      SELECT n.id, n.customerId, n.title, n.content, n.color, n.isPinned, n.createdById,
+             n.createdAt, n.updatedAt, u.name AS createdByName, u.email AS createdByEmail
+      FROM customer_notes n
+      LEFT JOIN User u ON u.id = n.createdById
+      WHERE n.id = ?
+      LIMIT 1
+    `, noteId);
+    const row = Array.isArray(updatedRows) && updatedRows[0] ? updatedRows[0] : null;
+    res.json({
+      success: true,
+      data: row ? {
+        ...row,
+        id: Number(row.id),
+        customerId: Number(row.customerId),
+        createdById: row.createdById ? Number(row.createdById) : null,
+        isPinned: Boolean(row.isPinned),
+        createdBy: row.createdById ? { id: Number(row.createdById), name: row.createdByName || null, email: row.createdByEmail || null } : null
+      } : null
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function deleteCustomerNote(req, res, next) {
+  const customerId = Number(req.params.id);
+  const noteId = Number(req.params.noteId);
+  if (isNaN(customerId) || isNaN(noteId)) return res.status(400).json({ error: 'Invalid customer or note ID' });
+  try {
+    await ensureCustomerNotesTable(req.prisma);
+    const customer = await req.prisma.customer.findFirst({
+      where: { id: customerId, ispId: req.ispId, isDeleted: false },
+      select: { id: true }
+    });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    await req.prisma.$executeRawUnsafe(
+      `DELETE FROM customer_notes WHERE id = ? AND customerId = ?`,
+      noteId,
+      customerId
+    );
+    res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function syncCustomerRadiusExpiry(req, res, next) {
+  const prisma = req.prisma;
+  const customerId = Number(req.params.id);
+  if (isNaN(customerId)) return res.status(400).json({ error: 'Invalid customer ID' });
+
+  try {
+    const customer = await prisma.customer.findFirst({
+      where: { id: customerId, isDeleted: false, ispId: req.ispId },
+      include: {
+        connectionUsers: { where: { isDeleted: false } },
+        customerSubscriptions: {
+          orderBy: [{ isActive: 'desc' }, { planEnd: 'desc' }, { id: 'desc' }],
+          take: 1
+        }
+      }
+    });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const subscription = customer.customerSubscriptions?.[0];
+    if (!subscription?.planEnd) {
+      return res.status(400).json({ error: 'Customer has no subscription expiration date to sync.' });
+    }
+    if (!customer.connectionUsers || customer.connectionUsers.length === 0) {
+      return res.status(400).json({ error: 'No active connection user found for this customer.' });
+    }
+
+    const expiryDate = formatRadiusExpiration(subscription.planEnd);
+    const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
+
+    for (const cu of customer.connectionUsers) {
+      const checks = await client.getRadcheckByUsername(cu.username).catch(() => []);
+      const existingExp = (Array.isArray(checks) ? checks : []).find(
+        (c) => String(c?.attribute || '').trim().toLowerCase() === 'expiration'
+      );
+      if (existingExp?.id) {
+        await client.updateRadcheck(existingExp.id, { value: expiryDate, op: ':=' });
+      } else {
+        await client.createRadcheck({
+          username: cu.username,
+          attribute: 'Expiration',
+          op: ':=',
+          value: expiryDate
+        });
+      }
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        ispId: req.ispId,
+        userId: req.user?.id || null,
+        action: 'SYNC_RADIUS_EXPIRATION',
+        entity: 'Customer',
+        entityId: String(customerId),
+        details: JSON.stringify({
+          usernames: customer.connectionUsers.map(u => u.username),
+          planEnd: subscription.planEnd,
+          radiusExpiration: expiryDate
+        })
+      }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: `RADIUS expiration synced to ${expiryDate}`,
+      expiryDate,
+      planEnd: subscription.planEnd
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function restoreCustomer(req, res, next) {
+  const prisma = req.prisma;
+  const customerId = Number(req.params.id);
+  if (isNaN(customerId)) return res.status(400).json({ error: 'Invalid customer ID' });
+
+  try {
+    const customer = await prisma.customer.findFirst({
+      where: { id: customerId, ispId: req.ispId, isDeleted: true }
+    });
+    if (!customer) return res.status(404).json({ error: 'Deleted customer not found' });
+
+    await prisma.$transaction(async (tx) => {
+      await tx.customer.update({
+        where: { id: customerId },
+        data: {
+          isDeleted: false,
+          status: customer.status === 'deleted' ? 'inactive' : (customer.status || 'inactive')
+        }
+      });
+      await tx.connectionUser.updateMany({
+        where: { customerId, isDeleted: true },
+        data: { isDeleted: false }
+      });
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        ispId: req.ispId,
+        userId: req.user?.id || null,
+        action: 'RESTORE_CUSTOMER',
+        entity: 'Customer',
+        entityId: String(customerId),
+        details: JSON.stringify({ customerUniqueId: customer.customerUniqueId })
+      }
+    }).catch(() => {});
+
+    return res.json({ success: true, message: 'Customer restored successfully' });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function bulkUpdateCustomers(req, res, next) {
+  try {
+    const prisma = req.prisma;
+    const rawIds = Array.isArray(req.body?.customerIds) ? req.body.customerIds : [];
+    const customerIds = [...new Set(rawIds.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0))];
+    if (customerIds.length === 0) {
+      return res.status(400).json({ error: 'Please select at least one customer.' });
+    }
+    if (customerIds.length > 500) {
+      return res.status(400).json({ error: 'You can bulk update up to 500 customers at a time.' });
+    }
+
+    const {
+      subscribedPkgId,
+      branchId,
+      subBranchId,
+      status,
+      autoRenew,
+      syncRadius = true
+    } = req.body || {};
+
+    const hasPkg = subscribedPkgId !== undefined && subscribedPkgId !== null && subscribedPkgId !== '';
+    const hasBranch = branchId !== undefined && branchId !== null && branchId !== '';
+    const hasSubBranch = subBranchId !== undefined;
+    const hasStatus = status !== undefined && status !== null && String(status).trim() !== '';
+    const hasAutoRenew = typeof autoRenew === 'boolean';
+
+    if (!hasPkg && !hasBranch && !hasSubBranch && !hasStatus && !hasAutoRenew) {
+      return res.status(400).json({ error: 'Select at least one field to update (Plan, Branch, Status, or Auto-Renew).' });
+    }
+
+    const validStatuses = ['active', 'suspended', 'inactive', 'terminated', 'pending'];
+    const normalizedStatus = hasStatus ? String(status).trim().toLowerCase() : null;
+    if (hasStatus && !validStatuses.includes(normalizedStatus)) {
+      return res.status(400).json({ error: `Invalid status "${status}".` });
+    }
+
+    let targetPkg = null;
+    if (hasPkg) {
+      targetPkg = await prisma.packagePrice.findFirst({
+        where: { id: Number(subscribedPkgId), ispId: req.ispId, isDeleted: false },
+        include: { packagePlanDetails: { select: { id: true, planName: true } } }
+      });
+      if (!targetPkg) {
+        return res.status(404).json({ error: 'Selected package plan was not found.' });
+      }
+    }
+
+    const branchFilter = await getBranchFilter(req);
+    const customers = await prisma.customer.findMany({
+      where: {
+        id: { in: customerIds },
+        ispId: req.ispId,
+        isDeleted: false,
+        ...branchFilter
+      },
+      include: {
+        connectionUsers: { where: { isDeleted: false }, select: { id: true, username: true } },
+        customerSubscriptions: { where: { isActive: true }, orderBy: { id: 'desc' }, take: 1, select: { id: true } }
+      }
+    });
+
+    if (customers.length === 0) {
+      return res.status(404).json({ error: 'No matching customers found within your access scope.' });
+    }
+
+    const allowedIds = customers.map((c) => c.id);
+    const customerUpdateData = { updatedAt: new Date() };
+    const changeSummary = {};
+
+    if (hasPkg) {
+      customerUpdateData.subscribedPkgId = targetPkg.id;
+      changeSummary.package = `${targetPkg.packagePlanDetails?.planName ? `${targetPkg.packagePlanDetails.planName} - ` : ''}${targetPkg.packageName || `#${targetPkg.id}`}`;
+    }
+    if (hasBranch) {
+      customerUpdateData.branchId = Number(branchId);
+      changeSummary.branchId = Number(branchId);
+    }
+    if (hasSubBranch) {
+      customerUpdateData.subBranchId = (subBranchId === null || subBranchId === '' || subBranchId === 'none') ? null : Number(subBranchId);
+      changeSummary.subBranchId = customerUpdateData.subBranchId;
+    }
+    if (hasStatus) {
+      customerUpdateData.status = normalizedStatus;
+      changeSummary.status = normalizedStatus;
+    }
+    if (hasAutoRenew) {
+      changeSummary.autoRenew = autoRenew;
+    }
+
+    await prisma.$transaction(async (tx) => {
+      if (Object.keys(customerUpdateData).length > 1) {
+        await tx.customer.updateMany({
+          where: { id: { in: allowedIds } },
+          data: customerUpdateData
+        });
+      }
+
+      if (hasPkg || hasAutoRenew) {
+        const subIds = customers
+          .map((c) => c.customerSubscriptions?.[0]?.id)
+          .filter((id) => Number.isFinite(Number(id)));
+        if (subIds.length > 0) {
+          await tx.customerSubscription.updateMany({
+            where: { id: { in: subIds } },
+            data: {
+              ...(hasPkg ? { package: targetPkg.id } : {}),
+              ...(hasAutoRenew ? { autoRenew } : {}),
+              updatedAt: new Date()
+            }
+          });
+        }
+      }
+    });
+
+    // Optional RADIUS group sync when changing plan in bulk
+    let radiusSyncedCount = 0;
+    let radiusFailedCount = 0;
+    if (hasPkg && syncRadius && targetPkg.packagePlanDetails?.planName) {
+      try {
+        const radius = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
+        const groupName = targetPkg.packagePlanDetails.planName;
+        for (const c of customers) {
+          for (const cu of (c.connectionUsers || [])) {
+            if (!cu?.username) continue;
+            try {
+              const existingGroups = await radius.getRadusergroupByUsername(cu.username).catch(() => []);
+              if (Array.isArray(existingGroups) && existingGroups.length > 0) {
+                for (const g of existingGroups) {
+                  if (g?.id) await radius.deleteRadusergroup(g.id).catch(() => {});
+                }
+              }
+              await radius.createRadusergroup({ username: cu.username, groupname: groupName, priority: 1 });
+              await radius.disconnectAllSessions(cu.username).catch(() => {});
+              radiusSyncedCount++;
+            } catch (_) {
+              radiusFailedCount++;
+            }
+          }
+        }
+      } catch (rErr) {
+        console.warn('[BULK UPDATE] RADIUS sync skipped:', rErr?.message);
+      }
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        ispId: req.ispId,
+        userId: req.user?.id || null,
+        action: 'BULK_CUSTOMER_UPDATE',
+        details: JSON.stringify({
+          customerCount: allowedIds.length,
+          customerIds: allowedIds.slice(0, 50),
+          changes: changeSummary,
+          radiusSyncedCount,
+          radiusFailedCount
+        }),
+        ip: req.ip || null
+      }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      updatedCount: allowedIds.length,
+      radiusSyncedCount,
+      radiusFailedCount,
+      changes: changeSummary
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   findCustomerForAuthenticatedUser,
   createCustomer,
@@ -6370,6 +9037,7 @@ module.exports = {
   getCustomerDocuments,
   downloadDocument,
   deleteDocument,
+  verifyCustomerDocument,
   uploadCustomerDocuments,
   uploadCustomerProfilePhoto,
   changeOwnPortalPassword,
@@ -6384,6 +9052,8 @@ module.exports = {
   changePortalPassword,
   changeConnectionUserPassword,
   reprovisionRadius,
+  syncCustomerRadiusExpiry,
+  restoreCustomer,
   reprovisionNettv,
   syncNettv,
   reprovisionAccount,
@@ -6396,5 +9066,12 @@ module.exports = {
   disconnectBranchSessions,
   disconnectPoolSessions,
   disconnectFilteredCustomerSessions,
-  disconnectBySessionId
+  disconnectBySessionId,
+  checkUsernameAvailability,
+  radiusSync,
+  listCustomerNotes,
+  createCustomerNote,
+  updateCustomerNote,
+  deleteCustomerNote,
+  bulkUpdateCustomers
 };

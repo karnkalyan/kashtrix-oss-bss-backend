@@ -1,7 +1,7 @@
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const isAuthenticated = require('../middlewares/isAuthenticated');
-const { secureLicense } = require('../services/license.service');
+const { secureLicense, ensureLicenseStarted } = require('../services/license.service');
 
 const ACCESS_SECRET = process.env.ACCESS_SECRET;
 
@@ -75,6 +75,7 @@ module.exports = (prisma) => {
   // License status check
   router.get('/status', async (req, res, next) => {
     try {
+      await ensureLicenseStarted();
       if (!secureLicense.hwid || !secureLicense.clientId) {
         await Promise.all([
           secureLicense.getHardwareId(),

@@ -34,39 +34,110 @@ async function getAllSubBranchIds(prisma, branchId) {
  * @returns {Promise<Object|undefined>} The 'where' clause for branch filtering
  */
 async function getBranchFilter(req, fieldName = 'branchId') {
-    const roleName = req.user.role?.toLowerCase() || '';
-    const isGlobal = roleName === 'administrator' || 
-                    roleName === 'global manager' || 
-                    roleName.startsWith('global ');
+    const roleName = (typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+    const isGlobal = [
+        'administrator',
+        'admin',
+        'super admin',
+        'superadmin',
+        'super_admin',
+        'isp_admin',
+        'isp admin',
+        'global',
+        'global manager'
+    ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
                     
-    // If user has global access (Admin/Global Manager) and no specific branch is selected, show everything
-    if (isGlobal && !req.selectedBranchId) {
+    // If user has global access (Admin, Global Manager, Global Technical, Global Support, Global Marketing),
+    // they see all data across all branches by default.
+    if (isGlobal) {
         return undefined;
     }
 
-    // Otherwise, we must filter. 
-    // Use selectedBranchId if present, fallback to user's primary branchId
-    const branchIdToFilter = req.selectedBranchId || req.user.branchId;
+    // Otherwise, we must filter for branch-level users (including Branch Support).
+    // If a specific branch is selected (header or primary), scope to that branch + its sub-branches.
+    // Also union any assigned userBranches if no explicit header branch was selected.
+    const headerBranch = req.headers?.['x-selected-branch-id'] || req.headers?.['x-branch-id'];
+    const hasExplicitHeaderBranch = Boolean(headerBranch && String(headerBranch).toLowerCase() !== 'all' && !isNaN(parseInt(headerBranch)));
+    const branchIdToFilter = req.branchId || req.selectedBranchId || req.user?.branchId;
 
-    if (branchIdToFilter) {
-        const branch = await req.prisma.branch.findUnique({
-            where: { id: Number(branchIdToFilter) },
-            select: { parentId: true }
-        }).catch(() => null);
-
-        // If it's a top level branch (HQ/Head Office), show all branches and sub-branches by default
-        if (branch && branch.parentId === null) {
-            return undefined;
+    const targetRootIds = new Set();
+    if (hasExplicitHeaderBranch && branchIdToFilter) {
+        targetRootIds.add(Number(branchIdToFilter));
+    } else {
+        if (branchIdToFilter) targetRootIds.add(Number(branchIdToFilter));
+        if (Array.isArray(req.user?.userBranches)) {
+            req.user.userBranches.forEach(ub => {
+                if (ub?.branchId) targetRootIds.add(Number(ub.branchId));
+            });
         }
+    }
 
-        const ids = await getAllSubBranchIds(req.prisma, Number(branchIdToFilter));
-        return { [fieldName]: { in: ids } };
+    if (targetRootIds.size > 0) {
+        const allIds = new Set();
+        for (const bId of targetRootIds) {
+            const subIds = await getAllSubBranchIds(req.prisma, bId);
+            subIds.forEach(id => allIds.add(id));
+        }
+        return { [fieldName]: { in: Array.from(allIds) } };
     }
 
     return { [fieldName]: -1 }; // Deny access if no branch context
 }
 
+async function getResellerBranchContext(prisma, branchId) {
+    if (!branchId || !prisma) {
+        return { isReseller: false, resellerRootBranchId: null, resellerRequireHardware: false, resellerSyncToAccounting: false };
+    }
+    let currentId = Number(branchId);
+    if (isNaN(currentId) || currentId <= 0) {
+        return { isReseller: false, resellerRootBranchId: null, resellerRequireHardware: false, resellerSyncToAccounting: false };
+    }
+
+    let isReseller = false;
+    let resellerRootBranchId = null;
+    let resellerRequireHardware = false;
+    let resellerSyncToAccounting = false;
+    const visited = new Set();
+
+    while (currentId && !visited.has(currentId)) {
+        visited.add(currentId);
+        const branch = await prisma.branch.findUnique({
+            where: { id: currentId },
+            select: {
+                id: true,
+                parentId: true,
+                isReseller: true,
+                resellerRequireHardware: true,
+                resellerSyncToAccounting: true
+            }
+        }).catch(() => null);
+        if (!branch) break;
+        if (branch.isReseller === true) {
+            isReseller = true;
+            resellerRootBranchId = branch.id;
+            if (branch.resellerRequireHardware === true) resellerRequireHardware = true;
+            if (branch.resellerSyncToAccounting === true) resellerSyncToAccounting = true;
+        }
+        currentId = branch.parentId || null;
+    }
+
+    return { isReseller, resellerRootBranchId, resellerRequireHardware, resellerSyncToAccounting };
+}
+
+async function getBranchCustomerFilter(req) {
+    const branchFilter = await getBranchFilter(req, 'branchId');
+    if (!branchFilter || !branchFilter.branchId) return branchFilter;
+    return {
+        OR: [
+            { branchId: branchFilter.branchId },
+            { subBranchId: branchFilter.branchId }
+        ]
+    };
+}
+
 module.exports = {
     getAllSubBranchIds,
-    getBranchFilter
+    getBranchFilter,
+    getBranchCustomerFilter,
+    getResellerBranchContext
 };

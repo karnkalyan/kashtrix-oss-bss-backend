@@ -1,7 +1,6 @@
 const SSHSession = require('../../core/ssh/SSHSession');
 const TelnetSession = require('../../core/telnet/TelnetSession');
 const prisma = require('../../../prisma/client');
-const { normalizeMac } = require('../../utils/macAddress');
 
 class HuaweiOLTDriver {
     constructor(device) {
@@ -67,96 +66,40 @@ class HuaweiOLTDriver {
     }
 
     // -------------------------
-    // MAC to F/S/P LOOKUP
-    // -------------------------
-
-    /**
-     * Convert any MAC address format to Huawei format: xxxx-xxxx-xxxx
-     * Accepts: AA:BB:CC:DD:EE:FF, AA-BB-CC-DD-EE-FF, AABB.CCDD.EEFF, AABBCCDDEEFF
-     */
-    static normalizeMAC(mac) {
-        return normalizeMac(mac, 'huawei');
-    }
-
-    /**
-     * Find Frame/Slot/Port from a MAC address on this OLT.
-     * Runs: display mac-address all | include <mac>
-     * Returns array of matches: [{ frame, slot, port, ontId, gemIndex, vlan, macAddress, portType }]
-     */
-    async findFSPByMac(mac) {
-        const huaweiMac = HuaweiOLTDriver.normalizeMAC(mac);
-
-        return this.runSession(async (send) => {
-            const raw = await send(`display mac-address all | include ${huaweiMac}`);
-            return this.parseMacAddressTable(raw, huaweiMac);
-        });
-    }
-
-    /**
-     * Parse Huawei MAC address table output.
-     * Expected columns: SRV-P INDEX, BUNDLE INDEX, TYPE, MAC, MAC TYPE, F/S/P, VPI, VCI, VLAN ID
-     */
-    parseMacAddressTable(text, filterMac = null) {
-        const results = [];
-        const lines = text
-            .replace(/\r/g, '')
-            .replace(/---- More.*?\n/g, '')
-            .split('\n')
-            .filter(l => l.trim() && !l.includes('---') && !l.includes('Note:') && !l.includes('SRV-P'));
-
-        for (const line of lines) {
-            // Match lines like: 12  -  gpon 784f-2462-fd2f dynamic  0 /5 /0   3    6   527
-            const m = line.match(
-                /^\s*(\d+)\s+(\S+)\s+(\w+)\s+([0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4})\s+(\w+)\s+(\d+)\s*\/\s*(\d+)\s*\/\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/
-            );
-            if (!m) continue;
-
-            const macAddr = m[4].toLowerCase();
-            if (filterMac && macAddr !== filterMac.toLowerCase()) continue;
-
-            results.push({
-                originalMac: filterMac || macAddr,
-                normalizedMac: macAddr,
-                macAddress: macAddr,
-                interfaceType: m[3],
-                portType: m[3],
-                macType: m[5],
-                frame: parseInt(m[6]),
-                slot: parseInt(m[7]),
-                port: parseInt(m[8]),
-                fsp: `${m[6]}/${m[7]}/${m[8]}`,
-                ontId: parseInt(m[9]),
-                gemIndex: parseInt(m[10]),
-                vlan: parseInt(m[11]),
-                servicePortIndex: parseInt(m[1]),
-                srvpIndex: parseInt(m[1]),
-                rawMatchedLine: line.trim(),
-                lookupTimestamp: new Date().toISOString()
-            });
-        }
-
-        return results;
-    }
-
-    // -------------------------
     // HIGH LEVEL ACTIONS
     // -------------------------
 
-    async autofindall(slot = 0) {
+    async autofindall(slot = null) {
         return this.runSession(async (send) => {
-            const boardType = await this.serviceBoardType(slot);
+            const boards = await prisma.serviceBoard.findMany({
+                where: {
+                    oltId: this.device.id,
+                    ...(slot !== null && slot !== undefined ? { slot: Number(slot) } : {})
+                },
+                select: { type: true }
+            }).catch(() => []);
 
-            if (boardType === 'gpon') {
-                const raw = await send('display ont autofind all');
-                return this.parseAutofind(raw);
+            const boardTypes = Array.from(new Set(
+                boards.map(b => String(b.type || '').trim().toLowerCase()).filter(t => t === 'gpon' || t === 'epon')
+            ));
+            if (boardTypes.length === 0) {
+                boardTypes.push('gpon');
             }
 
-            if (boardType === 'epon') {
-                const raw = await send('display epon ont autofind all');
-                return this.parseAutofind(raw);
+            const combined = [];
+            const seen = new Set();
+            for (const boardType of boardTypes) {
+                const cmd = boardType === 'epon' ? 'display epon ont autofind all' : 'display ont autofind all';
+                const raw = await send(cmd).catch(() => '');
+                const parsed = this.parseAutofind(raw);
+                for (const item of parsed) {
+                    const key = `${item.interface}:${item.ont_id_details}`;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    combined.push(item);
+                }
             }
-
-            throw new Error(`Unsupported board type: ${boardType}`);
+            return combined;
         });
     }
 
@@ -305,6 +248,41 @@ class HuaweiOLTDriver {
         });
     }
 
+    formatHuaweiSerial(serial, description = '') {
+        if (!serial || typeof serial !== 'string') return '';
+        const clean = serial.trim().toUpperCase().replace(/[^0-9A-Z]/g, '');
+        if (/^[0-9A-F]{16}$/.test(clean)) {
+            return clean;
+        }
+        if (/^[A-Z]{4}[0-9A-F]{8}$/.test(clean) || (clean.length === 12 && /^[A-Z]{4}/.test(clean))) {
+            const vendor = clean.slice(0, 4);
+            const rest = clean.slice(4);
+            const hexVendor = vendor.split('').map(ch => ch.charCodeAt(0).toString(16).toUpperCase()).join('');
+            return hexVendor + rest;
+        }
+        if (/^[0-9A-F]{8}$/.test(clean)) {
+            const d = String(description).toLowerCase();
+            let hexVendor = '';
+            if (d.includes('nokia') || d.includes('alcatel') || d.includes('alcl') || d.includes('mahadefsthan') || d.includes('raj')) hexVendor = '414C434C';
+            else if (d.includes('huawei') || d.includes('hwtc')) hexVendor = '48575443';
+            else if (d.includes('zte') || d.includes('zteg')) hexVendor = '5A544547';
+            else if (d.includes('vsol')) hexVendor = '56534F4C';
+            else if (d.includes('fiberhome') || d.includes('fhtt')) hexVendor = '46485454';
+            else hexVendor = '414C434C'; // Default to Nokia ALCL prefix for 8-char GPON SNs
+
+            if (hexVendor) return hexVendor + clean;
+        }
+        return clean;
+    }
+
+    parseOntId(output) {
+        if (!output || typeof output !== 'string') return null;
+        const match = output.match(/ONT[-_\s]*ID\s*[:=\s]\s*(\d+)/i) ||
+                      output.match(/ONT[-_\s]*ID\s+is\s+(\d+)/i) ||
+                      output.match(/\bONT\s+(\d+)\s+(?:is\s+)?added/i);
+        return match ? match[1] : null;
+    }
+
     async registerONT(data) {
         const {
             frame,
@@ -318,67 +296,148 @@ class HuaweiOLTDriver {
             load_file = null
         } = data;
 
+        const formattedSerial = this.formatHuaweiSerial(serial, description) || serial;
+
+        console.log('[DEBUG registerONT] Starting ONT registration with params:', {
+            frame,
+            slot,
+            port,
+            serial,
+            formattedSerial,
+            line_profile_id,
+            service_profile_id,
+            description,
+            vlansCount: vlans.length,
+            load_file
+        });
+
         return this.runSession(async (send) => {
             const boardType = await this.serviceBoardType(slot);
+            console.log(`[DEBUG registerONT] Service board type for slot ${slot}: ${boardType}`);
+
             const results = { ont_registration: {}, service_ports: [] };
 
             if (boardType === 'gpon') {
-                await send(`interface gpon ${frame}/${slot}`);
-                const ontAddResult = await send(
-                    `ont add ${port} sn-auth "${serial}" omci ont-lineprofile-id ${line_profile_id} ont-srvprofile-id ${service_profile_id} desc "${description}"`
-                );
+                const intfCmd = `interface gpon ${frame}/${slot}`;
+                console.log(`[DEBUG registerONT] Entering interface mode: ${intfCmd}`);
+                await send(intfCmd);
+
+                const ontAddCmd = `ont add ${port} sn-auth "${formattedSerial}" omci ont-lineprofile-id ${line_profile_id} ont-srvprofile-id ${service_profile_id} desc "${description}"`;
+                console.log(`[DEBUG registerONT] Executing ONT add command: ${ontAddCmd}`);
+                const ontAddResult = await send(ontAddCmd);
+                console.log('[DEBUG registerONT] ONT add raw response:\n', ontAddResult);
                 results.ont_registration.result = ontAddResult.trim();
 
-                const ontIdMatch = ontAddResult.match(/ONTID\s*:\s*(\d+)/i);
-                if (!ontIdMatch) {
-                    throw new Error('Could not parse ONT ID from ont add response');
+                let ont_id = this.parseOntId(ontAddResult);
+                if (ont_id) {
+                    console.log(`[DEBUG registerONT] Parsed ONT ID directly from add response: ${ont_id}`);
                 }
-                const ont_id = ontIdMatch[1];
 
+                if (!ont_id && formattedSerial) {
+                    console.log(`[DEBUG registerONT] Direct ONT ID parse yielded null. Attempting fallback query by SN (${formattedSerial})...`);
+                    try {
+                        const infoResult = await send(`display ont info by-sn ${formattedSerial}`);
+                        console.log('[DEBUG registerONT] display ont info by-sn raw response:\n', infoResult);
+                        ont_id = this.parseOntId(infoResult);
+                        if (ont_id) {
+                            console.log(`[DEBUG registerONT] Parsed ONT ID from fallback by-sn query: ${ont_id}`);
+                        }
+                    } catch (e) {
+                        console.error('[DEBUG registerONT] Fallback by-sn query error:', e.message);
+                    }
+                }
+
+                if (!ont_id) {
+                    const cleanResult = ontAddResult.replace(/\s+/g, ' ').trim();
+                    console.error('[DEBUG registerONT] Failed to parse ONT ID. Clean OLT response:', cleanResult);
+                    if (/\b(failure|error)\b/i.test(cleanResult)) {
+                        throw new Error(`OLT returned error during ONT add: ${cleanResult}`);
+                    }
+                    throw new Error(`Could not parse ONT ID from ont add response: ${cleanResult}`);
+                }
+
+                console.log(`[DEBUG registerONT] Exiting interface mode (quit) with confirmed ONT ID: ${ont_id}`);
                 await send('quit');
 
                 for (const vlanConfig of vlans) {
                     if (vlanConfig.vlan && vlanConfig.gemport) {
                         const spCmd = `service-port vlan ${vlanConfig.vlan} gpon ${frame}/${slot}/${port} ont ${ont_id} gemport ${vlanConfig.gemport} multi-service user-vlan ${vlanConfig.vlan} tag-transform translate`;
+                        console.log(`[DEBUG registerONT] Creating GPON service port: ${spCmd}`);
+                        const spResult = (await send(spCmd)).trim();
+                        console.log(`[DEBUG registerONT] Service port result for VLAN ${vlanConfig.vlan}:`, spResult);
                         results.service_ports.push({
                             vlan: vlanConfig.vlan,
-                            result: (await send(spCmd)).trim()
+                            result: spResult
                         });
                     }
                 }
 
                 if (load_file) {
+                    console.log(`[DEBUG registerONT] Loading config file '${load_file}' to ONT ${ont_id}...`);
                     results.ont_load = await this.loadOntWithSend(send, frame, slot, port, ont_id, load_file, serial);
+                    console.log('[DEBUG registerONT] ONT load config result:', results.ont_load);
                 }
 
+                console.log('[DEBUG registerONT] Registration completed successfully.');
                 return results;
             }
 
             if (boardType === 'epon') {
-                await send(`interface epon ${frame}/${slot}`);
-                const ontAddResult = await send(
-                    `ont add ${port} sn-auth "${serial}" desc "${description}"`
-                );
+                const intfCmd = `interface epon ${frame}/${slot}`;
+                console.log(`[DEBUG registerONT] Entering EPON interface mode: ${intfCmd}`);
+                await send(intfCmd);
+
+                const ontAddCmd = `ont add ${port} sn-auth "${serial}" desc "${description}"`;
+                console.log(`[DEBUG registerONT] Executing EPON ONT add command: ${ontAddCmd}`);
+                const ontAddResult = await send(ontAddCmd);
+                console.log('[DEBUG registerONT] EPON ONT add raw response:\n', ontAddResult);
                 results.ont_registration.result = ontAddResult.trim();
 
-                const ontIdMatch = ontAddResult.match(/ONTID\s*:\s*(\d+)/i) || ontAddResult.match(/ONT\s*ID\s*:\s*(\d+)/i);
-                if (!ontIdMatch) {
-                    throw new Error('Could not parse ONT ID from EPON ont add response');
+                let ont_id = this.parseOntId(ontAddResult);
+                if (ont_id) {
+                    console.log(`[DEBUG registerONT] Parsed EPON ONT ID directly from add response: ${ont_id}`);
                 }
-                const ont_id = ontIdMatch[1];
 
+                if (!ont_id && serial) {
+                    console.log(`[DEBUG registerONT] Direct EPON ONT ID parse yielded null. Attempting fallback query by SN (${serial})...`);
+                    try {
+                        const infoResult = await send(`display ont info by-sn ${serial}`);
+                        console.log('[DEBUG registerONT] EPON display ont info by-sn raw response:\n', infoResult);
+                        ont_id = this.parseOntId(infoResult);
+                        if (ont_id) {
+                            console.log(`[DEBUG registerONT] Parsed EPON ONT ID from fallback by-sn query: ${ont_id}`);
+                        }
+                    } catch (e) {
+                        console.error('[DEBUG registerONT] EPON fallback by-sn query error:', e.message);
+                    }
+                }
+
+                if (!ont_id) {
+                    const cleanResult = ontAddResult.replace(/\s+/g, ' ').trim();
+                    console.error('[DEBUG registerONT] Failed to parse EPON ONT ID. Clean OLT response:', cleanResult);
+                    if (/\b(failure|error)\b/i.test(cleanResult)) {
+                        throw new Error(`OLT returned error during EPON ONT add: ${cleanResult}`);
+                    }
+                    throw new Error(`Could not parse ONT ID from EPON ont add response: ${cleanResult}`);
+                }
+
+                console.log(`[DEBUG registerONT] Exiting EPON interface mode (quit) with confirmed ONT ID: ${ont_id}`);
                 await send('quit');
 
                 for (const vlanConfig of vlans) {
                     if (vlanConfig.vlan) {
                         const spCmd = `service-port vlan ${vlanConfig.vlan} epon ${frame}/${slot}/${port} ont ${ont_id} multi-service user-vlan ${vlanConfig.vlan} tag-transform translate`;
+                        console.log(`[DEBUG registerONT] Creating EPON service port: ${spCmd}`);
+                        const spResult = (await send(spCmd)).trim();
+                        console.log(`[DEBUG registerONT] EPON service port result for VLAN ${vlanConfig.vlan}:`, spResult);
                         results.service_ports.push({
                             vlan: vlanConfig.vlan,
-                            result: (await send(spCmd)).trim()
+                            result: spResult
                         });
                     }
                 }
 
+                console.log('[DEBUG registerONT] EPON registration completed successfully.');
                 return results;
             }
 
@@ -520,6 +579,10 @@ class HuaweiOLTDriver {
     async deleteOnt(data) {
         const { frame, slot, port, ont_id, service_port_indices = [] } = data;
 
+        if (frame === undefined || slot === undefined || port === undefined || ont_id === undefined) {
+            throw new Error(`Missing required parameters for ONT deletion: frame=${frame}, slot=${slot}, port=${port}, ont_id=${ont_id}`);
+        }
+
         return this.runSession(async (send) => {
             const boardType = await this.serviceBoardType(slot);
             const processLogs = { service_ports: [], ont_deletion: "", discovered_service_ports: [] };
@@ -545,10 +608,11 @@ class HuaweiOLTDriver {
             for (const index of indicesToDelete) {
                 const undoCmd = `undo service-port ${index}`;
                 const undoOutput = await send(undoCmd);
-                const failed = /\bfailure\s*:|\b(error|failed)\b/i.test(undoOutput);
+                const isNotFound = /does\s+not\s+exist|not\s+exist|nonexistent|can't\s+find/i.test(undoOutput);
+                const failed = !isNotFound && /\bfailure\s*:|\b(error|failed)\b/i.test(undoOutput);
                 processLogs.service_ports.push({
                     index,
-                    status: failed ? "Failed" : "Success",
+                    status: failed ? "Failed" : (isNotFound ? "AlreadyDeleted" : "Success"),
                     result: undoOutput.trim()
                 });
                 if (failed) {
@@ -561,7 +625,8 @@ class HuaweiOLTDriver {
                 const deleteOutput = await send(`ont delete ${port} ${ont_id}`);
                 processLogs.ont_deletion = deleteOutput.trim();
                 await send('quit');
-                if (/\bfailure\s*:|\b(error|failed)\b/i.test(deleteOutput)) {
+                const isNotFound = /does\s+not\s+exist|not\s+exist|nonexistent|can't\s+find/i.test(deleteOutput);
+                if (!isNotFound && /\bfailure\s*:|\b(error|failed)\b/i.test(deleteOutput)) {
                     throw new Error(`Failed to delete ONT ${ont_id}: ${deleteOutput.replace(/\s+/g, ' ').trim()}`);
                 }
                 return processLogs;
@@ -572,7 +637,8 @@ class HuaweiOLTDriver {
                 const deleteOutput = await send(`ont delete ${port} ${ont_id}`);
                 processLogs.ont_deletion = deleteOutput.trim();
                 await send('quit');
-                if (/\bfailure\s*:|\b(error|failed)\b/i.test(deleteOutput)) {
+                const isNotFound = /does\s+not\s+exist|not\s+exist|nonexistent|can't\s+find/i.test(deleteOutput);
+                if (!isNotFound && /\bfailure\s*:|\b(error|failed)\b/i.test(deleteOutput)) {
                     throw new Error(`Failed to delete ONT ${ont_id}: ${deleteOutput.replace(/\s+/g, ' ').trim()}`);
                 }
                 return processLogs;
@@ -859,6 +925,211 @@ class HuaweiOLTDriver {
         const regex = new RegExp(`${escapedLabel}\\s*:\\s*([^\\r\\n]+)`, 'i');
         const match = text.match(regex);
         return match ? match[1].trim() : "N/A";
+    }
+
+    _parseBandwidthKbps(value) {
+        if (!value) return 102400;
+        const raw = String(value).trim().toLowerCase();
+        const num = parseFloat(raw);
+        if (isNaN(num) || num <= 0) return 102400;
+        if (raw.includes('g')) return Math.round(num * 1000000);
+        if (raw.includes('m') || num < 1000) return Math.round(num * 1000);
+        return Math.round(num);
+    }
+
+    async createVlan({ vlanId, name, description, vlanType = 'smart' }) {
+        const id = Number(vlanId);
+        if (!id || id < 1 || id > 4094) throw new Error('Invalid VLAN ID');
+        const mode = ['smart', 'mux', 'super', 'standard'].includes(String(vlanType).toLowerCase())
+            ? (String(vlanType).toLowerCase() === 'standard' ? 'smart' : String(vlanType).toLowerCase())
+            : 'smart';
+        const desc = String(description || name || `VLAN_${id}`).replace(/"/g, '').trim();
+
+        return this.runSession(async (send) => {
+            const out1 = await send(`vlan ${id} ${mode}`);
+            let out2 = '';
+            if (desc) {
+                out2 = await send(`vlan desc ${id} description "${desc}"`).catch(() => '');
+            }
+            return { success: true, output: `${out1}\n${out2}`.trim() };
+        });
+    }
+
+    async deleteVlan(vlanId) {
+        const id = Number(vlanId);
+        if (!id || id < 1 || id > 4094) throw new Error('Invalid VLAN ID');
+        return this.runSession(async (send) => {
+            const out = await send(`undo vlan ${id}`);
+            return { success: true, output: out };
+        });
+    }
+
+    async getVlans() {
+        return this.runSession(async (send) => {
+            const raw = await send('display vlan all');
+            const descRaw = await send('display current-configuration | include vlan desc').catch(() => '');
+            const descMap = new Map();
+            for (const line of String(descRaw || '').replace(/\r/g, '').split('\n')) {
+                const dm = line.match(/vlan\s+desc\s+(\d+)\s+description\s+"?([^"\r\n]+)"?/i);
+                if (dm) descMap.set(Number(dm[1]), dm[2].trim());
+            }
+
+            const vlans = [];
+            const seen = new Set();
+            const lines = String(raw || '').replace(/\r/g, '').replace(/---- More.*?\n/g, '').split('\n');
+            for (const line of lines) {
+                const m = line.match(/^\s*(\d{1,4})\s+(smart|mux|super|standard|common)\s+(\S+)/i);
+                if (!m) continue;
+                const vlanId = Number(m[1]);
+                if (vlanId < 1 || vlanId > 4094 || seen.has(vlanId)) continue;
+                seen.add(vlanId);
+                const desc = descMap.get(vlanId) || '';
+                vlans.push({
+                    vlanId,
+                    name: desc || `VLAN ${vlanId}`,
+                    description: desc,
+                    vlanType: m[2].toLowerCase(),
+                    status: 'active'
+                });
+            }
+            return vlans;
+        });
+    }
+
+    async createProfile(profile) {
+        const profileId = Number(profile.profileId);
+        const name = String(profile.name || `Profile_${profileId}`).replace(/"/g, '').trim();
+        const type = String(profile.type || 'line').toLowerCase();
+        if (!profileId || isNaN(profileId)) throw new Error('Numeric Profile ID is required for Huawei OLT');
+
+        const buildDbaCmd = (id, dbaName) => {
+            const dbaType = String(profile.dbaType || profile.tcontType || 'type4').toLowerCase();
+            const maxKbps = this._parseBandwidthKbps(profile.upstreamBandwidth || profile.downstreamBandwidth || '1024000');
+            const fixKbps = profile.fixedBandwidth ? this._parseBandwidthKbps(profile.fixedBandwidth) : maxKbps;
+            const assureKbps = profile.assuredBandwidth ? this._parseBandwidthKbps(profile.assuredBandwidth) : Math.max(1024, Math.round(maxKbps / 2));
+
+            if (dbaType === 'type1') {
+                return `dba-profile add profile-id ${id} profile-name "${dbaName}" type1 fix ${fixKbps}`;
+            }
+            if (dbaType === 'type2') {
+                return `dba-profile add profile-id ${id} profile-name "${dbaName}" type2 assure ${assureKbps}`;
+            }
+            if (dbaType === 'type3') {
+                return `dba-profile add profile-id ${id} profile-name "${dbaName}" type3 assure ${assureKbps} max ${maxKbps}`;
+            }
+            if (dbaType === 'type5') {
+                return `dba-profile add profile-id ${id} profile-name "${dbaName}" type5 fix ${fixKbps} assure ${assureKbps} max ${maxKbps}`;
+            }
+            return `dba-profile add profile-id ${id} profile-name "${dbaName}" type4 max ${maxKbps}`;
+        };
+
+        return this.runSession(async (send) => {
+            const outputs = [];
+            if (type === 'dba') {
+                outputs.push(await send(buildDbaCmd(profileId, name)));
+            } else if (type === 'line') {
+                const dbaProfileId = Number(profile.dbaProfileId || profileId);
+                const tcontId = Number(profile.tcontId || 1);
+                const gemId = Number(profile.gemId || 1);
+
+                if (!profile.dbaProfileId || profile.createDbaIfMissing) {
+                    const dbaRes = await send(buildDbaCmd(dbaProfileId, `DBA-${name}`)).catch((e) => e.message);
+                    outputs.push(dbaRes);
+                }
+
+                outputs.push(await send(`ont-lineprofile gpon profile-id ${profileId} profile-name "${name}"`));
+                outputs.push(await send(`tcont ${tcontId} dba-profile-id ${dbaProfileId}`).catch(() => ''));
+                outputs.push(await send(`gem add ${gemId} eth tcont ${tcontId}`).catch(() => ''));
+                const vlans = Array.isArray(profile.vlans) ? profile.vlans : [];
+                let mapIdx = 0;
+                for (const v of vlans) {
+                    const vid = Number(v);
+                    if (vid >= 1 && vid <= 4094) {
+                        outputs.push(await send(`gem mapping ${gemId} ${mapIdx} vlan ${vid}`).catch(() => ''));
+                        mapIdx++;
+                    }
+                }
+                outputs.push(await send('commit'));
+                outputs.push(await send('quit'));
+            } else {
+                const ethPorts = String(profile.ethPorts || 'adaptive').trim();
+                const potsPorts = String(profile.potsPorts || 'adaptive').trim();
+                const wifiPorts = String(profile.wifiPorts || 'adaptive').trim();
+                const catvPorts = String(profile.catvPorts || 'adaptive').trim();
+
+                outputs.push(await send(`ont-srvprofile gpon profile-id ${profileId} profile-name "${name}"`));
+                const fullPortRes = await send(`ont-port eth ${ethPorts} pots ${potsPorts} wifi ${wifiPorts} catv ${catvPorts}`).catch(() => '');
+                if (/unknown|error|too many/i.test(String(fullPortRes))) {
+                    outputs.push(await send(`ont-port eth ${ethPorts} pots ${potsPorts}`).catch(() => ''));
+                } else {
+                    outputs.push(fullPortRes);
+                }
+
+                const vlans = Array.isArray(profile.vlans) ? profile.vlans : [];
+                const transVlan = Number(profile.portVlanTranslation || vlans[0] || 0);
+                const userVlan = Number(profile.portVlanUser || vlans[0] || 0);
+                if (transVlan >= 1 && transVlan <= 4094 && userVlan >= 1 && userVlan <= 4094) {
+                    const ethIdx = Number(profile.portVlanEth || 1);
+                    outputs.push(await send(`port vlan eth ${ethIdx} translation ${transVlan} user-vlan ${userVlan}`).catch(() => ''));
+                }
+
+                outputs.push(await send('commit'));
+                outputs.push(await send('quit'));
+            }
+
+            if (profile.autoSave) {
+                outputs.push(await send('save').catch(() => ''));
+            }
+            return { success: true, output: outputs.filter(Boolean).join('\n') };
+        });
+    }
+
+    async deleteProfile({ profileId, type }) {
+        const id = Number(profileId);
+        if (!id || isNaN(id)) throw new Error('Numeric Profile ID is required for Huawei OLT');
+        const normalizedType = String(type || 'line').toLowerCase();
+        const cmd = normalizedType === 'dba'
+            ? `undo dba-profile profile-id ${id}`
+            : normalizedType === 'service'
+                ? `undo ont-srvprofile gpon profile-id ${id}`
+                : `undo ont-lineprofile gpon profile-id ${id}`;
+        return this.runSession(async (send) => {
+            const out = await send(cmd);
+            return { success: true, output: out };
+        });
+    }
+
+    async getProfiles() {
+        return this.runSession(async (send) => {
+            const profiles = [];
+            const parseProfileTable = (raw, type) => {
+                const lines = String(raw || '').replace(/\r/g, '').replace(/---- More.*?\n/g, '').split('\n');
+                for (const line of lines) {
+                    const m = line.match(/^\s*(\d+)\s+(\S+(?:\s+\S+)*?)\s+\d+\s*$/);
+                    if (!m) continue;
+                    const profileId = String(m[1]).trim();
+                    const name = String(m[2]).trim();
+                    if (!profileId || !name || /^profile/i.test(profileId)) continue;
+                    profiles.push({
+                        profileId,
+                        name,
+                        type,
+                        description: `Synced from Huawei OLT (${type})`
+                    });
+                }
+            };
+
+            const dbaRaw = await send('display dba-profile all').catch(() => '');
+            parseProfileTable(dbaRaw, 'dba');
+
+            const lineRaw = await send('display ont-lineprofile gpon all').catch(() => '');
+            parseProfileTable(lineRaw, 'line');
+
+            const srvRaw = await send('display ont-srvprofile gpon all').catch(() => '');
+            parseProfileTable(srvRaw, 'service');
+
+            return profiles;
+        });
     }
 }
 

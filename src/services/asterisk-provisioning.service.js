@@ -63,9 +63,9 @@ class AsteriskProvisioningService {
     let config = await prisma.asteriskProvisioningConfig.findUnique({
       where: { ispId }
     });
-    const astConfig = await prisma.asteriskConfig.findUnique({
-      where: { ispId }
-    });
+    const astConfig = prisma.asteriskConfig
+      ? await prisma.asteriskConfig.findUnique({ where: { ispId } }).catch(() => null)
+      : null;
     if (!config) {
       config = {
         ispId,
@@ -84,7 +84,7 @@ class AsteriskProvisioningService {
   isConfigured() {
     const provMode = this.#config?.provisioningMode || this.#config?.mode;
     if (this.#config && (this.#config.enabled || this.#config.provisioningEnabled)) {
-      if (['local', 'ssh', 'ami', 'ari'].includes(provMode)) return true;
+      if (['local', 'ssh', 'ami', 'ari', 'ami_ari', 'local_file', 'ssh_file', 'external_provisioning_api'].includes(provMode)) return true;
     }
     if (this.#astConfig && this.#astConfig.enabled && (this.#astConfig.amiEnabled || this.#astConfig.ariEnabled)) {
       return true;

@@ -177,7 +177,7 @@ class MikrotikClient {
         try {
             console.log(`[MIKROTIK] Connecting to ${this.#config.host}:${this.#config.port}...`);
 
-            this.#connection = new RouterOSAPI({
+            const conn = new RouterOSAPI({
                 host: this.#config.host,
                 port: this.#config.port,
                 user: this.#config.user,
@@ -186,6 +186,23 @@ class MikrotikClient {
                 timeout: 10000
             });
 
+            // Always handle asynchronous socket errors/closes (e.g. ECONNRESET) so Node never crashes with an unhandled 'error' event
+            conn.on('error', (err) => {
+                console.error(`[MIKROTIK] Socket error (${this.#config.host}:${this.#config.port}):`, err?.message || err?.errno || err);
+                this.#connected = false;
+                if (this.#connection === conn) {
+                    this.#connection = null;
+                }
+            });
+
+            conn.on('close', () => {
+                this.#connected = false;
+                if (this.#connection === conn) {
+                    this.#connection = null;
+                }
+            });
+
+            this.#connection = conn;
             await this.#connection.connect();
             this.#connected = true;
             console.log(`[MIKROTIK] Connected to ${this.#config.host}:${this.#config.port}`);
@@ -226,16 +243,21 @@ class MikrotikClient {
                 }
             });
 
-            console.log(`[MIKROTIK] Executing: ${path}/${command}`, params);
-            const result = await connection.write(path, command, paramArray);
+            const fullCmd = `${String(path || '').replace(/\/+$/, '')}/${String(command || '').replace(/^\/+/, '')}`;
+            console.log(`[MIKROTIK] Executing: ${fullCmd}`, params);
+            const result = paramArray.length
+                ? await connection.write(fullCmd, paramArray)
+                : await connection.write(fullCmd);
             return result;
         } catch (error) {
             console.error(`[MIKROTIK] Command error (${path}/${command}):`, error.message);
 
-            // If connection error, try to reconnect
-            if (error.message.includes('connection') || error.message.includes('timeout')) {
+            // If connection error, reset cached handle so next request reconnects cleanly
+            const msg = String(error?.message || '').toLowerCase();
+            if (msg.includes('connection') || msg.includes('timeout') || msg.includes('econnreset') || msg.includes('closed') || error?.errno === -4077) {
                 this.#connected = false;
-                throw new Error(`Mikrotik connection error: ${error.message}`);
+                this.#connection = null;
+                throw new Error(`Mikrotik connection error: ${error.message || 'ECONNRESET'}`);
             }
 
             throw new Error(`Mikrotik command failed: ${error.message}`);

@@ -68,6 +68,16 @@ async function createBranch(req, res, next) {
             invoicePrefix: req.body.invoicePrefix || null,
             infraShareDeviceRequired: req.body.infraShareDeviceRequired === true,
             receiptRequired: req.body.receiptRequired === true,
+            invoiceNumberRequired: req.body.invoiceNumberRequired !== false,
+            allowCredit: req.body.allowCredit !== false,
+            deductBalanceOnCredit: req.body.deductBalanceOnCredit !== false,
+            allowTrialToActive: req.body.allowTrialToActive !== false,
+            isReseller: req.body.isReseller === true,
+            resellerRequireHardware: req.body.resellerRequireHardware === true,
+            resellerSyncToAccounting: req.body.resellerSyncToAccounting === true,
+            showNepalPayQr: req.body.showNepalPayQr === true,
+            accountingFinTag: req.body.accountingFinTag ? String(req.body.accountingFinTag).trim() : null,
+            accountingFinTagCategory: req.body.accountingFinTagCategory ? String(req.body.accountingFinTagCategory).trim() : null,
             smsEnabled: req.body.smsEnabled !== false,
             smsUseParentProvider: req.body.smsUseParentProvider !== false,
             smsProviderCode: req.body.smsProviderCode || null,
@@ -152,17 +162,53 @@ async function listBranches(req, res, next) {
         });
         const subCountByParent = new Map(subBranchCounts.map(row => [row.parentId, row._count]));
         const branchIds = list.map(branch => branch.id);
-        const leadBackedCustomerCounts = await getLeadBackedCustomerCountByBranch(req.prisma, branchIds, ispId);
+        const [leadBackedCustomerCounts, planLinks] = await Promise.all([
+            getLeadBackedCustomerCountByBranch(req.prisma, branchIds, ispId),
+            branchIds.length
+                ? req.prisma.packagePlanBranch.findMany({
+                    where: { branchId: { in: branchIds } }
+                })
+                : []
+        ]);
+        const linkedPlanIds = [...new Set(planLinks.map(link => link.packagePlanId).filter(Boolean))];
+        const linkedPlans = linkedPlanIds.length
+            ? await req.prisma.packagePlan.findMany({
+                where: { id: { in: linkedPlanIds }, ispId, isDeleted: false },
+                select: {
+                    id: true,
+                    planName: true,
+                    planCode: true,
+                    downSpeed: true,
+                    upSpeed: true,
+                    packageType: true,
+                    isActive: true,
+                    allowRenew: true
+                }
+            })
+            : [];
+        const planById = new Map(linkedPlans.map(p => [p.id, p]));
+        const plansByBranchId = new Map();
+        for (const link of planLinks) {
+            const p = planById.get(link.packagePlanId);
+            if (!p) continue;
+            if (!plansByBranchId.has(link.branchId)) plansByBranchId.set(link.branchId, []);
+            plansByBranchId.get(link.branchId).push(p);
+        }
 
-        return res.json(list.map(branch => ({
-            ...branch,
-            parent: branch.parentId ? parentById.get(branch.parentId) || null : null,
-            _count: {
-                ...branch._count,
-                customers: (branch._count.customers || 0) + (branch._count.subBranchCustomers || 0) + (leadBackedCustomerCounts.get(branch.id) || 0),
-                subBranches: subCountByParent.get(branch.id) || 0
-            }
-        })));
+        return res.json(list.map(branch => {
+            const assignedPlans = plansByBranchId.get(branch.id) || [];
+            return {
+                ...branch,
+                parent: branch.parentId ? parentById.get(branch.parentId) || null : null,
+                assignedPlans,
+                _count: {
+                    ...branch._count,
+                    customers: (branch._count.customers || 0) + (branch._count.subBranchCustomers || 0) + (leadBackedCustomerCounts.get(branch.id) || 0),
+                    subBranches: subCountByParent.get(branch.id) || 0,
+                    plans: assignedPlans.length
+                }
+            };
+        }));
     } catch (err) {
         return next(err);
     }
@@ -195,7 +241,7 @@ async function getBranchById(req, res, next) {
         if (!branch) {
             return res.status(404).json({ error: 'Branch not found' });
         }
-        const [parent, subBranches, olts, onts] = await Promise.all([
+        const [parent, subBranches, olts, onts, planLinks] = await Promise.all([
             branch.parentId ? req.prisma.Branch.findUnique({
                 where: { id: branch.parentId },
                 select: { id: true, name: true, code: true }
@@ -205,8 +251,28 @@ async function getBranchById(req, res, next) {
                 select: { id: true, name: true, code: true, isActive: true }
             }),
             req.prisma.oLT.count({ where: { branchId: id, isDeleted: false } }),
-            req.prisma.oNT.count({ where: { branchId: id, isDeleted: false } })
+            req.prisma.oNT.count({ where: { branchId: id, isDeleted: false } }),
+            req.prisma.packagePlanBranch.findMany({
+                where: { branchId: id }
+            })
         ]);
+
+        const planIds = [...new Set(planLinks.map(l => l.packagePlanId).filter(Boolean))];
+        const assignedPlans = planIds.length
+            ? await req.prisma.packagePlan.findMany({
+                where: { id: { in: planIds }, ispId: req.ispId, isDeleted: false },
+                select: {
+                    id: true,
+                    planName: true,
+                    planCode: true,
+                    downSpeed: true,
+                    upSpeed: true,
+                    packageType: true,
+                    isActive: true,
+                    allowRenew: true
+                }
+            })
+            : [];
 
         const leadBackedCustomerCounts = await getLeadBackedCustomerCountByBranch(req.prisma, [id], req.ispId);
 
@@ -214,12 +280,14 @@ async function getBranchById(req, res, next) {
             ...branch,
             parent,
             subBranches,
+            assignedPlans,
             _count: {
                 ...branch._count,
                 customers: (branch._count.customers || 0) + (branch._count.subBranchCustomers || 0) + (leadBackedCustomerCounts.get(id) || 0),
                 olts,
                 onts,
-                subBranches: subBranches.length
+                subBranches: subBranches.length,
+                plans: assignedPlans.length
             }
         });
     } catch (err) {
@@ -281,6 +349,16 @@ async function updateBranch(req, res, next) {
             invoiceEnd: req.body.invoiceEnd !== undefined ? (req.body.invoiceEnd ? Number(req.body.invoiceEnd) : null) : undefined,
             infraShareDeviceRequired: req.body.infraShareDeviceRequired !== undefined ? Boolean(req.body.infraShareDeviceRequired) : undefined,
             receiptRequired: req.body.receiptRequired !== undefined ? Boolean(req.body.receiptRequired) : undefined,
+            invoiceNumberRequired: req.body.invoiceNumberRequired !== undefined ? Boolean(req.body.invoiceNumberRequired) : undefined,
+            allowCredit: req.body.allowCredit !== undefined ? Boolean(req.body.allowCredit) : undefined,
+            deductBalanceOnCredit: req.body.deductBalanceOnCredit !== undefined ? Boolean(req.body.deductBalanceOnCredit) : undefined,
+            allowTrialToActive: req.body.allowTrialToActive !== undefined ? Boolean(req.body.allowTrialToActive) : undefined,
+            isReseller: req.body.isReseller !== undefined ? Boolean(req.body.isReseller) : undefined,
+            resellerRequireHardware: req.body.resellerRequireHardware !== undefined ? Boolean(req.body.resellerRequireHardware) : undefined,
+            resellerSyncToAccounting: req.body.resellerSyncToAccounting !== undefined ? Boolean(req.body.resellerSyncToAccounting) : undefined,
+            showNepalPayQr: req.body.showNepalPayQr !== undefined ? Boolean(req.body.showNepalPayQr) : undefined,
+            accountingFinTag: req.body.accountingFinTag !== undefined ? (req.body.accountingFinTag ? String(req.body.accountingFinTag).trim() : null) : undefined,
+            accountingFinTagCategory: req.body.accountingFinTagCategory !== undefined ? (req.body.accountingFinTagCategory ? String(req.body.accountingFinTagCategory).trim() : null) : undefined,
             smsEnabled: req.body.smsEnabled !== undefined ? Boolean(req.body.smsEnabled) : undefined,
             smsUseParentProvider: req.body.smsUseParentProvider !== undefined ? Boolean(req.body.smsUseParentProvider) : undefined,
             smsProviderCode: req.body.smsProviderCode !== undefined ? (req.body.smsProviderCode || null) : undefined,
@@ -556,6 +634,10 @@ async function getOverallStats(req, res, next) {
         // Format the response
         return res.json({
             totalBranches,
+            totalOrganizations: branches.filter(b => !b.parentId).length,
+            totalSubBranches: branches.filter(b => b.parentId).length,
+            activeOrganizations: branches.filter(b => !b.parentId && b.isActive).length,
+            activeSubBranches: branches.filter(b => b.parentId && b.isActive).length,
             totalUsers,
             totalCustomers,
             activeCustomers,
@@ -896,27 +978,32 @@ async function getMyAccess(req, res, next) {
         const userId = req.user.id;
         const ispId = req.ispId;
 
-        // Check if user is a global/admin role — they see ALL data, no branch filtering
-        const roleName = (req.user.role || '').toLowerCase();
-        const isGlobalRole = roleName === 'administrator' || 
-                             roleName === 'global manager' || 
-                             roleName.startsWith('global ');
+        // Check if user is a global/admin role — they see ALL branches, no branch filtering
+        const rawRole = typeof req.user.role === 'string' ? req.user.role : (req.user.role?.name || '');
+        const roleName = String(rawRole).trim().toLowerCase();
+        const isGlobalRole = [
+            'administrator',
+            'admin',
+            'super admin',
+            'superadmin',
+            'super_admin',
+            'isp_admin',
+            'isp admin',
+            'system admin',
+            'system administrator',
+            'global manager',
+            'global admin',
+            'global_admin'
+        ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
 
         const allBranches = await req.prisma.branch.findMany({
-            where: { ispId, isDeleted: false }
+            where: { ispId, isDeleted: false },
+            orderBy: { name: 'asc' }
         });
 
-        // Admin / Global roles → return ALL branches (they see all data)
+        // Admin / Global roles → return ALL branches sorted by name ascending
         if (isGlobalRole) {
             return res.json(allBranches);
-        }
-
-        // HQ / Head Office users (branch with no parent) → also see all data
-        if (req.user.branchId) {
-            const userBranch = allBranches.find(b => b.id === req.user.branchId);
-            if (userBranch && userBranch.parentId === null) {
-                return res.json(allBranches);
-            }
         }
 
         const user = await req.prisma.user.findUnique({
@@ -930,7 +1017,7 @@ async function getMyAccess(req, res, next) {
             return res.status(404).json({ error: 'User not found' });
         }
 
-        // Branch-level users → return only their assigned branches
+        // Branch-level users → return only their assigned branches (+ child branches), sorted by name ascending
         const assignedIds = new Set();
         if (user.branchId) assignedIds.add(user.branchId);
         if (user.userBranches) {
@@ -959,7 +1046,10 @@ async function getMyAccess(req, res, next) {
             }
         } while (addedNew);
 
-        const accessibleBranches = Array.from(accessibleIds).map(id => branchMap.get(id)).filter(Boolean);
+        const accessibleBranches = Array.from(accessibleIds)
+            .map(id => branchMap.get(id))
+            .filter(Boolean)
+            .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
 
         return res.json(accessibleBranches);
     } catch (err) {
@@ -1000,13 +1090,192 @@ async function updateBranchSettings(req, res, next) {
         const operations = settings.map(s => 
             req.prisma.BranchSetting.upsert({
                 where: { branchId_key: { branchId, key: s.key } },
-                update: { value: String(s.value), description: s.description },
-                create: { branchId, key: s.key, value: String(s.value), description: s.description }
+                update: { value: String(s.value), description: s.description, updatedAt: new Date() },
+                create: { branchId, key: s.key, value: String(s.value), description: s.description, updatedAt: new Date() }
             })
         );
 
         await req.prisma.$transaction(operations);
         res.json({ message: 'Branch settings updated successfully' });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function getBranchSmsSettings(req, res, next) {
+    try {
+        const branchId = Number(req.params.id);
+        if (isNaN(branchId)) return res.status(400).json({ error: 'Invalid branch ID' });
+
+        const branch = await req.prisma.Branch.findFirst({
+            where: { id: branchId, ispId: req.ispId, isDeleted: false },
+            select: {
+                id: true,
+                name: true,
+                code: true,
+                parentId: true,
+                smsEnabled: true,
+                smsUseParentProvider: true,
+                smsProviderCode: true
+            }
+        });
+        if (!branch) return res.status(404).json({ error: 'Branch not found' });
+
+        const rows = await req.prisma.BranchSetting.findMany({
+            where: {
+                branchId,
+                key: { in: ['smsApiKey', 'smsSenderId', 'smsUseCustomTemplates', 'smsEventsJson'] }
+            }
+        });
+        const map = rows.reduce((acc, r) => {
+            acc[r.key] = r.value;
+            return acc;
+        }, {});
+
+        const { DEFAULT_BRANCH_SMS_EVENTS } = require('../utils/branchSmsHelper');
+        let parsedEvents = {};
+        try {
+            if (map.smsEventsJson) parsedEvents = JSON.parse(map.smsEventsJson) || {};
+        } catch {
+            parsedEvents = {};
+        }
+
+        const mergedEvents = Object.entries(DEFAULT_BRANCH_SMS_EVENTS).reduce((acc, [key, def]) => {
+            const custom = parsedEvents[key] || {};
+            acc[key] = {
+                enabled: custom.enabled !== undefined ? Boolean(custom.enabled) : def.enabled,
+                label: def.label,
+                template: typeof custom.template === 'string' && custom.template.trim() ? custom.template : def.template
+            };
+            return acc;
+        }, {});
+
+        const hasApiKey = Boolean(map.smsApiKey && String(map.smsApiKey).trim());
+        res.json({
+            branchId: branch.id,
+            branchName: branch.name,
+            branchCode: branch.code,
+            parentId: branch.parentId,
+            smsEnabled: branch.smsEnabled !== false,
+            smsUseParentProvider: branch.smsUseParentProvider !== false,
+            smsProviderCode: branch.smsProviderCode || 'AAKASHSMS',
+            smsApiKeyConfigured: hasApiKey,
+            smsApiKey: hasApiKey ? '********' : '',
+            smsSenderId: map.smsSenderId || '',
+            smsUseCustomTemplates: map.smsUseCustomTemplates === 'true',
+            smsEvents: mergedEvents
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function updateBranchSmsSettings(req, res, next) {
+    try {
+        const branchId = Number(req.params.id);
+        if (isNaN(branchId)) return res.status(400).json({ error: 'Invalid branch ID' });
+
+        const branch = await req.prisma.Branch.findFirst({
+            where: { id: branchId, ispId: req.ispId, isDeleted: false },
+            select: { id: true, name: true }
+        });
+        if (!branch) return res.status(404).json({ error: 'Branch not found' });
+
+        // Verify branch access for non-global users
+        if (req.branchId && Number(req.branchId) !== branchId) {
+            const allBranches = await req.prisma.Branch.findMany({
+                where: { ispId: req.ispId, isDeleted: false },
+                select: { id: true, parentId: true }
+            });
+            const allowed = new Set([Number(req.branchId)]);
+            let added = false;
+            do {
+                added = false;
+                for (const b of allBranches) {
+                    if (b.parentId && allowed.has(b.parentId) && !allowed.has(b.id)) {
+                        allowed.add(b.id);
+                        added = true;
+                    }
+                }
+            } while (added);
+            if (!allowed.has(branchId)) {
+                return res.status(403).json({ error: 'Access denied for this branch SMS configuration' });
+            }
+        }
+
+        const {
+            smsEnabled,
+            smsUseParentProvider,
+            smsProviderCode,
+            smsApiKey,
+            smsSenderId,
+            smsUseCustomTemplates,
+            smsEvents
+        } = req.body || {};
+
+        const useParent = smsUseParentProvider !== false;
+        const normalizedProvider = String(smsProviderCode || 'AAKASHSMS').trim().toUpperCase();
+        if (!useParent && !['AAKASHSMS', 'SPARROWSMS'].includes(normalizedProvider)) {
+            return res.status(400).json({ error: 'Invalid SMS gateway provider. Choose AAKASHSMS or SPARROWSMS.' });
+        }
+
+        // If using own gateway, ensure API key exists either in payload or already stored
+        const cleanNewApiKey = typeof smsApiKey === 'string' && smsApiKey.trim() && smsApiKey.trim() !== '********'
+            ? smsApiKey.trim()
+            : null;
+        if (!useParent && !cleanNewApiKey) {
+            const existingKey = await req.prisma.BranchSetting.findUnique({
+                where: { branchId_key: { branchId, key: 'smsApiKey' } }
+            });
+            if (!existingKey?.value?.trim()) {
+                return res.status(400).json({ error: 'API Key / Auth Token is required when using Own SMS Gateway.' });
+            }
+        }
+
+        const now = new Date();
+        const txOps = [
+            req.prisma.Branch.update({
+                where: { id: branchId },
+                data: {
+                    smsEnabled: smsEnabled !== false,
+                    smsUseParentProvider: useParent,
+                    smsProviderCode: useParent ? (smsProviderCode || null) : normalizedProvider
+                }
+            }),
+            req.prisma.BranchSetting.upsert({
+                where: { branchId_key: { branchId, key: 'smsSenderId' } },
+                update: { value: String(smsSenderId || '').trim(), description: 'Branch SMS Sender ID', updatedAt: now },
+                create: { branchId, key: 'smsSenderId', value: String(smsSenderId || '').trim(), description: 'Branch SMS Sender ID', updatedAt: now }
+            }),
+            req.prisma.BranchSetting.upsert({
+                where: { branchId_key: { branchId, key: 'smsUseCustomTemplates' } },
+                update: { value: smsUseCustomTemplates ? 'true' : 'false', description: 'Use per-branch SMS event templates', updatedAt: now },
+                create: { branchId, key: 'smsUseCustomTemplates', value: smsUseCustomTemplates ? 'true' : 'false', description: 'Use per-branch SMS event templates', updatedAt: now }
+            })
+        ];
+
+        if (cleanNewApiKey) {
+            txOps.push(
+                req.prisma.BranchSetting.upsert({
+                    where: { branchId_key: { branchId, key: 'smsApiKey' } },
+                    update: { value: cleanNewApiKey, description: 'Branch Own SMS Gateway API Key', updatedAt: now },
+                    create: { branchId, key: 'smsApiKey', value: cleanNewApiKey, description: 'Branch Own SMS Gateway API Key', updatedAt: now }
+                })
+            );
+        }
+
+        if (smsEvents && typeof smsEvents === 'object') {
+            txOps.push(
+                req.prisma.BranchSetting.upsert({
+                    where: { branchId_key: { branchId, key: 'smsEventsJson' } },
+                    update: { value: JSON.stringify(smsEvents), description: 'Branch SMS Event Templates JSON', updatedAt: now },
+                    create: { branchId, key: 'smsEventsJson', value: JSON.stringify(smsEvents), description: 'Branch SMS Event Templates JSON', updatedAt: now }
+                })
+            );
+        }
+
+        await req.prisma.$transaction(txOps);
+        res.json({ success: true, message: `SMS settings updated for ${branch.name}` });
     } catch (err) {
         next(err);
     }
@@ -1174,11 +1443,217 @@ async function updateInvoiceRange(req, res, next) {
 }
 
 
+async function updateBranchPlans(req, res, next) {
+    try {
+        const branchId = Number(req.params.id);
+        if (isNaN(branchId)) return res.status(400).json({ error: 'Invalid Branch ID' });
+
+        const branch = await req.prisma.Branch.findFirst({
+            where: { id: branchId, ispId: req.ispId, isDeleted: false }
+        });
+        if (!branch) return res.status(404).json({ error: 'Branch not found' });
+
+        const rawPlanIds = Array.isArray(req.body?.planIds) ? req.body.planIds : [];
+        const uniquePlanIds = [...new Set(rawPlanIds.map(Number).filter(id => Number.isInteger(id) && id > 0))];
+
+        const validPlans = uniquePlanIds.length
+            ? await req.prisma.packagePlan.findMany({
+                where: { id: { in: uniquePlanIds }, ispId: req.ispId, isDeleted: false },
+                select: { id: true, planName: true, planCode: true, downSpeed: true, upSpeed: true, packageType: true, isActive: true, allowRenew: true }
+            })
+            : [];
+        const validPlanIds = validPlans.map(p => p.id);
+
+        const targetBranchIds = [branchId];
+        if (req.body?.includeSubBranches === true) {
+            const { getAllSubBranchIds } = require('../utils/branchHelper');
+            const subIds = await getAllSubBranchIds(req.prisma, branchId);
+            subIds.forEach(sid => {
+                if (!targetBranchIds.includes(sid)) targetBranchIds.push(sid);
+            });
+        }
+
+        await req.prisma.$transaction(async (tx) => {
+            await tx.packagePlanBranch.deleteMany({
+                where: { branchId: { in: targetBranchIds } }
+            });
+            if (validPlanIds.length > 0) {
+                const rows = [];
+                for (const bId of targetBranchIds) {
+                    for (const pId of validPlanIds) {
+                        rows.push({ branchId: bId, packagePlanId: pId });
+                    }
+                }
+                await tx.packagePlanBranch.createMany({ data: rows, skipDuplicates: true });
+            }
+        });
+
+        return res.json({
+            success: true,
+            branchId,
+            updatedBranchCount: targetBranchIds.length,
+            assignedPlans: validPlans
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
+async function fetchNormalizedAccountingFinTags(prisma, ispId, requestedCategory = '') {
+    const { ServiceFactory } = require('../lib/clients/ServiceFactory');
+    const clients = await ServiceFactory.getActiveBillingClients(Number(ispId), prisma);
+    const nepurixService = clients.find(c => c?.client?.fintag);
+    if (!nepurixService?.client?.fintag) {
+        return { configured: false, categories: [], finTags: [] };
+    }
+
+    const extractTagName = (item) => String(item?.FinTag || item?.finTag || item?.Name || item?.name || item?.TagName || item?.tagName || '').trim();
+    const extractCategoryName = (item, fallbackCat = '') => String(item?.Category || item?.category || item?.FinTagCategory || item?.finTagCategory || item?.CategoryName || item?.categoryName || fallbackCat || '').trim();
+
+    let categories = [];
+    if (nepurixService.client.fintagCategory) {
+        try {
+            const rawCats = await nepurixService.client.fintagCategory.list();
+            categories = (Array.isArray(rawCats) ? rawCats : (rawCats?.Data || rawCats?.data || []))
+                .map(c => typeof c === 'string' ? c.trim() : String(c?.Category || c?.category || c?.Name || c?.name || '').trim())
+                .filter(Boolean);
+        } catch (err) {
+            console.warn('[FIN-TAG] Category list fetch warning:', err.message);
+        }
+    }
+
+    const categoriesToQuery = requestedCategory
+        ? [String(requestedCategory).trim()]
+        : Array.from(new Set(['Organization', 'Branch', ...categories]));
+
+    const allTags = [];
+    const seen = new Set();
+
+    for (const cat of categoriesToQuery) {
+        try {
+            const rawTags = await nepurixService.client.fintag.list(cat);
+            const list = Array.isArray(rawTags) ? rawTags : (rawTags?.Data || rawTags?.data || []);
+            for (const item of list) {
+                const finTag = extractTagName(item);
+                if (!finTag) continue;
+                const category = extractCategoryName(item, cat) || cat;
+                const dedupKey = `${category.toLowerCase()}::${finTag.toLowerCase()}`;
+                if (seen.has(dedupKey)) continue;
+                seen.add(dedupKey);
+                allTags.push({ category, finTag, raw: item });
+            }
+        } catch (err) {
+            console.warn(`[FIN-TAG] Failed fetching fintags for category "${cat}":`, err.message);
+        }
+    }
+
+    // Fallback: query without category parameter if categorized queries returned nothing
+    if (allTags.length === 0 && !requestedCategory) {
+        try {
+            const rawTags = await nepurixService.client.fintag.list('');
+            const list = Array.isArray(rawTags) ? rawTags : (rawTags?.Data || rawTags?.data || []);
+            for (const item of list) {
+                const finTag = extractTagName(item);
+                if (!finTag) continue;
+                const category = extractCategoryName(item, '');
+                const dedupKey = `${category.toLowerCase()}::${finTag.toLowerCase()}`;
+                if (seen.has(dedupKey)) continue;
+                seen.add(dedupKey);
+                allTags.push({ category, finTag, raw: item });
+            }
+        } catch (_) {}
+    }
+
+    return {
+        configured: true,
+        categories: Array.from(new Set([...categories, ...allTags.map(t => t.category).filter(Boolean)])),
+        finTags: allTags
+    };
+}
+
+async function listAccountingFinTags(req, res, next) {
+    try {
+        const category = String(req.query.category || '').trim();
+        const result = await fetchNormalizedAccountingFinTags(req.prisma, req.ispId, category);
+        return res.json({ success: true, ...result });
+    } catch (err) {
+        return next(err);
+    }
+}
+
+async function syncAccountingFinTags(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const { configured, categories, finTags } = await fetchNormalizedAccountingFinTags(req.prisma, ispId);
+        if (!configured) {
+            return res.status(400).json({ error: 'No active Nepurix / Accounting service with FinTag API is configured for this ISP.' });
+        }
+
+        const branches = await req.prisma.Branch.findMany({
+            where: { ispId, isDeleted: false },
+            select: { id: true, name: true, code: true, parentId: true, accountingFinTag: true, accountingFinTagCategory: true }
+        });
+
+        let matchedCount = 0;
+        const matches = [];
+        for (const branch of branches) {
+            const preferredCat = branch.parentId ? 'branch' : 'organization';
+            const cleanName = String(branch.name || '').trim().toLowerCase();
+            const cleanCode = String(branch.code || '').trim().toLowerCase();
+            if (!cleanName && !cleanCode) continue;
+
+            const exactCatMatch = finTags.find(t =>
+                String(t.category || '').trim().toLowerCase() === preferredCat &&
+                (t.finTag.toLowerCase() === cleanName || (cleanCode && t.finTag.toLowerCase() === cleanCode))
+            );
+            const anyCatMatch = exactCatMatch || finTags.find(t =>
+                t.finTag.toLowerCase() === cleanName || (cleanCode && t.finTag.toLowerCase() === cleanCode)
+            );
+
+            if (anyCatMatch) {
+                const resolvedCategory = anyCatMatch.category || (branch.parentId ? 'Branch' : 'Organization');
+                if (
+                    branch.accountingFinTag !== anyCatMatch.finTag ||
+                    branch.accountingFinTagCategory !== resolvedCategory
+                ) {
+                    await req.prisma.Branch.update({
+                        where: { id: branch.id },
+                        data: {
+                            accountingFinTag: anyCatMatch.finTag,
+                            accountingFinTagCategory: resolvedCategory
+                        }
+                    });
+                }
+                matchedCount++;
+                matches.push({
+                    branchId: branch.id,
+                    branchName: branch.name,
+                    finTag: anyCatMatch.finTag,
+                    category: resolvedCategory
+                });
+            }
+        }
+
+        return res.json({
+            success: true,
+            matchedCount,
+            totalBranches: branches.length,
+            totalFinTags: finTags.length,
+            categories,
+            finTags,
+            matches
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
 module.exports = {
     createBranch,
     listBranches,
     getBranchById,
     updateBranch,
+    updateBranchPlans,
     deleteBranch,
     getBranchStats,
     getOverallStats,
@@ -1186,7 +1661,11 @@ module.exports = {
     getMyAccess,
     getBranchSettings,
     updateBranchSettings,
+    getBranchSmsSettings,
+    updateBranchSmsSettings,
     listInvoiceRanges,
     createInvoiceRange,
-    updateInvoiceRange
+    updateInvoiceRange,
+    listAccountingFinTags,
+    syncAccountingFinTags
 };

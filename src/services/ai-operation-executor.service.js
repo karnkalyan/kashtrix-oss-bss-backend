@@ -2,6 +2,7 @@ const { syncDevices } = require('../controllers/tr069device.controller');
 const nasController = require('../controllers/nas.controller');
 const { ServiceFactory } = require('../lib/clients/ServiceFactory');
 const { SERVICE_CODES } = require('../lib/serviceConstants');
+const { placeVoipCall, listVoipExtensionsStatus, listVoipCallLogs } = require('./ai-voip-call.service');
 
 const allowed = (user, permission) => Array.isArray(user?.permissions) && user.permissions.includes(permission);
 const canAny = (user, permissions) => permissions.some(permission => allowed(user, permission));
@@ -74,7 +75,13 @@ function extractTr069Lookup(message, contextMessage = '') {
 
 const cleanSsidName = value => String(value || '').trim().replace(/^["'`]+|["'`.,;]+$/g, '').trim();
 const emailFrom = text => String(text || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0] || null;
-const customerRefFrom = text => String(text || '').match(/\bK-CUST-\d+\b/i)?.[0]?.toUpperCase() || String(text || '').match(/\bcustomer\s*(?:id|#)?\s*:?\s*([A-Z0-9-]+)\b/i)?.[1] || null;
+const customerRefFrom = text => {
+  const raw = String(text || '');
+  const uniqueCode = raw.match(/\b(?:K-CUST-\d+|CUS-[A-Z0-9]+-\d+(?:-[A-Z0-9]+)?)\b/i)?.[0];
+  if (uniqueCode) return uniqueCode.toUpperCase();
+  const explicit = raw.match(/\bcustomer\s*(?:id\s*[:#]?|#)\s*([A-Z0-9-]*\d[A-Z0-9-]*)\b/i)?.[1];
+  return explicit || null;
+};
 
 function extractWifiSsidUpdate(message, contextMessage = '') {
   const raw = String(message || '');
@@ -163,6 +170,10 @@ function inferOperation(message, contextMessage = message) {
   const activeOnly = /\b(active|online|up|connected)\b/.test(current) || /\b(active|online|up|connected)\b/.test(context);
   const ticketCreate = extractTicketCreateRequest(message);
   if (ticketCreate) return 'createTicket';
+  const voipCallMatch = /\b(?:call|dial|ring|phone)\b/i.test(current) && /\b(?:\+?\d{3,15})\b/.test(current) && !/\b(?:logs?|history|summary|status|list)\b/i.test(current);
+  if (voipCallMatch) return 'makeVoipCall';
+  if (/\b(?:voip|sip|softphone|asterisk|extension)\b/i.test(current) && /\b(?:logs?|history|cdr)\b/i.test(current)) return 'getVoipCallLogs';
+  if (/\b(?:softphone|sip\s*status|voip\s*extensions?|asterisk\s*extensions?)\b/i.test(current)) return 'getVoipExtensions';
   const updateNasRequest=/\b(?:update|edit|change|modify)\b.{0,100}\b(?:nas|network access server)\b|\b(?:nas|network access server)\b.{0,100}\b(?:update|edit|change|modify)\b/i.test(String(message||''));
   if(updateNasRequest)return'prepareUpdateNasApproval';
   const createNasRequest = /\b(?:create|add|connect|configure|provision|register|setup|set up)\b.{0,100}\b(?:nas|network access server)\b|\b(?:nas|network access server)\b.{0,100}\b(?:create|add|connect|configure|provision|register|setup|set up)\b/i.test(String(message||''))
@@ -172,6 +183,14 @@ function inferOperation(message, contextMessage = message) {
   if (wifiSsidUpdate) return 'updateTr069WifiSsid';
   const tr069Lookup = extractTr069Lookup(message, contextMessage) || extractTr069Lookup(contextMessage, contextMessage);
   if (/\b(wifi|wi-fi|wireless|ssid|wlan)\b/.test(current) && /\b(details?|status|check|confirm|show|get|current)\b/.test(current) && tr069Lookup) return 'getTr069WifiDetails';
+  const hasEmailAddress = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(String(message || ''));
+  const isPermissionGovernance = /\b(?:permission|approval|approve|reply|replies|imap|inbox)\b/i.test(current);
+  const wantsEmailSend = !isPermissionGovernance && /\b(?:send|email|e-mail|mail|bhejo|bhej|forward|deliver|dispatch)\b/i.test(current)
+    && (hasEmailAddress || /\b(?:report|summary|summarize|briefing|audit)\b/i.test(current));
+  const isEmailReportRequest = !isPermissionGovernance && hasEmailAddress && /\b(?:send|email|e-mail|mail|bhejo|bhej|report|summary|summarize|briefing|aaj|today|complete)\b/i.test(current);
+  if ((wantsEmailSend || isEmailReportRequest) && !/\b(?:create|open|raise|new)\b.{0,25}\btickets?\b/i.test(current)) return 'sendEmail';
+  const explicitTicketTarget = /\bTKT-[A-Z0-9-]+\b/i.test(message) || /\btickets?\b/i.test(current);
+  if (explicitTicketTarget) return openOnly ? 'listOpenTickets' : 'listTickets';
   if (customerRefFrom(message) && /\b(internet|wifi|wi-fi|network|connection)\b/.test(context) && /\b(slow|issue|problem|down|offline|not working|unstable|diagnos|check)\b/.test(context)) return 'diagnoseCustomerInternet';
   if (customerRefFrom(message) && !/\b(summary|total|count|how many)\b/.test(current)) return 'getCustomerDetail';
   if (/\b(internet|wifi|wi-fi|network|connection)\b/.test(current) && /\b(slow|issue|problem|down|offline|not working|unstable|diagnos|check)\b/.test(current)) return 'diagnoseCustomerInternet';
@@ -182,19 +201,27 @@ function inferOperation(message, contextMessage = message) {
   const domains = [
     { operation: mutation ? 'syncTr069' : listRequest ? 'listTr069Devices' : 'getTr069Summary', patterns: [/tr-?069/g, /genieacs/g, /acs device/g, /customer device status/g] },
     { operation: mutation ? 'resyncNas' : 'getNasSummary', patterns: [/\bnas\b/g, /network access server/g] },
-    { operation: listRequest ? 'listServices' : 'getServiceSummary', patterns: [/\bservices?\b/g, /\bintegrations?\b/g, /\bservice catalog\b/g] },
-    { operation: listRequest ? 'listInvoices' : 'getInvoiceSummary', patterns: [/\binvoices?\b/g, /\bbills?\b/g, /\bbilling\b/g] },
-    { operation: 'getOltSummary', patterns: [/\bolt\b/g] },
+    { operation: 'getOltSummary', patterns: [/\bolts?\b/g] },
     { operation: 'getSplitterSummary', patterns: [/splitter/g] },
+    { operation: 'getDeviceStatus', patterns: [/\bdevice\s+status\b/g, /\bdevices?\b/g, /\bnetwork\s+(?:status|devices?|health)\b/g, /\bmikrotik\b/g, /\bbng\b/g, /\bfortigate\b/g, /\bcisco\b/g, /\bjuniper\b/g, /\bvmware\b/g, /\besxi\b/g, /\bswitch(?:es)?\b/g] },
+    { operation: listRequest ? 'listServices' : 'getServiceSummary', patterns: [/\bservices?\b/g, /\bintegrations?\b/g, /\bservice catalog\b/g] },
+    { operation: listRequest ? 'listInvoices' : 'getInvoiceSummary', patterns: [/\binvoices?\b/g, /\bbills?\b/g, /\bbilling\b/g, /\brevenue\b/g] },
     { operation: listRequest ? (openOnly ? 'listOpenTickets' : 'listTickets') : 'getTicketSummary', patterns: [/tickets?/g, /complaints?/g] },
     { operation: 'getLeadSummary', patterns: [/\bleads?\b/g, /prospects?/g] },
-    { operation: listRequest && !countRequest ? 'listCustomers' : 'getCustomerSummary', patterns: [/customers?/g, /subscribers?/g, /users?/g] }
+    { operation: listRequest && !countRequest ? 'listCustomers' : 'getCustomerSummary', patterns: [/\bcustomers?\b/g, /\bsubscribers?\b/g, /\b(?:pppoe|portal|connection|isp)\s+users?\b/g] }
   ];
 
   if (/\b(?:check|show|list|get)\b.{0,40}\b(?:support\s+)?tickets?\b|\b(?:support\s+)?tickets?\b.{0,40}\b(?:check|show|list|get)\b/.test(current)) return openOnly ? 'listOpenTickets' : 'listTickets';
 
   let best = pickDomain(current, domains);
-  if (!best && followUpRequest) best = pickDomain(context, domains);
+  if (!best && followUpRequest) {
+    // Strip role prefixes ("user:", "assistant:") and metadata summary lines so follow-ups match the actual prior topic
+    const cleanContext = String(contextMessage || '')
+      .replace(/^Intent:.*$/gim, '')
+      .replace(/^\s*(?:user|assistant|system)\s*:\s*/gim, '')
+      .toLowerCase();
+    best = pickDomain(cleanContext, domains);
+  }
   if (!best && countRequest && /\bactive\b/.test(current) && /\bservices?\b/.test(current)) best = { operation: 'getServiceSummary' };
   if (!best && countRequest && /\binvoices?\b|\bbills?\b/.test(current)) best = { operation: 'getInvoiceSummary' };
 
@@ -230,10 +257,35 @@ async function getServiceOperation(prisma, ispId, user, operation) {
   return { operation, performed: ['getServiceSummary'], data: { catalogTotal, catalogActive, configured, active, enabled, services } };
 }
 
-async function getInvoiceOperation(prisma, ispId, user, operation) {
+async function getInvoiceOperation(prisma, ispId, user, operation, message = '') {
   if (!canAny(user, ['billing_read', 'billing_read_self', 'dashboard_view'])) return { operation, approvalRequired: true, error: 'Your role cannot read invoices.' };
+  const msg = String(message || '').toLowerCase();
   const baseWhere = { isDeleted: false, customer: { ispId } };
   const now = new Date();
+
+  const explicitCountMatch = msg.match(/\b(?:last|latest|recent|top|first|show|give|get)\s+(\d{1,2})\b/);
+  const explicitLimit = explicitCountMatch ? Math.max(1, Math.min(Number(explicitCountMatch[1]), 50)) : null;
+  const asksLatestSingle =
+    !explicitLimit &&
+    (/\b(latest|last|newest|most\s+recent)\b/.test(msg) && (!/\binvoices\b/.test(msg) || /\bonly\b|\bsingle\b|\bone\b/.test(msg)));
+  const statusFilter = /\boverdue\b/.test(msg)
+    ? 'overdue'
+    : /\b(unpaid|pending|due)\b/.test(msg)
+      ? 'pending'
+      : /\bpaid\b/.test(msg) && !/\bunpaid\b/.test(msg)
+        ? 'paid'
+        : null;
+
+  const listWhere = {
+    ...baseWhere,
+    ...(statusFilter === 'paid' ? { isPaid: true } : {}),
+    ...(statusFilter === 'pending' ? { isPaid: false } : {}),
+    ...(statusFilter === 'overdue' ? { isPaid: false, packageEnd: { lt: now } } : {})
+  };
+
+  const take = asksLatestSingle ? 1 : (explicitLimit || (operation === 'listInvoices' ? 15 : 5));
+  const mode = asksLatestSingle ? 'latest' : (operation === 'listInvoices' || explicitLimit || statusFilter ? 'list' : 'summary');
+
   const [total, paid, pending, overdue, amount, invoices] = await Promise.all([
     prisma.customerOrderManagement.count({ where: baseWhere }),
     prisma.customerOrderManagement.count({ where: { ...baseWhere, isPaid: true } }),
@@ -241,17 +293,115 @@ async function getInvoiceOperation(prisma, ispId, user, operation) {
     prisma.customerOrderManagement.count({ where: { ...baseWhere, isPaid: false, packageEnd: { lt: now } } }),
     prisma.customerOrderManagement.aggregate({ where: baseWhere, _sum: { totalAmount: true } }),
     prisma.customerOrderManagement.findMany({
-      where: baseWhere,
+      where: listWhere,
       select: {
         id: true, invoiceId: true, orderDate: true, packageEnd: true, totalAmount: true, isPaid: true,
         customer: { select: { id: true, customerUniqueId: true, lead: { select: { firstName: true, lastName: true, email: true, phoneNumber: true } } } },
         packagePrice: { select: { packageName: true } }
       },
-      orderBy: { orderDate: 'desc' },
-      take: operation === 'listInvoices' ? 15 : 5
+      orderBy: [{ orderDate: 'desc' }, { id: 'desc' }],
+      take
     })
   ]);
-  return { operation, performed: ['getInvoiceSummary'], data: { total, paid, pending, overdue, amount: amount._sum.totalAmount || 0, invoices } };
+  return {
+    operation: asksLatestSingle ? 'getLatestInvoice' : operation,
+    performed: ['getInvoiceSummary'],
+    data: {
+      mode,
+      filter: statusFilter,
+      requestedLimit: take,
+      total,
+      paid,
+      pending,
+      overdue,
+      amount: Number(amount._sum.totalAmount || 0),
+      latestInvoice: invoices[0] || null,
+      invoices
+    }
+  };
+}
+
+async function getDeviceStatusOperation(prisma, ispId, user, message = '') {
+  if (!canAny(user, ['olt_read', 'services_read', 'nas_read', 'dashboard_view'])) {
+    return { operation: 'getDeviceStatus', approvalRequired: true, error: 'Your role cannot read network device status.' };
+  }
+  const msg = String(message || '').toLowerCase();
+  const requestedIp = String(message || '').match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/)?.[0] || null;
+  const statusFilter = /\boffline\b|\bdown\b|\bunreachable\b/.test(msg)
+    ? 'offline'
+    : /\bonline\b|\bup\b|\bactive\b/.test(msg)
+      ? 'online'
+      : null;
+  const vendorKeyword = ['mikrotik', 'huawei', 'nokia', 'bng', 'cisco', 'juniper', 'fortigate', 'vmware', 'esxi', 'olt', 'switch', 'dns', 'radius', 'clickhouse', 'yeastar', 'windows'].find(k => msg.includes(k)) || null;
+
+  const managedWhere = {
+    ispId,
+    isDeleted: false,
+    ...(requestedIp ? { host: requestedIp } : {}),
+    ...(statusFilter === 'online' ? { status: { in: ['online', 'ONLINE', 'active', 'ACTIVE', 'up', 'UP'] } } : {}),
+    ...(statusFilter === 'offline' ? { status: { notIn: ['online', 'ONLINE', 'active', 'ACTIVE', 'up', 'UP'] } } : {}),
+    ...(vendorKeyword && !requestedIp ? {
+      OR: [
+        { name: { contains: vendorKeyword, mode: 'insensitive' } },
+        { vendor: { contains: vendorKeyword, mode: 'insensitive' } },
+        { deviceType: { contains: vendorKeyword, mode: 'insensitive' } },
+        { model: { contains: vendorKeyword, mode: 'insensitive' } }
+      ]
+    } : {})
+  };
+
+  const [allManaged, filteredManaged, tr069Total, tr069Online, tr069Offline, oltTotal, oltOnline, nasTotal, nasOnline, splitterTotal] = await Promise.all([
+    prisma.managedDevice.findMany({
+      where: { ispId, isDeleted: false },
+      select: { id: true, status: true }
+    }).catch(() => []),
+    prisma.managedDevice.findMany({
+      where: managedWhere,
+      select: {
+        id: true, name: true, deviceType: true, vendor: true, model: true, host: true,
+        status: true, communicationMethod: true, managementPort: true, lastCheckedAt: true, lastSeenAt: true, statusMessage: true, failureReason: true, location: true
+      },
+      orderBy: [{ status: 'asc' }, { name: 'asc' }],
+      take: 30
+    }).catch(() => []),
+    prisma.tr069Device.count({ where: { ispId, isDeleted: false } }).catch(() => 0),
+    prisma.tr069Device.count({ where: { ispId, isDeleted: false, status: 'online' } }).catch(() => 0),
+    prisma.tr069Device.count({ where: { ispId, isDeleted: false, status: 'offline' } }).catch(() => 0),
+    prisma.oLT.count({ where: { ispId, isDeleted: false } }).catch(() => 0),
+    prisma.oLT.count({ where: { ispId, isDeleted: false, status: { in: ['online', 'active', 'up'] } } }).catch(() => 0),
+    prisma.nas.count({ where: { ispId, isDeleted: false } }).catch(() => 0),
+    prisma.nas.count({ where: { ispId, isDeleted: false, status: { in: ['online', 'active'] } } }).catch(() => 0),
+    prisma.splitter.count({ where: { ispId, isDeleted: false } }).catch(() => 0)
+  ]);
+
+  const isOnline = s => ['online', 'active', 'up'].includes(String(s || '').toLowerCase());
+  const isOffline = s => ['offline', 'down', 'unreachable', 'error', 'inactive'].includes(String(s || '').toLowerCase());
+  const managedOnline = allManaged.filter(d => isOnline(d.status)).length;
+  const managedOffline = allManaged.filter(d => isOffline(d.status)).length;
+  const managedUnknown = Math.max(0, allManaged.length - managedOnline - managedOffline);
+
+  return {
+    operation: 'getDeviceStatus',
+    performed: ['getDeviceHealth'],
+    data: {
+      filter: { ip: requestedIp, status: statusFilter, vendor: vendorKeyword },
+      summary: {
+        managedTotal: allManaged.length,
+        managedOnline,
+        managedOffline,
+        managedUnknown,
+        tr069Total,
+        tr069Online,
+        tr069Offline,
+        oltTotal,
+        oltOnline,
+        nasTotal,
+        nasOnline,
+        splitterTotal
+      },
+      devices: filteredManaged
+    }
+  };
 }
 
 async function nextTicketNumber(prisma, ispId) {
@@ -416,7 +566,8 @@ async function executeOperation({ prisma, ispId, user, message, contextMessage }
 
   if (operation === 'createTicket') return createTicketOperation(prisma, ispId, user, message);
   if (operation === 'getServiceSummary' || operation === 'listServices' || operation === 'listActiveServices') return getServiceOperation(prisma, ispId, user, operation);
-  if (operation === 'getInvoiceSummary' || operation === 'listInvoices') return getInvoiceOperation(prisma, ispId, user, operation);
+  if (operation === 'getInvoiceSummary' || operation === 'listInvoices') return getInvoiceOperation(prisma, ispId, user, operation, message);
+  if (operation === 'getDeviceStatus') return getDeviceStatusOperation(prisma, ispId, user, message);
 
   if (operation === 'getCustomerDetail' || operation === 'diagnoseCustomerInternet') {
     if (!canAny(user, ['customer_read', 'dashboard_view'])) return { operation, approvalRequired: true, error: 'Your role cannot read customer details.' };
@@ -677,20 +828,42 @@ async function executeOperation({ prisma, ispId, user, message, contextMessage }
 
   if (operation === 'getOltSummary') {
     if (!canAny(user, ['olt_read', 'services_read'])) return { operation, approvalRequired: true, error: 'Your role cannot read OLT status.' };
-    const devices = await prisma.oLT.findMany({
-      where: { ispId, isDeleted: false },
-      select: { id: true, name: true, ipAddress: true, vendor: true, model: true, status: true, lastSeen: true, totalPorts: true, usedPorts: true, activeSubscribers: true, totalSubscribers: true },
-      orderBy: { name: 'asc' },
-      take: 25
+    const [devices, customerCounts] = await Promise.all([
+      prisma.oLT.findMany({
+        where: { ispId, isDeleted: false },
+        select: { id: true, name: true, ipAddress: true, vendor: true, model: true, status: true, lastSeen: true, totalPorts: true, usedPorts: true, activeSubscribers: true, totalSubscribers: true },
+        orderBy: { name: 'asc' },
+        take: 25
+      }),
+      prisma.customer.groupBy({
+        by: ['oltId', 'status'],
+        where: { ispId, isDeleted: false, oltId: { not: null } },
+        _count: { _all: true }
+      }).catch(() => [])
+    ]);
+    const countsByOlt = new Map();
+    for (const row of customerCounts) {
+      const entry = countsByOlt.get(row.oltId) || { active: 0, total: 0 };
+      entry.total += row._count._all;
+      if (String(row.status || '').toLowerCase() === 'active') entry.active += row._count._all;
+      countsByOlt.set(row.oltId, entry);
+    }
+    const enriched = devices.map(d => {
+      const c = countsByOlt.get(d.id);
+      return {
+        ...d,
+        activeSubscribers: d.activeSubscribers || c?.active || 0,
+        totalSubscribers: d.totalSubscribers || c?.total || 0
+      };
     });
     return {
       operation,
       performed: ['getOLTStatus'],
       data: {
-        total: devices.length,
-        online: devices.filter(item => ['online', 'active', 'up'].includes(String(item.status).toLowerCase())).length,
-        offline: devices.filter(item => ['offline', 'inactive', 'down'].includes(String(item.status).toLowerCase())).length,
-        devices
+        total: enriched.length,
+        online: enriched.filter(item => ['online', 'active', 'up'].includes(String(item.status).toLowerCase())).length,
+        offline: enriched.filter(item => ['offline', 'inactive', 'down'].includes(String(item.status).toLowerCase())).length,
+        devices: enriched
       }
     };
   }
@@ -715,23 +888,78 @@ async function executeOperation({ prisma, ispId, user, message, contextMessage }
     };
   }
 
+  if (operation === 'makeVoipCall') {
+    if (!canAny(user, ['asterisk_manage', 'asterisk_read', 'dashboard_view'])) return { operation, approvalRequired: true, error: 'Your role cannot initiate VoIP calls.' };
+    const dest = String(message || '').match(/\b(?:ext(?:ension)?\s*)?(\+?\d{3,15})\b/i)?.[1] || '';
+    const mode = /\bami|pbx\s*only\b/i.test(message) ? 'ami' : 'auto';
+    const data = await placeVoipCall({ prisma, ispId, user, destination: dest, mode });
+    return { operation: 'makeVoipCall', performed: ['makeVoipCall'], data, error: data.dialed ? null : data.error };
+  }
+
+  if (operation === 'getVoipExtensions') {
+    const data = await listVoipExtensionsStatus({ prisma, ispId, user });
+    return { operation: 'getVoipExtensions', performed: ['getVoipExtensions'], data };
+  }
+
+  if (operation === 'getVoipCallLogs') {
+    const data = await listVoipCallLogs({ prisma, ispId, limit: 15 });
+    return { operation: 'getVoipCallLogs', performed: ['getVoipCallLogs'], data };
+  }
+
+  if (operation === 'sendEmail') {
+    if (!canAny(user, ['dashboard_view', 'customers_read', 'reports_read'])) {
+      return { operation, approvalRequired: true, error: 'Your role cannot send emails.' };
+    }
+    const emailFromMsg = String(message || '').match(/\b([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i)?.[1] || '';
+    const selfRequested = !emailFromMsg && /\b(?:mail me|email me|send(?: it)? to me|mere email|apne email|my email)\b/i.test(String(message || ''));
+    const to = emailFromMsg || (selfRequested ? String(user?.email || '') : '');
+    const { sendRealAgentEmail } = require('./ai-email-report.service');
+    const data = await sendRealAgentEmail({
+      prisma,
+      ispId,
+      user,
+      agent: { name: user?.name ? `Kashtrix AI Workforce (requested by ${user.name})` : 'Kashtrix AI Workforce', slug: 'ceo' },
+      to,
+      question: message,
+      contextMessage
+    });
+    return { operation: 'sendEmail', performed: ['sendEmail'], data, error: data.sent ? null : data.error };
+  }
+
   if (operation === 'getTicketSummary' || operation === 'listTickets' || operation === 'listOpenTickets') {
     if (!canAny(user, ['tickets_read', 'tickets_manage', 'tickets_read_self'])) return { operation, approvalRequired: true, error: 'Your role cannot read tickets.' };
+    const fullMsg = `${message || ''} ${contextMessage || ''}`;
+    const ticketNumMatch = String(message || '').match(/\b(TKT-[A-Z0-9-]+)\b/i)?.[1]
+      || String(contextMessage || '').match(/\b(TKT-[A-Z0-9-]+)\b/i)?.[1]
+      || null;
+    const explicitTicketId = String(message || '').match(/\bticket\s*#?:?\s*(\d+)\b/i)?.[1] || null;
     const requestedPriorities = ['CRITICAL','HIGH','MEDIUM','LOW'].filter(priority => new RegExp(`\\b${priority}\\b`,'i').test(message));
     const assignedOnly = /\bassigned\b/i.test(message) && !/\bunassigned\b/i.test(message);
     const selfOnly = allowed(user,'tickets_read_self') && !canAny(user,['tickets_read','tickets_manage']);
-    const activeCustomerRef=customerRefFrom(message)||customerRefFrom(contextMessage);
-    const activeCustomer=activeCustomerRef?await findTicketCustomer(prisma,ispId,activeCustomerRef):null;
-    const baseWhere = { ispId, isDeleted: false, ...(activeCustomer?{customerId:activeCustomer.id}:{}), ...(requestedPriorities.length?{priority:{in:requestedPriorities}}:{}), ...(assignedOnly?{assignedToId:{not:null}}:{}), ...(selfOnly?{assignedToId:user.id}:{}) };
+    const activeCustomerRef = customerRefFrom(message) || customerRefFrom(contextMessage);
+    const activeCustomer = activeCustomerRef ? await findTicketCustomer(prisma, ispId, activeCustomerRef) : null;
+    const baseWhere = {
+      ispId,
+      isDeleted: false,
+      ...(ticketNumMatch ? { ticketNumber: ticketNumMatch.toUpperCase() } : {}),
+      ...(explicitTicketId && !ticketNumMatch ? { id: Number(explicitTicketId) } : {}),
+      ...(activeCustomer && !ticketNumMatch ? { customerId: activeCustomer.id } : {}),
+      ...(requestedPriorities.length ? { priority: { in: requestedPriorities } } : {}),
+      ...(assignedOnly ? { assignedToId: { not: null } } : {}),
+      ...(selfOnly ? { assignedToId: user.id } : {})
+    };
     const [total, open, inProgress, closed] = await Promise.all([
       prisma.ticket.count({ where: baseWhere }),
       prisma.ticket.count({ where: { ...baseWhere, status: 'OPEN' } }),
       prisma.ticket.count({ where: { ...baseWhere, status: 'IN_PROGRESS' } }),
       prisma.ticket.count({ where: { ...baseWhere, status: { in: ['CLOSED', 'RESOLVED'] } } })
     ]);
+    const wantsDetail = operation === 'listTickets' || operation === 'listOpenTickets'
+      || Boolean(ticketNumMatch || explicitTicketId || activeCustomer)
+      || /\b(update|updates|comment|comments|reply|status|detail|latest|what(?:'s| is)|note|feedback)\b/i.test(fullMsg);
     let tickets = [];
-    if (operation === 'listTickets' || operation === 'listOpenTickets') {
-      tickets = await prisma.ticket.findMany({
+    if (wantsDetail) {
+      const rawTickets = await prisma.ticket.findMany({
         where: {
           ...baseWhere,
           ...(operation === 'listOpenTickets' ? { status: 'OPEN' } : {})
@@ -744,6 +972,7 @@ async function executeOperation({ prisma, ispId, user, message, contextMessage }
           status: true,
           priority: true,
           category: true,
+          resolution: true,
           contactName: true,
           contactPhone: true,
           contactEmail: true,
@@ -752,13 +981,69 @@ async function executeOperation({ prisma, ispId, user, message, contextMessage }
           responseDueAt: true,
           resolutionDueAt: true,
           customer: { select: { id: true, customerUniqueId: true, lead: { select: { firstName: true, lastName: true, phoneNumber: true, email: true } } } },
-          assignedTo: { select: { id: true, name: true, email: true } }
+          assignedTo: { select: { id: true, name: true, email: true } },
+          comments: {
+            orderBy: { createdAt: 'desc' },
+            take: 15,
+            select: {
+              id: true,
+              content: true,
+              isInternal: true,
+              createdAt: true,
+              user: { select: { id: true, name: true, email: true } }
+            }
+          }
         },
-        orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
-        take: 25
+        orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
+        take: operation === 'getTicketSummary' ? 10 : 25
+      });
+      tickets = rawTickets.map(t => {
+        const comments = (t.comments || []).map(c => {
+          const isAiGenerated = /^\[NOC AI\b/i.test(String(c.content || '')) || /AI Agent\]/i.test(String(c.content || ''));
+          return {
+            id: c.id,
+            authorName: c.user?.name || c.user?.email || 'User',
+            authorEmail: c.user?.email || null,
+            isAiGenerated,
+            isHuman: !isAiGenerated,
+            isInternal: Boolean(c.isInternal),
+            content: c.content,
+            createdAt: c.createdAt
+          };
+        });
+        const humanComments = comments.filter(c => c.isHuman);
+        const aiComments = comments.filter(c => c.isAiGenerated);
+        const substantiveAiComments = aiComments.filter(c => !/^\[NOC AI Auto-Monitor\]/i.test(String(c.content || '')));
+        const latestHumanComment = humanComments[0] || null;
+        const latestAiComment = substantiveAiComments[0] || aiComments[0] || null;
+        const hasUnansweredHumanComment = Boolean(
+          latestHumanComment && (!substantiveAiComments[0] || new Date(latestHumanComment.createdAt) > new Date(substantiveAiComments[0].createdAt))
+        );
+        return {
+          ...t,
+          comments,
+          humanComments,
+          aiComments,
+          latestHumanComment,
+          latestAiComment,
+          hasUnansweredHumanComment
+        };
       });
     }
-    return { operation, performed: ['getTicketSummary'], data: { total, open, inProgress, closed, tickets, customerRef:activeCustomer?.customerUniqueId||activeCustomerRef||null, filters:{priorities:requestedPriorities,assignedOnly,selfOnly} } };
+    return {
+      operation,
+      performed: ['getTicketSummary'],
+      data: {
+        total,
+        open,
+        inProgress,
+        closed,
+        tickets,
+        focusedTicket: tickets.length === 1 ? tickets[0] : (ticketNumMatch ? tickets[0] || null : null),
+        customerRef: activeCustomer?.customerUniqueId || activeCustomerRef || null,
+        filters: { priorities: requestedPriorities, assignedOnly, selfOnly, ticketNumber: ticketNumMatch }
+      }
+    };
   }
 
   if (operation === 'getLeadSummary') {
@@ -786,10 +1071,86 @@ async function executeOperation({ prisma, ispId, user, message, contextMessage }
 
   if (operation === 'listCustomers') {
     if (!canAny(user, ['customer_read', 'dashboard_view'])) return { operation, approvalRequired: true, error: 'Your role cannot read customers.' };
-    const [total, customers] = await Promise.all([
-      prisma.customer.count({ where: { ispId, isDeleted: false } }),
-      prisma.customer.findMany({
+    const msg = String(message || '').toLowerCase();
+    const asksExpiring = /\b(expir(?:e|es|ing|ed|ation)|renew(?:al|ing)?|due\s+to\s+expire|going\s+to\s+expire)\b/.test(msg);
+    const daysMatch = msg.match(/\b(?:next|in|within)\s+(\d{1,3})\s*days?\b/) || msg.match(/\b(\d{1,3})\s*days?\b/);
+    const days = daysMatch ? Math.max(1, Math.min(Number(daysMatch[1]), 365)) : 30;
+
+    if (asksExpiring) {
+      const now = new Date();
+      const until = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
+      const alreadyExpiredOnly = /\bexpired\b/.test(msg) && !/\bexpiring\b|\bgoing\s+to\s+expire\b|\bnext\s+\d+\b/.test(msg);
+      const allCustomers = await prisma.customer.findMany({
         where: { ispId, isDeleted: false },
+        select: {
+          id: true, customerUniqueId: true, status: true, createdAt: true,
+          lead: { select: { firstName: true, middleName: true, lastName: true, phoneNumber: true, email: true } },
+          branch: { select: { id: true, name: true } },
+          orders: {
+            where: { isDeleted: false },
+            orderBy: [{ packageEnd: 'desc' }, { orderDate: 'desc' }],
+            take: 1,
+            select: { id: true, packageEnd: true, orderDate: true, totalAmount: true, isPaid: true, packagePrice: { select: { packageName: true } } }
+          }
+        }
+      });
+
+      const enriched = allCustomers.map(c => {
+        const latestOrder = c.orders?.[0] || null;
+        const packageEnd = latestOrder?.packageEnd ? new Date(latestOrder.packageEnd) : null;
+        const daysLeft = packageEnd ? Math.ceil((packageEnd.getTime() - now.getTime()) / (24 * 60 * 60 * 1000)) : null;
+        return {
+          id: c.id,
+          customerUniqueId: c.customerUniqueId,
+          status: c.status,
+          fullName: [c.lead?.firstName, c.lead?.middleName, c.lead?.lastName].filter(Boolean).join(' ').trim(),
+          lead: c.lead,
+          branch: c.branch,
+          packageName: latestOrder?.packagePrice?.packageName || null,
+          packageEnd: packageEnd ? packageEnd.toISOString() : null,
+          daysLeft
+        };
+      });
+
+      const matching = enriched
+        .filter(c => {
+          if (!c.packageEnd) return false;
+          const endDate = new Date(c.packageEnd);
+          if (alreadyExpiredOnly) return endDate < now;
+          return endDate >= now && endDate <= until;
+        })
+        .sort((a, b) => new Date(a.packageEnd).getTime() - new Date(b.packageEnd).getTime());
+
+      // Also compute next upcoming expirations so the user knows the nearest expiry date even if 0 expire in the requested window
+      const upcoming = enriched
+        .filter(c => c.packageEnd && new Date(c.packageEnd) >= now)
+        .sort((a, b) => new Date(a.packageEnd).getTime() - new Date(b.packageEnd).getTime())
+        .slice(0, 5);
+
+      return {
+        operation: 'listExpiringCustomers',
+        performed: ['searchCustomers'],
+        data: {
+          daysWindow: days,
+          alreadyExpiredOnly,
+          totalCustomers: allCustomers.length,
+          expiringCount: matching.length,
+          customers: matching,
+          nearestUpcoming: upcoming
+        }
+      };
+    }
+
+    const statusFilter = /\b(inactive|expired|suspended)\b/.test(msg)
+      ? { status: { not: 'active' } }
+      : /\b(active|online)\b/.test(msg)
+        ? { status: 'active' }
+        : {};
+
+    const [total, customers] = await Promise.all([
+      prisma.customer.count({ where: { ispId, isDeleted: false, ...statusFilter } }),
+      prisma.customer.findMany({
+        where: { ispId, isDeleted: false, ...statusFilter },
         select: {
           id: true, customerUniqueId: true, status: true, createdAt: true,
           lead: { select: { firstName: true, middleName: true, lastName: true, phoneNumber: true, email: true } },

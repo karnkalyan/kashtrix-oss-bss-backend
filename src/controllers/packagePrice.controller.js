@@ -213,13 +213,22 @@ async function getScopedPackagePlanIds(req) {
 async function listPackagePrices(req, res, next) {
   try {
     const scopedPlanIds = await getScopedPackagePlanIds(req);
+    const filterActivePlans = req.query.online === 'true' || req.query.active === 'true' || req.query.forRenew === 'true' || Boolean(req.query.customerId);
     const list = await req.prisma.PackagePrice.findMany({
       where: {
         isDeleted: false,
         ispId: req.ispId,
         ...(scopedPlanIds ? { planId: { in: scopedPlanIds } } : {}),
         ...(req.query.online === 'true' ? { isOnline: true, isActive: true } : {}),
-        ...(req.query.active === 'true' ? { isActive: true } : {})
+        ...(req.query.active === 'true' || req.query.forRenew === 'true' ? { isActive: true } : {}),
+        ...(filterActivePlans ? {
+          packagePlanDetails: {
+            isDeleted: false,
+            isActive: true,
+            ...(req.query.forRenew === 'true' ? { allowRenew: true } : {}),
+            ...(req.query.online === 'true' ? { listOnOnlineGw: true } : {})
+          }
+        } : {})
       },
       select: {
         id: true,
@@ -235,7 +244,7 @@ async function listPackagePrices(req, res, next) {
         referenceId: true,
         isTrial: true,
         addonPricesJson: true,
-        packagePlanDetails: { select: { planName: true, downSpeed: true, upSpeed: true } }
+        packagePlanDetails: { select: { id: true, planName: true, downSpeed: true, upSpeed: true, upgradePlanIds: true, isActive: true, allowRenew: true, listOnOnlineGw: true, onlyRenewal: true } }
       }
     });
 
@@ -293,7 +302,7 @@ async function getPackagePriceById(req, res, next) {
         referenceId: true,
         isTrial: true,
         addonPricesJson: true,
-        packagePlanDetails: { select: { planName: true, downSpeed: true, upSpeed: true } }
+        packagePlanDetails: { select: { id: true, planName: true, downSpeed: true, upSpeed: true, upgradePlanIds: true } }
       }
     });
     if (!item) return res.status(404).json({ error: 'Price record not found' });

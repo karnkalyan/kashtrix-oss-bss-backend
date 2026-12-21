@@ -7,6 +7,68 @@ const { sendMail } = require('../utils/mailHelper');
 const { renderTemplate, textToHtml } = require('../utils/templateHelper');
 const { getRequestBaseUrl } = require('../utils/requestBaseUrl');
 const { enqueueJob } = require('../utils/backgroundQueue');
+const { serializeAuthUser } = require('../utils/permissionHelper');
+const createRateLimit = require('../middlewares/rateLimit');
+const { isIpAllowedByWhitelist, checkIspIpWhitelist } = require('../utils/ipWhitelistHelper');
+
+const loginAttemptBuckets = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of loginAttemptBuckets.entries()) {
+    if (b.resetAt <= now) loginAttemptBuckets.delete(k);
+  }
+}, 60000).unref?.();
+
+function checkLoginRateLimit(key, maxAttempts = 5, windowMs = 60000) {
+  const now = Date.now();
+  const cur = loginAttemptBuckets.get(key);
+  if (!cur || cur.resetAt <= now) {
+    loginAttemptBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  cur.count += 1;
+  return cur.count <= maxAttempts;
+}
+
+async function enforceLoginSecurityPolicies(req, res, user, identifier) {
+  const clientIp = createRateLimit.getClientIp(req);
+  const ispId = user?.ispId;
+
+  const settingsRows = ispId
+    ? await prisma.iSPSettings.findMany({
+        where: {
+          ispId: Number(ispId),
+          key: { in: ['maxLoginAttempts', 'loginIpWhitelistEnabled', 'loginIpWhitelist'] }
+        }
+      }).catch(() => [])
+    : [];
+  const settingsMap = Object.fromEntries(settingsRows.map(r => [r.key, r.value]));
+
+  // 1. Per-account + per-IP 1-minute rate limit
+  const maxPerMin = Math.max(1, parseInt(settingsMap.maxLoginAttempts, 10) || 5);
+  const acctKey = `acct:${ispId || 0}:${String(identifier || user?.email || '').trim().toLowerCase()}`;
+  if (!checkLoginRateLimit(acctKey, maxPerMin, 60000)) {
+    res.status(429).json({
+      error: `Too many login attempts (${maxPerMin}/min limit). Please wait 1 minute and try again.`
+    });
+    return false;
+  }
+
+  // 2. IP / Network Whitelist (disabled by default -> allow all; when enabled -> allow whitelisted IPs/CIDRs only)
+  const whitelistEnabled = String(settingsMap.loginIpWhitelistEnabled || 'false').toLowerCase() === 'true';
+  console.log(`[AUTH SECURITY] Login IP check user=${user?.email} clientIp=${clientIp} xff=${req.headers?.['x-forwarded-for'] || ''} xreal=${req.headers?.['x-real-ip'] || ''} req.ip=${req.ip} whitelistEnabled=${whitelistEnabled}`);
+  if (whitelistEnabled) {
+    if (!isIpAllowedByWhitelist(clientIp, settingsMap.loginIpWhitelist)) {
+      console.warn(`[AUTH SECURITY] Blocked login from non-whitelisted IP ${clientIp} for ${user?.email}`);
+      res.status(403).json({
+        error: 'Your IP address is not authorized.'
+      });
+      return false;
+    }
+  }
+
+  return true;
+}
 
 // --- CONFIGURATION ---
 const ACCESS_SECRET = process.env.ACCESS_SECRET || 'IspMainAdminPanel123@!23';
@@ -64,7 +126,7 @@ async function issueTokensAndSetCookies(req, res, user, rememberMe = true) {
   }
   res.cookie('refresh_token', refreshToken, refreshTokenOptions);
 
-  const { passwordHash, ...safeUser } = user;
+  const safeUser = serializeAuthUser(user);
   res.json({
     message: 'Logged in successfully',
     accessToken,
@@ -76,6 +138,7 @@ async function issueTokensAndSetCookies(req, res, user, rememberMe = true) {
 
 const LOGIN_USER_INCLUDE = {
   role: { include: { permissions: true } },
+  userPermissions: { include: { permission: true } },
   userBranches: { include: { branch: true } },
   branch: true
 };
@@ -136,15 +199,38 @@ async function findUserByLoginIdentifier(identifier) {
 
 // Email, portal username, Radius username, or customer phone login.
 async function login(req, res) {
-  const { email, password, rememberMe } = req.body;
+  const { email, password, rememberMe, totpCode } = req.body;
   if (!email || !password) return res.status(400).json({ error: 'Login identifier and password are required.' });
 
   const user = await findUserByLoginIdentifier(email);
   if (!user) return res.status(401).json({ error: 'Invalid credentials.' });
 
+  const securityAllowed = await enforceLoginSecurityPolicies(req, res, user, email);
+  if (!securityAllowed) return;
+
+  const userStatus = String(user.status || '').toLowerCase();
+  if (userStatus === 'inactive' || userStatus === 'disabled') {
+    return res.status(403).json({ error: 'Your account is inactive or disabled. Please contact your administrator.' });
+  }
+  if (user.role && user.role.isActive === false) {
+    return res.status(403).json({ error: 'Your role is currently deactivated. Please contact your administrator.' });
+  }
+
   // Alias logins never use the ConnectionUser/Radius password.
   const valid = await bcrypt.compare(password, user.passwordHash);
   if (!valid) return res.status(401).json({ error: 'Invalid credentials.' });
+
+  // Enforce TOTP 2FA if enabled for this user
+  const ext2fa = await getExtendedProfileRow(user.id).catch(() => ({ twoFactorEnabled: false, twoFactorSecret: null }));
+  if (ext2fa.twoFactorEnabled && ext2fa.twoFactorSecret) {
+    if (!totpCode) {
+      return res.json({ requires2fa: true, message: 'Two-factor authentication code required.' });
+    }
+    const { verifyTotpCode } = require('../utils/totp');
+    if (!verifyTotpCode(ext2fa.twoFactorSecret, totpCode)) {
+      return res.status(401).json({ error: 'Invalid 2FA verification code.' });
+    }
+  }
 
   return issueTokensAndSetCookies(req, res, user, rememberMe);
 }
@@ -166,18 +252,32 @@ async function googleLogin(req, res) {
     }
 
     const email = payload.email;
-    let user = await prisma.user.findUnique({ where: { email } });
+    let user = await prisma.user.findUnique({
+      where: { email },
+      include: LOGIN_USER_INCLUDE
+    });
 
     // SECURITY: Only allow existing users
     if (!user || user.isDeleted) {
       return res.status(403).json({ error: 'No account is associated with this Google email.' });
     }
+    const userStatus = String(user.status || '').toLowerCase();
+    if (userStatus === 'inactive' || userStatus === 'disabled') {
+      return res.status(403).json({ error: 'Your account is inactive or disabled. Please contact your administrator.' });
+    }
+    if (user.role && user.role.isActive === false) {
+      return res.status(403).json({ error: 'Your role is currently deactivated. Please contact your administrator.' });
+    }
+
+    const securityAllowed = await enforceLoginSecurityPolicies(req, res, user, email);
+    if (!securityAllowed) return;
 
     // Optional: Update user's name if changed
     if (payload.name && user.name !== payload.name) {
       user = await prisma.user.update({
         where: { id: user.id },
-        data: { name: payload.name }
+        data: { name: payload.name },
+        include: LOGIN_USER_INCLUDE
       });
     }
 
@@ -287,6 +387,12 @@ async function refresh(req, res) {
   const user = await prisma.user.findUnique({ where: { id: payload.userId } });
   if (!user || user.isDeleted) return res.status(401).json({ error: 'User not found.' });
 
+  const ipCheck = await checkIspIpWhitelist(prisma, user.ispId, req);
+  if (!ipCheck.allowed) {
+    console.warn(`[AUTH SECURITY] Blocked token refresh from non-whitelisted IP ${ipCheck.clientIp} for ${user.email}`);
+    return res.status(403).json({ error: 'Your IP address is not authorized.' });
+  }
+
   const newAccessToken = signAccessToken(user.id, user.ispId);
 
   res.cookie('access_token', newAccessToken, {
@@ -305,6 +411,8 @@ async function me(req, res) {
   try {
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     const userId = req.user.id;
+    const { ensureUiPermissionsOnce } = require('./roles.controller');
+    await ensureUiPermissionsOnce(prisma);
 
     const user = await prisma.user.findUnique({
       where: { id: userId },
@@ -312,6 +420,11 @@ async function me(req, res) {
         role: {
           include: {
             permissions: true
+          }
+        },
+        userPermissions: {
+          include: {
+            permission: true
           }
         },
         userBranches: {
@@ -331,8 +444,12 @@ async function me(req, res) {
       return res.status(404).json({ error: 'User not found.' });
     }
 
-    const { passwordHash, ...safeUser } = user;
-    res.json({ user: safeUser });
+    const safeUser = serializeAuthUser(user);
+    res.json({
+      user: safeUser,
+      impersonating: Boolean(req.cookies?.impersonator_token),
+      defaultReadPermissions: Boolean(req.defaultReadPermissions)
+    });
   } catch (error) {
     console.error('Error fetching user profile:', error);
     res.status(500).json({ error: 'Failed to fetch user profile.' });
@@ -413,6 +530,9 @@ async function switchBranch(req, res) {
         role: {
           include: { permissions: true }
         },
+        userPermissions: {
+          include: { permission: true }
+        },
         userBranches: {
           include: { branch: true }
         },
@@ -420,11 +540,82 @@ async function switchBranch(req, res) {
       }
     });
 
-    const { passwordHash, ...safeUser } = updated;
+    const safeUser = serializeAuthUser(updated);
     res.json({ message: 'Branch switched successfully', user: safeUser });
   } catch (error) {
     console.error('Error switching branch:', error);
     res.status(500).json({ error: 'Failed to switch branch.' });
+  }
+}
+
+// Admin User Switch (Impersonate / Revert without login page)
+async function switchUser(req, res) {
+  try {
+    const { targetUserId, revertToAdmin } = req.body || {};
+    const commonOptions = {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'Lax',
+      path: '/',
+    };
+
+    const impersonatorCookie = req.cookies?.impersonator_token;
+    let impersonatorAdminId = null;
+    if (impersonatorCookie) {
+      try {
+        const decoded = jwt.verify(impersonatorCookie, ACCESS_SECRET);
+        impersonatorAdminId = decoded?.adminId || null;
+      } catch {
+        impersonatorAdminId = null;
+      }
+    }
+
+    if (revertToAdmin) {
+      if (!impersonatorAdminId) {
+        return res.status(400).json({ error: 'No active admin impersonation session found' });
+      }
+      const adminUser = await prisma.user.findFirst({
+        where: { id: Number(impersonatorAdminId), isDeleted: false },
+        include: LOGIN_USER_INCLUDE
+      });
+      if (!adminUser) return res.status(404).json({ error: 'Original admin user not found' });
+      res.clearCookie('impersonator_token', commonOptions);
+      return issueTokensAndSetCookies(req, res, adminUser, true);
+    }
+
+    const roleName = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
+    const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'global admin', 'global_admin'].includes(roleName);
+    if (!isAdmin && !impersonatorAdminId) {
+      return res.status(403).json({ error: 'Only administrators can switch users' });
+    }
+
+    if (!targetUserId) {
+      return res.status(400).json({ error: 'targetUserId is required' });
+    }
+
+    const targetUser = await prisma.user.findFirst({
+      where: {
+        id: Number(targetUserId),
+        ispId: req.ispId,
+        isDeleted: false
+      },
+      include: LOGIN_USER_INCLUDE
+    });
+    if (!targetUser) {
+      return res.status(404).json({ error: 'Target user not found' });
+    }
+
+    const originalAdminId = impersonatorAdminId || req.user.id;
+    const impersonatorToken = jwt.sign({ adminId: originalAdminId, ispId: req.ispId }, ACCESS_SECRET, { expiresIn: '12h' });
+    res.cookie('impersonator_token', impersonatorToken, {
+      ...commonOptions,
+      maxAge: 1000 * 60 * 60 * 12
+    });
+
+    return issueTokensAndSetCookies(req, res, targetUser, true);
+  } catch (error) {
+    console.error('Error switching user:', error);
+    return res.status(500).json({ error: 'Failed to switch user.' });
   }
 }
 
@@ -439,8 +630,283 @@ function logout(req, res) {
 
   res.clearCookie('access_token', clearOptions);
   res.clearCookie('refresh_token', clearOptions);
+  res.clearCookie('impersonator_token', clearOptions);
 
   res.json({ message: 'Logged out successfully' });
+}
+
+let profileTableEnsured = false;
+async function ensureUserProfileTable() {
+  if (profileTableEnsured) return;
+  await prisma.$executeRawUnsafe(`
+    CREATE TABLE IF NOT EXISTS user_profile_extended (
+      user_id INTEGER PRIMARY KEY,
+      details JSONB NOT NULL DEFAULT '{}'::jsonb,
+      documents JSONB NOT NULL DEFAULT '[]'::jsonb,
+      two_factor_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      two_factor_secret TEXT,
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    )
+  `);
+  await prisma.$executeRawUnsafe(`ALTER TABLE user_profile_extended ADD COLUMN IF NOT EXISTS two_factor_enabled BOOLEAN NOT NULL DEFAULT FALSE`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE user_profile_extended ADD COLUMN IF NOT EXISTS two_factor_secret TEXT`);
+  profileTableEnsured = true;
+}
+
+async function getExtendedProfileRow(userId) {
+  await ensureUserProfileTable();
+  const rows = await prisma.$queryRawUnsafe(
+    `SELECT user_id, details, documents, two_factor_enabled, two_factor_secret, updated_at FROM user_profile_extended WHERE user_id = $1`,
+    Number(userId)
+  );
+  const row = rows?.[0];
+  return {
+    details: row?.details && typeof row.details === 'object' ? row.details : {},
+    documents: Array.isArray(row?.documents) ? row.documents : [],
+    twoFactorEnabled: Boolean(row?.two_factor_enabled),
+    twoFactorSecret: row?.two_factor_secret || null
+  };
+}
+
+async function getTwoFactorStatus(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    const ext = await getExtendedProfileRow(userId);
+    return res.json({ success: true, enabled: Boolean(ext.twoFactorEnabled) });
+  } catch (error) {
+    return res.status(500).json({ error: 'Failed to load 2FA status' });
+  }
+}
+
+async function setupTwoFactor(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    const { generateBase32Secret, buildOtpAuthUri } = require('../utils/totp');
+    const secret = generateBase32Secret(20);
+    const otpauthUrl = buildOtpAuthUri({ secret, email: req.user?.email || `user-${userId}@kashtrix` });
+    await ensureUserProfileTable();
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO user_profile_extended (user_id, two_factor_secret, two_factor_enabled, updated_at)
+       VALUES ($1, $2, FALSE, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET two_factor_secret = $2, updated_at = NOW()`,
+      userId,
+      secret
+    );
+    return res.json({ success: true, secret, otpauthUrl });
+  } catch (error) {
+    return res.status(500).json({ error: 'Failed to initialize 2FA setup' });
+  }
+}
+
+async function enableTwoFactor(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    const code = String(req.body?.code || '').trim();
+    const ext = await getExtendedProfileRow(userId);
+    if (!ext.twoFactorSecret) return res.status(400).json({ error: 'Run 2FA setup first' });
+    const { verifyTotpCode } = require('../utils/totp');
+    if (!verifyTotpCode(ext.twoFactorSecret, code)) {
+      return res.status(400).json({ error: 'Invalid 6-digit authenticator code' });
+    }
+    await prisma.$executeRawUnsafe(
+      `UPDATE user_profile_extended SET two_factor_enabled = TRUE, updated_at = NOW() WHERE user_id = $1`,
+      userId
+    );
+    return res.json({ success: true, enabled: true, message: 'Two-factor authentication enabled' });
+  } catch (error) {
+    return res.status(500).json({ error: 'Failed to enable 2FA' });
+  }
+}
+
+async function disableTwoFactor(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    const { password, code } = req.body || {};
+    const ext = await getExtendedProfileRow(userId);
+    const { verifyTotpCode } = require('../utils/totp');
+    if (code && ext.twoFactorSecret && verifyTotpCode(ext.twoFactorSecret, code)) {
+      // verified by TOTP
+    } else if (password) {
+      const user = await prisma.user.findUnique({ where: { id: userId }, select: { passwordHash: true } });
+      const ok = user && (await bcrypt.compare(String(password), user.passwordHash));
+      if (!ok) return res.status(400).json({ error: 'Invalid password' });
+    } else {
+      return res.status(400).json({ error: 'Provide current password or 6-digit 2FA code to disable 2FA' });
+    }
+    await prisma.$executeRawUnsafe(
+      `UPDATE user_profile_extended SET two_factor_enabled = FALSE, two_factor_secret = NULL, updated_at = NOW() WHERE user_id = $1`,
+      userId
+    );
+    return res.json({ success: true, enabled: false, message: 'Two-factor authentication disabled' });
+  } catch (error) {
+    return res.status(500).json({ error: 'Failed to disable 2FA' });
+  }
+}
+
+async function getMyProfileDetails(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    const ext = await getExtendedProfileRow(userId);
+    return res.json({ success: true, ...ext });
+  } catch (error) {
+    console.error('Error getting extended profile:', error);
+    return res.status(500).json({ error: 'Failed to load profile details' });
+  }
+}
+
+async function uploadProfileDocument(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    if (!req.file) return res.status(400).json({ error: 'File is required' });
+
+    const ext = await getExtendedProfileRow(userId);
+    const newDoc = {
+      id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      label: String(req.body?.label || req.file.originalname || 'Document').trim(),
+      category: String(req.body?.category || 'General').trim(),
+      fileName: req.file.originalname,
+      mimeType: req.file.mimetype,
+      size: req.file.size,
+      url: `/uploads/${req.file.filename}`,
+      uploadedAt: new Date().toISOString()
+    };
+    const nextDocs = [newDoc, ...ext.documents];
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO user_profile_extended (user_id, details, documents, updated_at)
+       VALUES ($1, '{}'::jsonb, $2::jsonb, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET documents = $2::jsonb, updated_at = NOW()`,
+      userId,
+      JSON.stringify(nextDocs)
+    );
+    return res.json({ success: true, document: newDoc, documents: nextDocs });
+  } catch (error) {
+    console.error('Error uploading profile document:', error);
+    return res.status(500).json({ error: 'Failed to upload document' });
+  }
+}
+
+async function deleteProfileDocument(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    const docId = String(req.params.docId || '').trim();
+    const ext = await getExtendedProfileRow(userId);
+    const nextDocs = ext.documents.filter((d) => String(d.id) !== docId);
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO user_profile_extended (user_id, details, documents, updated_at)
+       VALUES ($1, '{}'::jsonb, $2::jsonb, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET documents = $2::jsonb, updated_at = NOW()`,
+      userId,
+      JSON.stringify(nextDocs)
+    );
+    return res.json({ success: true, documents: nextDocs });
+  } catch (error) {
+    console.error('Error deleting profile document:', error);
+    return res.status(500).json({ error: 'Failed to delete document' });
+  }
+}
+
+// Update current user's profile (name, email, profilePicture + extended details)
+async function updateMyProfile(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+
+    const { name, email, details } = req.body || {};
+    const updateData = {};
+    if (name !== undefined && String(name).trim()) {
+      updateData.name = String(name).trim();
+    }
+    if (email !== undefined && String(email).trim()) {
+      const normalizedEmail = String(email).trim().toLowerCase();
+      const existing = await prisma.user.findFirst({
+        where: { email: normalizedEmail, id: { not: userId } }
+      });
+      if (existing) {
+        return res.status(409).json({ error: 'Email is already in use by another account' });
+      }
+      updateData.email = normalizedEmail;
+    }
+    const profilePicFile = req.file || req.files?.profilePicture?.[0];
+    if (profilePicFile) {
+      updateData.profilePicture = `/uploads/${profilePicFile.filename}`;
+    }
+
+    const updated = await prisma.user.update({
+      where: { id: userId },
+      data: updateData,
+      include: LOGIN_USER_INCLUDE
+    });
+
+    const ext = await getExtendedProfileRow(userId);
+    let parsedDetails = ext.details;
+    if (details !== undefined) {
+      const incoming = typeof details === 'string' ? JSON.parse(details || '{}') : details;
+      if (incoming && typeof incoming === 'object') {
+        parsedDetails = { ...ext.details, ...incoming };
+      }
+    }
+    if (req.files?.coverImage?.[0]) {
+      parsedDetails.coverImage = `/uploads/${req.files.coverImage[0].filename}`;
+    }
+    if (req.files?.signatureImage?.[0]) {
+      parsedDetails.signatureImage = `/uploads/${req.files.signatureImage[0].filename}`;
+    }
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO user_profile_extended (user_id, details, documents, updated_at)
+       VALUES ($1, $2::jsonb, '[]'::jsonb, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET details = $2::jsonb, updated_at = NOW()`,
+      userId,
+      JSON.stringify(parsedDetails)
+    );
+
+    const safeUser = serializeAuthUser(updated);
+    return res.json({ success: true, user: safeUser, details: parsedDetails, documents: ext.documents, message: 'Profile updated successfully' });
+  } catch (error) {
+    console.error('Error updating profile:', error);
+    return res.status(500).json({ error: 'Failed to update profile' });
+  }
+}
+
+// Change current user's password
+async function changeMyPassword(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+
+    const { currentPassword, newPassword } = req.body || {};
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Current password and new password are required' });
+    }
+    if (String(newPassword).length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters' });
+    }
+
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    const isValid = await bcrypt.compare(String(currentPassword), user.passwordHash);
+    if (!isValid) {
+      return res.status(400).json({ error: 'Current password is incorrect' });
+    }
+
+    const hashed = await bcrypt.hash(String(newPassword), 10);
+    await prisma.user.update({
+      where: { id: userId },
+      data: { passwordHash: hashed }
+    });
+
+    return res.json({ success: true, message: 'Password updated successfully' });
+  } catch (error) {
+    console.error('Error changing password:', error);
+    return res.status(500).json({ error: 'Failed to change password' });
+  }
 }
 
 module.exports = {
@@ -452,4 +918,14 @@ module.exports = {
   logout,
   me,
   switchBranch,
+  switchUser,
+  updateMyProfile,
+  getMyProfileDetails,
+  uploadProfileDocument,
+  deleteProfileDocument,
+  getTwoFactorStatus,
+  setupTwoFactor,
+  enableTwoFactor,
+  disableTwoFactor,
+  changeMyPassword,
 };

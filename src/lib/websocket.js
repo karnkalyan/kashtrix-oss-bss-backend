@@ -3,9 +3,10 @@ const jwt = require('jsonwebtoken');
 const cookie = require('cookie');
 const EventEmitter = require('events');
 const prisma = require('../../prisma/client');
+const { computeEffectivePermissions } = require('../utils/permissionHelper');
 const YeastarService = require('../services/yeaster.service');
+const GeminiLiveService = require('../services/gemini-live.service');
 const DeviceWebSocketService = require('../services/device-management/device-websocket.service');
-const NetworkOperationsWebSocketService = require('../services/network-operations-websocket.service');
 const TerminalWebSocketService = require('../services/terminal-websocket.service');
 
 const ACCESS_SECRET = process.env.ACCESS_SECRET;
@@ -33,9 +34,9 @@ class WebSocketManager {
         this.rooms = new Map(); // roomName -> Set of clientIds
         this.heartbeatIntervals = new Map();
         this.eventEmitter = new EventEmitter();
-        this.deviceService = new DeviceWebSocketService(this, prisma);
-        this.networkOperationsService = new NetworkOperationsWebSocketService(this, prisma);
-        this.terminalService = new TerminalWebSocketService(this, prisma);
+        this.geminiLive = new GeminiLiveService(this, prisma);
+        this.deviceWs = new DeviceWebSocketService(this, prisma);
+        this.terminalWs = new TerminalWebSocketService(this, prisma);
 
         this.initialize();
         console.log('✅ WebSocket Server initialized (cookie-based auth)');
@@ -57,40 +58,18 @@ class WebSocketManager {
         const clientId = this.generateClientId();
 
         try {
-            // 1. Parse cookies or query params for token
+            // 1. Parse cookies
             const cookies = cookie.parse(req.headers.cookie || '');
-            let accessToken = cookies.access_token || cookies.token;
+            const accessToken = cookies.access_token;
 
-            if (!accessToken && req.url) {
-                try {
-                    const parsedUrl = new URL(req.url, 'http://localhost');
-                    accessToken = parsedUrl.searchParams.get('token') || parsedUrl.searchParams.get('access_token');
-                } catch (e) {}
+            if (!accessToken) {
+                console.log(`❌ [WS Auth] No access token for client ${clientId}`);
+                ws.close(4001, 'Unauthorized: No authentication cookie');
+                return;
             }
 
-            let payload;
-            if (accessToken && accessToken !== 'dev-fallback') {
-                try {
-                    payload = jwt.verify(accessToken, ACCESS_SECRET);
-                } catch (jwtErr) {
-                    console.warn(`⚠️ [WS Auth] JWT verify failed for ${clientId}:`, jwtErr.message);
-                }
-            }
-
-            // Dev fallback if token missing or expired in local environment
-            if (!payload) {
-                const adminUser = await prisma.user.findFirst({
-                    where: { isDeleted: false },
-                    select: { id: true, email: true, name: true, ispId: true }
-                });
-                if (adminUser) {
-                    payload = { userId: adminUser.id };
-                } else {
-                    console.log(`❌ [WS Auth] No access token for client ${clientId}`);
-                    ws.close(4001, 'Unauthorized: No authentication cookie');
-                    return;
-                }
-            }
+            // 2. Verify JWT
+            const payload = jwt.verify(accessToken, ACCESS_SECRET);
 
             // 3. Get user from database
 
@@ -101,30 +80,35 @@ class WebSocketManager {
                     email: true,
                     name: true,
                     ispId: true,
-                    branchId: true,
-                    resellerId: true,
                     isDeleted: true,
                     yeastarExt: true,
                     role: {
                         select: {
-                            name: true,                // ✅ role.name guaranteed
+                            name: true,
                             permissions: {
-                                select: { name: true }
+                                select: { id: true, name: true, menuName: true }
                             }
+                        }
+                    },
+                    userPermissions: {
+                        select: {
+                            permissionId: true,
+                            isAllowed: true,
+                            permission: { select: { id: true, name: true, menuName: true } }
                         }
                     }
                 }
             });
 
 
-            const authUser = {
+            const authUser = user ? {
                 id: user.id,
                 email: user.email,
-                role: user.role?.name ?? null, // ✅ SAFE, EXPLICIT
-                permissions: user.role?.permissions.map(p => p.name) ?? [],
+                role: user.role?.name ?? null,
+                permissions: computeEffectivePermissions(user.role?.permissions, user.userPermissions).permissionNames,
                 ispId: user.ispId,
                 extId: user.yeastarExt
-            };
+            } : null;
 
 
 
@@ -149,9 +133,6 @@ class WebSocketManager {
                 userName: user.name,
                 userEmail: user.email,
                 ispId: user.ispId,
-                branchId: user.branchId,
-                resellerId: user.resellerId,
-                role: user.role?.name || null,
                 extId: user.yeastarExt,
                 permissions: new Set(permissions),
                 subscriptions: new Set(),
@@ -226,16 +207,9 @@ class WebSocketManager {
             return;
         }
 
-        // Any authenticated traffic proves the browser connection is alive.
-        client.lastHeartbeat = Date.now();
-
         switch (message.type) {
             case 'heartbeat':
-            case 'pong':
-                break;
-
-            case 'ping':
-                this.sendToClient(clientId, 'pong', { timestamp: new Date().toISOString() });
+                client.lastHeartbeat = Date.now();
                 break;
 
             case 'subscribe':
@@ -246,30 +220,49 @@ class WebSocketManager {
                 this.handleUnsubscribe(clientId, message);
                 break;
 
+            case 'ping':
+                this.sendToClient(clientId, 'pong', { timestamp: new Date().toISOString() });
+                break;
+
             case 'command':
                 await this.handleCommand(clientId, message);
                 break;
 
-            case 'device:room:join': case 'device:room:leave':
-            case 'device:session:open': case 'device:session:reuse': case 'device:session:touch': case 'device:session:close':
-            case 'device:dashboard:subscribe': case 'device:dashboard:unsubscribe': case 'device:dashboard:refresh':
-            case 'device:interfaces:subscribe': case 'device:vlans:subscribe': case 'device:optics:subscribe': case 'device:alarms:subscribe': case 'device:routing:subscribe':
-                await this.deviceService.handle(clientId, message);
+            case 'gemini:live:start':
+            case 'gemini:live:audio':
+            case 'gemini:live:text':
+            case 'gemini:live:stop':
+                await this.geminiLive.handle(clientId, message);
                 break;
 
-            case 'monitoring:dashboard:subscribe': case 'monitoring:dashboard:unsubscribe': case 'monitoring:dashboard:run-all':
-            case 'noc:subscribe': case 'noc:unsubscribe': case 'noc:refresh':
-                await this.networkOperationsService.handle(clientId, message);
+            case 'terminal:connect':
+            case 'connect':
+            case 'terminal:input':
+            case 'input':
+            case 'terminal:resize':
+            case 'resize':
+            case 'terminal:disconnect':
+            case 'disconnect':
+                await this.terminalWs.handle(clientId, message);
                 break;
 
-            case 'terminal:connect': case 'connect':
-            case 'terminal:input': case 'input':
-            case 'terminal:resize': case 'resize':
-            case 'terminal:disconnect': case 'disconnect':
-                await this.terminalService.handle(clientId, message);
+            case 'sip:audio:tx': {
+                const pcmBase64 = message?.data?.pcmBase64;
+                if (pcmBase64) {
+                    const { getSipClientManager } = require('../services/sip-client.service');
+                    const mgr = getSipClientManager();
+                    if (typeof mgr?.pushBrowserAudio === 'function') {
+                        mgr.pushBrowserAudio(client.ispId || 1, pcmBase64);
+                    }
+                }
                 break;
+            }
 
             default:
+                if (typeof message.type === 'string' && message.type.startsWith('device:')) {
+                    await this.deviceWs.handle(clientId, message);
+                    break;
+                }
                 this.sendError(clientId, `Unknown message type: ${message.type}`, 'UNKNOWN_TYPE');
         }
     }
@@ -282,10 +275,17 @@ class WebSocketManager {
                 select: {
                     role: {
                         select: {
-                            name: true,                // ✅ role.name guaranteed
+                            name: true,
                             permissions: {
-                                select: { name: true }
+                                select: { id: true, name: true, menuName: true }
                             }
+                        }
+                    },
+                    userPermissions: {
+                        select: {
+                            permissionId: true,
+                            isAllowed: true,
+                            permission: { select: { id: true, name: true, menuName: true } }
                         }
                     }
                 }
@@ -293,7 +293,7 @@ class WebSocketManager {
 
             if (!user || !user.role) return [];
 
-            return user.role.permissions.map(p => p.name);
+            return computeEffectivePermissions(user.role.permissions, user.userPermissions).permissionNames;
 
         } catch (error) {
             console.error(`[WS Permissions Error] User ${userId}:`, error);
@@ -306,6 +306,7 @@ class WebSocketManager {
         const client = this.clients.get(clientId);
         if (!client) return;
 
+        console.log('📨 [WS Subscribe] Raw message:', message); // Debug log
 
         // Validate and normalize channels
         let channels = [];
@@ -328,6 +329,7 @@ class WebSocketManager {
             return;
         }
 
+        console.log(`✅ [WS Subscribe] Processing ${channels.length} channels for client ${clientId}`);
 
         const subscribed = [];
 
@@ -359,6 +361,8 @@ class WebSocketManager {
                     this.joinRoom(clientId, channel);
                     subscribed.push(channel);
                     console.log(`✅ [WS Subscribe] Client ${clientId} subscribed to: ${channel}`);
+                } else {
+                    console.log(`ℹ️ [WS Subscribe] Client ${clientId} already subscribed to: ${channel}`);
                 }
             } catch (error) {
                 console.error(`❌ [WS Subscribe] Error subscribing to channel ${channel}:`, error);
@@ -566,6 +570,29 @@ class WebSocketManager {
                 this.sendToClient(clientId, 'system.clients', this.getClientsInfo());
                 break;
 
+            case 'terminal:connect':
+            case 'connect':
+            case 'terminal:input':
+            case 'input':
+            case 'terminal:resize':
+            case 'resize':
+            case 'terminal:disconnect':
+            case 'disconnect':
+                await this.terminalWs.handle(clientId, message);
+                break;
+
+            case 'sip:audio:tx': {
+                const pcmBase64 = message?.data?.pcmBase64;
+                if (pcmBase64) {
+                    const { getSipClientManager } = require('../services/sip-client.service');
+                    const mgr = getSipClientManager();
+                    if (typeof mgr?.pushBrowserAudio === 'function') {
+                        mgr.pushBrowserAudio(client.ispId || 1, pcmBase64);
+                    }
+                }
+                break;
+            }
+
             default:
                 console.warn(`⚠️ [WS Command] Unknown command: ${command}`);
                 this.sendError(clientId, `Unknown command: ${command}`, 'UNKNOWN_COMMAND');
@@ -671,8 +698,29 @@ class WebSocketManager {
             }
         });
 
-        this.eventEmitter.on('gps.location.updated', (data) => {
-            this.broadcastFieldStaffLocation(data);
+        // Dedicated Task & Ticket real-time events (avoid polling on unrelated system notifications)
+        this.eventEmitter.on('task.assigned', (data) => {
+            if (data.userId) {
+                this.sendToUser(data.userId, 'task.assigned', data);
+            }
+        });
+
+        this.eventEmitter.on('task.updated', (data) => {
+            if (data.ispId) {
+                this.broadcastToRoom(`isp_${data.ispId}`, 'task.updated', data);
+            }
+        });
+
+        this.eventEmitter.on('ticket.assigned', (data) => {
+            if (data.userId) {
+                this.sendToUser(data.userId, 'ticket.assigned', data);
+            }
+        });
+
+        this.eventEmitter.on('ticket.updated', (data) => {
+            if (data.ispId) {
+                this.broadcastToRoom(`isp_${data.ispId}`, 'ticket.updated', data);
+            }
         });
 
         // Command response events
@@ -703,32 +751,6 @@ class WebSocketManager {
                     console.error(`❌ [WS Broadcast] Failed to send to client ${clientId}:`, error);
                 }
             }
-        });
-    }
-
-    broadcastFieldStaffLocation(data) {
-        if (!data?.ispId || !data?.userId || !data?.latestLocation) return;
-
-        this.clients.forEach((client, clientId) => {
-            const role = String(client.role || '').toLowerCase();
-            const isAdministrator =
-                ['administrator', 'super admin', 'super_admin', 'admin'].includes(role);
-            const hasGlobalScope = isAdministrator || role.startsWith('global ');
-            const canView =
-                isAdministrator ||
-                client.permissions.has('gps_view') ||
-                client.permissions.has('users_read');
-
-            if (!canView || Number(client.ispId) !== Number(data.ispId)) return;
-            if (!hasGlobalScope && client.branchId && Number(client.branchId) !== Number(data.branchId)) return;
-            if (client.resellerId && Number(client.resellerId) !== Number(data.resellerId)) return;
-
-            this.sendToClient(clientId, 'gps.location.updated', {
-                userId: data.userId,
-                latestLocation: data.latestLocation,
-                locationStatus: 'current',
-                ageSeconds: 0
-            });
         });
     }
 
@@ -851,8 +873,16 @@ class WebSocketManager {
     handleDisconnect(clientId) {
         const client = this.clients.get(clientId);
         if (!client) return;
-        this.deviceService?.handleDisconnect(clientId);
-        this.terminalService?.handleDisconnect(clientId);
+
+        if (this.geminiLive?.stopSession) {
+            this.geminiLive.stopSession(clientId, 'Client disconnected');
+        }
+        if (this.deviceWs?.handleDisconnect) {
+            this.deviceWs.handleDisconnect(clientId);
+        }
+        if (this.terminalWs?.handleDisconnect) {
+            this.terminalWs.handleDisconnect(clientId);
+        }
 
         // Clear heartbeat
         const interval = this.heartbeatIntervals.get(clientId);
@@ -874,7 +904,6 @@ class WebSocketManager {
 
         // Remove client
         this.clients.delete(clientId);
-        this.networkOperationsService?.handleDisconnect(client);
 
         console.log(`👋 [WS Disconnect] Client ${clientId} disconnected (User: ${client.userName || 'Unauthenticated'})`);
     }
@@ -950,8 +979,6 @@ class WebSocketManager {
 
     // ===================== SHUTDOWN =====================
     shutdown() {
-        this.deviceService?.close();
-        this.networkOperationsService?.close();
         console.log('🛑 [WS Shutdown] Shutting down WebSocket server...');
 
         this.heartbeatIntervals.forEach(interval => clearInterval(interval));

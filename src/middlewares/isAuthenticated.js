@@ -1,5 +1,8 @@
 // src/middleware/authenticate.js
 const jwt = require('jsonwebtoken');
+const { computeEffectivePermissions } = require('../utils/permissionHelper');
+const { ensureUiPermissionsOnce } = require('../controllers/roles.controller');
+const { checkIspIpWhitelist } = require('../utils/ipWhitelistHelper');
 
 if (!process.env.ACCESS_SECRET) {
   throw new Error('ACCESS_SECRET is not defined');
@@ -7,36 +10,43 @@ if (!process.env.ACCESS_SECRET) {
 
 const ACCESS_SECRET = process.env.ACCESS_SECRET;
 
-// In-memory cache for high-frequency user/role auth resolution
-const userAuthCache = new Map();
-const USER_CACHE_TTL_MS = 20000; // 20 seconds TTL
+// Cache defaultReadPermissions setting per ISP for 15 seconds (invalidated on settings update)
+const DEFAULT_READ_PERM_CACHE = new Map();
+const DEFAULT_READ_PERM_TTL_MS = 15 * 1000;
 
-function getCachedUser(userId) {
-  const cached = userAuthCache.get(userId);
+async function getDefaultReadPermissionsEnabled(prisma, ispId) {
+  if (!ispId) return true;
+  const key = String(ispId);
+  const cached = DEFAULT_READ_PERM_CACHE.get(key);
   if (cached && Date.now() < cached.expiresAt) {
-    return cached.user;
+    return cached.value;
   }
-  return null;
+  try {
+    const setting = await prisma.ISPSettings.findFirst({
+      where: { ispId, key: 'defaultReadPermissions' },
+      select: { value: true }
+    });
+    // Default to enabled unless explicitly set to 'false'
+    const enabled = setting ? String(setting.value).trim().toLowerCase() !== 'false' : true;
+    DEFAULT_READ_PERM_CACHE.set(key, { value: enabled, expiresAt: Date.now() + DEFAULT_READ_PERM_TTL_MS });
+    return enabled;
+  } catch (_) {
+    return true;
+  }
 }
 
-function setCachedUser(userId, user) {
-  if (userAuthCache.size > 2000) {
-    userAuthCache.clear();
-  }
-  userAuthCache.set(userId, { user, expiresAt: Date.now() + USER_CACHE_TTL_MS });
-}
-
-function invalidateUserAuthCache(userId) {
-  if (userId) {
-    userAuthCache.delete(userId);
+function invalidateDefaultReadPermissionsCache(ispId) {
+  if (ispId) {
+    DEFAULT_READ_PERM_CACHE.delete(String(ispId));
   } else {
-    userAuthCache.clear();
+    DEFAULT_READ_PERM_CACHE.clear();
   }
 }
 
-module.exports = (prisma) => {
-  const authMiddleware = async (req, res, next) => {
+const isAuthenticatedMiddleware = (prisma) => {
+  return async (req, res, next) => {
     req.prisma = prisma;
+    await ensureUiPermissionsOnce(prisma);
 
     // 1) Get token (cookie > header)
     let token = req.cookies?.access_token;
@@ -54,48 +64,67 @@ module.exports = (prisma) => {
     try {
       payload = jwt.verify(token, ACCESS_SECRET);
     } catch (err) {
-      return res.status(403).json({ error: 'Unauthorized: Invalid token' });
+      console.error('JWT verification failed:', err.message);
+      return res.status(401).json({ error: 'Unauthorized: Invalid or expired token' });
     }
 
-    // 3) Load user + role + permissions (Cached with fast fallback)
-    let user = getCachedUser(payload.userId);
-    if (!user) {
-      user = await prisma.user.findUnique({
-        where: { id: payload.userId },
-        select: {
-          id: true,
-          email: true,
-          ispId: true,
-          branchId: true,
-          resellerId: true,
-          isDeleted: true,
-          yeastarExt: true,
-          customerId: true,
-          branch: {
-            select: { id: true, parentId: true }
-          },
-          userBranches: {
-            select: { branchId: true }
-          },
-          role: {
-            select: {
-              name: true,
-              isActive: true,
-              permissions: {
-                select: { name: true }
-              }
+    // 3) Load user + role + permissions (MINIMAL & CORRECT)
+    const user = await prisma.user.findUnique({
+      where: { id: payload.userId },
+      select: {
+        id: true,
+        email: true,
+        ispId: true,
+        branchId: true,
+        departmentId: true,
+        status: true,
+        isDeleted: true,
+        yeastarExt: true,
+        customerId: true,
+        department: {
+          select: { id: true, name: true }
+        },
+        branch: {
+          select: { id: true, parentId: true }
+        },
+        userBranches: {
+          select: { branchId: true }
+        },
+        role: {
+          select: {
+            name: true,
+            isActive: true,
+            permissions: {
+              select: { id: true, name: true, menuName: true }
+            }
+          }
+        },
+        userPermissions: {
+          select: {
+            permissionId: true,
+            isAllowed: true,
+            permission: {
+              select: { id: true, name: true, menuName: true }
             }
           }
         }
-      });
-
-      if (user && !user.isDeleted && user.role?.isActive !== false) {
-        setCachedUser(payload.userId, user);
       }
-    }
+    });
 
     if (!user || user.isDeleted) {
       return res.status(401).json({ error: 'Unauthorized: User not found or deleted' });
+    }
+
+    const ipCheck = await checkIspIpWhitelist(prisma, user.ispId, req);
+    if (!ipCheck.allowed) {
+      return res.status(403).json({
+        error: 'Your IP address is not authorized.'
+      });
+    }
+
+    const userStatus = String(user.status || '').toLowerCase();
+    if (userStatus === 'inactive' || userStatus === 'disabled') {
+      return res.status(403).json({ error: 'Unauthorized: Your account is currently inactive or disabled' });
     }
 
     if (user.role && user.role.isActive === false) {
@@ -104,16 +133,30 @@ module.exports = (prisma) => {
 
     // 4) Branch Validation & Isolation
     const headerBranchId = req.headers['x-selected-branch-id'] || req.headers['x-branch-id'];
-    let selectedBranchId = headerBranchId ? parseInt(headerBranchId) : user.branchId;
+    const isExplicitAll = String(headerBranchId || '').trim().toLowerCase() === 'all';
+    const parsedHeaderBranchId = headerBranchId && !isExplicitAll ? parseInt(headerBranchId) : null;
+    let selectedBranchId = !isNaN(parsedHeaderBranchId) && parsedHeaderBranchId ? parsedHeaderBranchId : user.branchId;
 
-    // Admin bypasses branch checks; others must have explicit access
-    const roleName = user.role?.name?.toLowerCase() || '';
-    const isGlobal = roleName === 'administrator' || roleName === 'global manager' || roleName.startsWith('global ');
-    const isHQ = user.branch && user.branch.parentId === null;
-    const isAllAccess = isGlobal || isHQ;
-    let hasAccess = isAllAccess || 
-                     user.branchId === selectedBranchId || 
-                     user.userBranches.some(ub => ub.branchId === selectedBranchId);
+    // Only global roles bypass branch restrictions; non-global roles (e.g. Branch Support) are always branch-scoped
+    const roleName = user.role?.name?.trim().toLowerCase() || '';
+    const isGlobal = [
+      'administrator',
+      'admin',
+      'super admin',
+      'superadmin',
+      'super_admin',
+      'isp_admin',
+      'isp admin',
+      'global',
+      'global manager'
+    ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
+    const isAllAccess = isGlobal;
+    if (isAllAccess && (isExplicitAll || !parsedHeaderBranchId || isNaN(parsedHeaderBranchId))) {
+      selectedBranchId = null;
+    }
+    let hasAccess = isAllAccess ||
+      user.branchId === selectedBranchId ||
+      user.userBranches.some(ub => ub.branchId === selectedBranchId);
 
     // Fast bottom-up parent check for sub-branches
     if (selectedBranchId && !hasAccess) {
@@ -132,34 +175,72 @@ module.exports = (prisma) => {
       }
     }
 
-    if (selectedBranchId && !hasAccess) {
-      return res.status(403).json({ error: 'Access denied: You do not have permission for this branch' });
+    // Check if an Admin impersonation session is active
+    let isImpersonatingAdmin = false;
+    const impersonatorCookie = req.cookies?.impersonator_token;
+    if (impersonatorCookie) {
+      try {
+        const impDecoded = jwt.verify(impersonatorCookie, ACCESS_SECRET);
+        if (impDecoded?.adminId) isImpersonatingAdmin = true;
+      } catch (_) { }
     }
+
+    const isSwitchBranchRoute = /\/auth\/switch-branch/i.test(req.originalUrl || req.url || '');
+
+    if (selectedBranchId && !hasAccess) {
+      if (isSwitchBranchRoute) {
+        console.error(`[Auth] Access Denied (${req.method} ${req.originalUrl}): User ${user.email} (Role: ${user.role?.name}, Primary: ${user.branchId}) tried to switch to branch ${selectedBranchId}. userBranches:`, user.userBranches);
+        return res.status(403).json({
+          error: 'Access denied: You do not have permission for this branch',
+          branchId: selectedBranchId,
+          primaryBranchId: user.branchId
+        });
+      }
+      // Stale x-selected-branch-id header from browser localStorage: safely clamp to user's own primary branch
+      selectedBranchId = user.branchId || user.userBranches?.[0]?.branchId || null;
+    }
+
+    const resolvedPermissions = computeEffectivePermissions(user.role?.permissions, user.userPermissions);
 
     // 5) Attach normalized auth context
     req.user = {
       id: user.id,
       email: user.email,
       role: user.role?.name ?? null,
-      permissions: user.role?.permissions.map(p => p.name) ?? [],
+      permissions: resolvedPermissions.permissionNames,
+      deniedPermissions: resolvedPermissions.deniedPermissionNames,
       ispId: user.ispId,
-      branchId: user.branchId,
-      selectedBranchId: selectedBranchId,
+      branchId: user.branchId, // User's primary branch
+      departmentId: user.departmentId || null,
+      department: user.department || null,
+      userBranches: user.userBranches || [],
+      selectedBranchId: selectedBranchId, // Current context branch
       extId: user.yeastarExt,
-      customerId: user.customerId,
-      resellerId: user.resellerId
+      customerId: user.customerId
     };
 
     req.ispId = user.ispId;
     req.selectedBranchId = selectedBranchId;
-    req.branchId = isAllAccess ? null : selectedBranchId;
+    req.branchId = isAllAccess ? null : selectedBranchId; // Only global roles see all; branch roles are strictly scoped
     req.extId = user.yeastarExt;
+    try {
+      const { getRequestContext } = require('../utils/requestContext');
+      const ctx = getRequestContext();
+      if (ctx) {
+        ctx.ispId = user.ispId;
+        ctx.userId = user.id;
+        ctx.body = req.body;
+      }
+    } catch (_) { }
+    req.defaultReadPermissions = roleName === 'customer'
+      ? false
+      : await getDefaultReadPermissionsEnabled(prisma, user.ispId);
 
     next();
   };
-
-  authMiddleware.invalidateUserAuthCache = invalidateUserAuthCache;
-  return authMiddleware;
 };
 
-module.exports.invalidateUserAuthCache = invalidateUserAuthCache;
+isAuthenticatedMiddleware.invalidateDefaultReadPermissionsCache = invalidateDefaultReadPermissionsCache;
+isAuthenticatedMiddleware.getDefaultReadPermissionsEnabled = getDefaultReadPermissionsEnabled;
+
+module.exports = isAuthenticatedMiddleware;

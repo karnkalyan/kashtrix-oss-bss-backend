@@ -1,5 +1,6 @@
 const ACTIVE_ACTION_STATUSES = ['DRAFT','AWAITING_CLARIFICATION','AWAITING_CONFIRMATION','CONFIRMED','AWAITING_APPROVAL','APPROVED','EXECUTING','FAILED'];
-const customerRef = value => String(value || '').match(/\bK-CUST-\d+\b/i)?.[0]?.toUpperCase() || null;
+const isValidCustomerId = value => Boolean(value && /\d/.test(String(value)) && /^[A-Z0-9-]+$/i.test(String(value).trim()));
+const customerRef = value => String(value || '').match(/\b(?:K-CUST-\d+|CUS-[A-Z0-9]+-\d+(?:-[A-Z0-9]+)?)\b/i)?.[0]?.toUpperCase() || null;
 const serialRef = value => String(value || '').match(/\b(?=[A-Z0-9:-]*[A-Z])(?=[A-Z0-9:-]*\d)[A-Z0-9][A-Z0-9:-]{6,}[A-Z0-9]\b/i)?.[0] || null;
 
 function classifyIntent(message, state = {}) {
@@ -7,7 +8,9 @@ function classifyIntent(message, state = {}) {
   if (/\b(?:create|add|connect|configure|provision|register|setup|set up)\b.{0,80}\b(?:nas|radius)\b|\b(?:add new one|create new one)\b/.test(text)) return { intent:'CREATE_NAS', module:'NAS_MANAGEMENT', action:'CREATE', entityType:'NAS' };
   if (/\b(?:show|list|how many|count|total)\b.{0,50}\bnas\b/.test(text)) return { intent:'LIST_NAS', module:'NAS_MANAGEMENT', action:'LIST', entityType:'NAS' };
   if (/\b(?:support\s+)?tickets?\b/.test(text)) return { intent:'GET_CUSTOMER_TICKETS', module:'TICKETS', action:'LIST', entityType:'TICKET' };
+  if (/\b(?:invoices?|bills?|billing|revenue)\b/.test(text)) return { intent:'GET_INVOICES', module:'BILLING', action:'LIST', entityType:'INVOICE' };
   if (/\b(?:tr-?069|linked device|the device|a device|device details?)\b/.test(text) || serialRef(message)) return { intent:'GET_TR069_DEVICE', module:'TR069', action:'GET', entityType:'DEVICE' };
+  if (/\b(?:devices?|mikrotik|bng|olt|fortigate|cisco|juniper|vmware|esxi|switch)\b/.test(text)) return { intent:'GET_DEVICE_STATUS', module:'NETWORK_DEVICES', action:'LIST', entityType:'DEVICE' };
   if (/\b(?:customer|subscriber)\b/.test(text) && customerRef(text)) return { intent:'GET_CUSTOMER', module:'CUSTOMERS', action:'GET', entityType:'CUSTOMER' };
   if (/^(?:why|why\?|how come|what happened)[.!?\s]*$/.test(text.trim())) return { intent:'EXPLAIN_LAST_RESULT', module:state.currentModule || null, action:'EXPLAIN', entityType:state.currentEntityType || null };
   if (/\b(?:but you said|you said|earlier you|there is a device|how can you say|contradict|not correct|that's wrong|that is wrong)\b/.test(text)) return { intent:'RESOLVE_CONTRADICTION', module:state.currentModule || 'TR069', action:'CORRECT', entityType:state.currentEntityType || 'DEVICE' };
@@ -44,6 +47,21 @@ function resolveFollowUp(message, state = {}, history = []) {
     resolvedMessage = `${text} (${selectedCustomer})`; resolution = 'ACTIVE_CUSTOMER';
   } else if (/^(?:show\s+)?details?\s+(?:of|for)\s+(?:it|this|that|the same one)[.!?\s]*$/i.test(text) && selectedCustomer) {
     resolvedMessage = `Show customer details for ${selectedCustomer}`; resolution = 'ACTIVE_CUSTOMER';
+  } else if (/^(?:list|show|give|get)\b/i.test(text) && !/\b(customer|subscriber|invoice|bill|ticket|device|olt|nas|splitter|service|lead|tr-?069)\b/i.test(text) && state.lastToolCall?.operation) {
+    const lastOp = String(state.lastToolCall.operation);
+    if (/device|olt|nas|splitter|tr069/i.test(lastOp)) {
+      resolvedMessage = `${text} devices`;
+      resolution = 'ACTIVE_TOPIC_DEVICES';
+    } else if (/invoice|billing/i.test(lastOp)) {
+      resolvedMessage = `${text} invoices`;
+      resolution = 'ACTIVE_TOPIC_INVOICES';
+    } else if (/ticket/i.test(lastOp)) {
+      resolvedMessage = `${text} tickets`;
+      resolution = 'ACTIVE_TOPIC_TICKETS';
+    } else if (/customer/i.test(lastOp)) {
+      resolvedMessage = `${text} customers`;
+      resolution = 'ACTIVE_TOPIC_CUSTOMERS';
+    }
   }
   return { ...classified, originalMessage:text, resolvedMessage, resolution, selectedCustomer, selectedDevice };
 }
@@ -77,7 +95,8 @@ async function saveTurnState(prisma, args) {
   const current = await ensureConversationState(prisma,{ ispId, conversationId, userId, selectedAgentId, chatId:args.chatId });
   const data = operation?.data || {};
   const onlyListedCustomer = Array.isArray(data.customers) && data.customers.length === 1 ? data.customers[0]?.customerUniqueId : null;
-  const customerId = customerRef(resolution.originalMessage) || data.customer?.customerUniqueId || onlyListedCustomer || data.customerRef || current.selectedCustomerId;
+  const rawCustomerId = customerRef(resolution.originalMessage) || data.customer?.customerUniqueId || onlyListedCustomer || (isValidCustomerId(data.customerRef) ? data.customerRef : null) || (isValidCustomerId(current.selectedCustomerId) ? current.selectedCustomerId : null);
+  const customerId = isValidCustomerId(rawCustomerId) ? rawCustomerId : null;
   const deviceId = data.device?.serialNumber || data.tr069Devices?.[0]?.serialNumber || serialRef(resolution.originalMessage) || current.selectedDeviceId;
   const ticketId = data.ticket?.ticketNumber || data.ticket?.id || current.selectedTicketId;
   const nasId = data.nas?.ipAddress || data.nas?.id || (resolution.intent === 'CREATE_NAS' ? (resolution.originalMessage.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/)?.[0] || current.selectedNasId) : current.selectedNasId);

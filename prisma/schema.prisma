@@ -37,6 +37,17 @@ model Branch {
   invoicePrefix            String?
   infraShareDeviceRequired Boolean @default(false)
   receiptRequired          Boolean @default(false)
+  invoiceNumberRequired    Boolean @default(true)
+  allowCredit              Boolean @default(true)
+  deductBalanceOnCredit    Boolean @default(true)
+  allowTrialToActive       Boolean @default(true)
+  walletBalance            Float   @default(0)
+  isReseller               Boolean @default(false)
+  resellerRequireHardware  Boolean @default(false)
+  resellerSyncToAccounting Boolean @default(false)
+  showNepalPayQr           Boolean @default(false)
+  accountingFinTag         String?
+  accountingFinTagCategory String?
   smsEnabled               Boolean @default(true)
   smsUseParentProvider     Boolean @default(true)
   smsProviderCode          String?
@@ -58,8 +69,8 @@ model Branch {
   existingISPs             ExistingISP[]
   connectionUsers          ConnectionUser[]
   customerDocuments        CustomerDocument[]
-  externalPayments         ExternalPayment[]
   esewaPayments            ESewaTokenPayment[]
+  externalPayments         ExternalPayment[]
   terminalSessions         TerminalSession[]
   terminalCommands         TerminalCommand[]
   userBranches             UserBranch[]
@@ -73,78 +84,16 @@ model Branch {
   bulkSubBranchAssignments BulkInventoryAssignment[] @relation("BulkInvSubBranch")
   drumBranchAssignments    DrumAssignment[]          @relation("DrumBranch")
   branchRequests           BranchRequest[]
-  managedDevices           ManagedDevice[]
-  wallet                   Wallet?
 
   parent      Branch?  @relation("BranchHierarchy", fields: [parentId], references: [id])
   subBranches Branch[] @relation("BranchHierarchy")
+  managed_devices          ManagedDevice[]
+  wallets                  Wallet?
 
   @@index([ispId])
   @@index([code])
   @@index([isActive])
   @@map("branches")
-}
-
-// ==================== RESELLER MODEL ====================
-model Reseller {
-  id              Int      @id @default(autoincrement())
-  name            String   @db.VarChar(100)
-  code            String   @unique @db.VarChar(100)
-  email           String?  @db.VarChar(191)
-  phoneNumber     String?  @db.VarChar(50)
-  address         String?  @db.VarChar(255)
-  city            String?  @db.VarChar(100)
-  state           String?  @db.VarChar(100)
-  zipCode         String?  @db.VarChar(30)
-  country         String?  @db.VarChar(100)
-  website         String?  @db.VarChar(191)
-  legalName       String?  @db.VarChar(191)
-  registrationNo  String?  @db.VarChar(100)
-  panNo           String?  @db.VarChar(100)
-  notes           String?  @db.Text
-  contactPerson   String?  @db.VarChar(100)
-  logoUrl         String?  @db.VarChar(255)
-  isActive        Boolean  @default(true)
-  isDeleted       Boolean  @default(false)
-  commissionType  String?  @default("PERCENTAGE") @db.VarChar(20)
-  commissionValue Float?   @default(0)
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-
-  ispId Int
-  isp   ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "reseller_isp_fkey")
-
-  wallet             Wallet?
-  walletTransactions WalletTransaction[]
-  customers          Customer[]          @relation("ResellerCustomers")
-  leads              Lead[]              @relation("ResellerLeads")
-  olts               OLT[]
-  users              User[]
-  managedDevices     ManagedDevice[]
-
-  @@index([ispId])
-  @@map("resellers")
-}
-
-// ==================== WALLET SYSTEM ====================
-model Wallet {
-  id                  Int      @id @default(autoincrement())
-  balance             Decimal  @default(0) @db.Decimal(18, 2)
-  reservedBalance     Decimal  @default(0) @db.Decimal(18, 2)
-  lowBalanceThreshold Decimal  @default(0) @db.Decimal(18, 2)
-  ispId               Int
-  branchId            Int?     @unique
-  resellerId          Int?     @unique
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
-
-  branch   Branch?   @relation(fields: [branchId], references: [id], map: "wallet_branch_fkey")
-  reseller Reseller? @relation(fields: [resellerId], references: [id], map: "wallet_reseller_fkey")
-
-  transactions WalletTransaction[]
-
-  @@index([ispId])
-  @@map("wallets")
 }
 
 // ==================== ISP MODEL ====================
@@ -168,63 +117,65 @@ model ISP {
   ipv6Blocks        String?
   upstreamProviders String?
   logoUrl           String?
+  walletBalance     Float    @default(0)
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
   // Relations
-  serviceLogs                   ServiceLog[]
-  yeastarCallLogs               YeastarCallLog[]
-  yeastarExtensions             YeastarExtension[]
-  yeastarTrunks                 YeastarTrunk[]
-  yeastarActiveCalls            YeastarActiveCall[]
-  yeastarSystemStatus           YeastarSystemStatus[]
-  asteriskCallLogs              AsteriskCallLog[]
-  asteriskExtensions            AsteriskExtension[]
-  asteriskTrunks                AsteriskTrunk[]
-  asteriskActiveCalls           AsteriskActiveCall[]
-  asteriskSystemStatus          AsteriskSystemStatus[]
-  asteriskAiAgents              AsteriskAiAgent[]
-  asteriskAiAgentPromptVersions AsteriskAiAgentPromptVersion[]
-  asteriskInboundRoutes         AsteriskInboundRoute[]
-  asteriskOutboundRoutes        AsteriskOutboundRoute[]
-  asteriskQueues                AsteriskQueue[]
-  asteriskRingGroups            AsteriskRingGroup[]
-  asteriskIvrs                  AsteriskIvr[]
-  asteriskRecordings            AsteriskRecording[]
-  asteriskProvisioningConfig    AsteriskProvisioningConfig?
-  branches                      Branch[]
-  departments                   Department[]
-  users                         User[]
-  connectionTypes               ConnectionType[]
-  oneTimeCharges                OneTimeCharge[]
-  packagePlans                  PackagePlan[]
-  packagePrices                 PackagePrice[]
-  customers                     Customer[]
-  esewaConfig                   ESewaConfiguration?
-  esewaPayments                 ESewaTokenPayment[]
-  CustomerDocument              CustomerDocument[]
-  leads                         Lead[]
-  connectionUsers               ConnectionUser[]
-  services                      ISPService[]
-  memberships                   Membership[]
-  existingISPs                  ExistingISP[]
-  olts                          OLT[]
-  onts                          ONT[]
-  TerminalSession               TerminalSession[]
-  TerminalCommand               TerminalCommand[]
-  pushTokens                    UserPushToken[]
-  splitters                     Splitter[]
-  messages                      Message[]
-  tickets                       Ticket[]
-  tasks                         Task[]
-  notices                       Notice[]
-  notifications                 Notification[]
-  branchRequests                BranchRequest[]
-  managedDevices                ManagedDevice[]
-  resellers                     Reseller[]
-  apiTokens                     ApiToken[]
-  externalPaymentConfig         ExternalPaymentConfiguration?
-  externalPayments              ExternalPayment[]
+  serviceLogs          ServiceLog[]
+  yeastarCallLogs      YeastarCallLog[]
+  yeastarExtensions    YeastarExtension[]
+  yeastarTrunks        YeastarTrunk[]
+  yeastarActiveCalls   YeastarActiveCall[]
+  yeastarSystemStatus  YeastarSystemStatus[]
+  asteriskCallLogs     AsteriskCallLog[]
+  asteriskExtensions   AsteriskExtension[]
+  asteriskTrunks       AsteriskTrunk[]
+  asteriskActiveCalls  AsteriskActiveCall[]
+  asteriskSystemStatus AsteriskSystemStatus[]
+  branches             Branch[]
+  departments          Department[]
+  users                User[]
+  connectionTypes      ConnectionType[]
+  oneTimeCharges       OneTimeCharge[]
+  packagePlans         PackagePlan[]
+  packagePrices        PackagePrice[]
+  customers            Customer[]
+  esewaConfig          ESewaConfiguration?
+  esewaPayments        ESewaTokenPayment[]
+  externalPaymentConfig ExternalPaymentConfiguration?
+  externalPayments     ExternalPayment[]
+  CustomerDocument     CustomerDocument[]
+  leads                Lead[]
+  connectionUsers      ConnectionUser[]
+  services             ISPService[]
+  memberships          Membership[]
+  existingISPs         ExistingISP[]
+  olts                 OLT[]
+  onts                 ONT[]
+  TerminalSession      TerminalSession[]
+  TerminalCommand      TerminalCommand[]
+  pushTokens           UserPushToken[]
+  splitters            Splitter[]
+  messages             Message[]
+  tickets              Ticket[]
+  tasks                Task[]
+  notices              Notice[]
+  notifications        Notification[]
+  branchRequests       BranchRequest[]
+  walletTransactions   WalletTransaction[]
+  api_tokens                        ApiToken[]
+  asterisk_ai_agent_prompt_versions AsteriskAiAgentPromptVersion[]
+  asterisk_ai_agents                AsteriskAiAgent[]
+  asterisk_inbound_routes           AsteriskInboundRoute[]
+  asterisk_ivrs                     AsteriskIvr[]
+  asterisk_outbound_routes          AsteriskOutboundRoute[]
+  asterisk_provisioning_configs     AsteriskProvisioningConfig?
+  asterisk_queues                   AsteriskQueue[]
+  asterisk_recordings               AsteriskRecording[]
+  asterisk_ring_groups              AsteriskRingGroup[]
+  managed_devices                   ManagedDevice[]
+  resellers                         Reseller[]
 }
 
 // ==================== USER MODEL ====================
@@ -244,8 +195,6 @@ model User {
   isp                    ISP?        @relation(fields: [ispId], references: [id], map: "user_isp_fkey")
   branchId               Int?
   branch                 Branch?     @relation(fields: [branchId], references: [id], map: "user_branch_fkey")
-  resellerId             Int?
-  reseller               Reseller?   @relation(fields: [resellerId], references: [id], onDelete: SetNull, map: "user_reseller_fkey")
   isDeleted              Boolean     @default(false)
   createdAt              DateTime    @default(now())
   updatedAt              DateTime    @updatedAt
@@ -275,12 +224,15 @@ model User {
   bulkUserAssignments BulkInventoryAssignment[] @relation("BulkInvUser")
   drumUserAssignments DrumAssignment[]          @relation("DrumUser")
   auditLogs           AuditLog[]                @relation("UserAuditLogs")
+  customerNotes       CustomerNote[]            @relation("CustomerNoteCreator")
   pushTokens          UserPushToken[]
-  gpsLocations        UserGPSLocation[]
+  userPermissions     UserPermission[]
+  resellerId             Int?
+  resellers              Reseller?                 @relation(fields: [resellerId], references: [id], map: "user_reseller_fkey")
+  user_gps_locations     UserGPSLocation[]
 
   @@unique([ispId, yeastarExt])
   @@index([branchId])
-  @@index([resellerId])
   @@index([ispId])
   @@index([roleId])
   @@index([status])
@@ -316,12 +268,28 @@ model Role {
 }
 
 model Permission {
-  id        Int      @id @default(autoincrement())
-  name      String   @unique
-  menuName  String
-  roles     Role[]   @relation("RolePermissions")
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id              Int              @id @default(autoincrement())
+  name            String           @unique
+  menuName        String
+  roles           Role[]           @relation("RolePermissions")
+  userPermissions UserPermission[]
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+}
+
+model UserPermission {
+  id           Int        @id @default(autoincrement())
+  userId       Int
+  permissionId Int
+  isAllowed    Boolean    @default(true)
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([userId, permissionId])
+  @@index([permissionId])
+  @@map("user_permissions")
 }
 
 model Department {
@@ -410,12 +378,15 @@ model PackagePlan {
   fupPenaltyPlanId       Int?
   isFupPackage           Boolean @default(false)
   onlyRenewal            Boolean @default(false)
+  allowRenew             Boolean @default(true)
+  listOnOnlineGw         Boolean @default(true)
   applyFramedPool        Boolean @default(false)
   framedPoolValue        String?
   customRadiusAttributes Json?
   maxDiscountPercentage  Float?  @default(100)
   maxDiscountCount       Int?    @default(0)
   highPriority           Boolean @default(false)
+  upgradePlanIds         Json?
 
   isActive  Boolean @default(true)
   isDeleted Boolean @default(false)
@@ -467,6 +438,10 @@ model OneTimeCharge {
   amount             Float?
   forPackageCreation Boolean        @default(false)
   isRenewal          Boolean        @default(false)
+  isDropWireDynamic  Boolean        @default(false)
+  itemType           String?        @default("OTHER")
+  allowDiscount      Boolean        @default(false)
+  inventoryItemGroup String?
   ispId              Int?
   isActive           Boolean        @default(true)
   isDeleted          Boolean        @default(false)
@@ -519,7 +494,7 @@ model Lead {
   tickets                Ticket[]
   metadata               Json?
   resellerId             Int?
-  reseller               Reseller?     @relation("ResellerLeads", fields: [resellerId], references: [id], onDelete: SetNull, map: "lead_reseller_fkey")
+  resellers              Reseller?     @relation(fields: [resellerId], references: [id], map: "lead_reseller_fkey")
 
   @@index([status])
   @@index([convertedToCustomer])
@@ -533,7 +508,6 @@ model Lead {
   @@index([district])
   @@index([gender])
   @@index([branchId])
-  @@index([resellerId])
   @@map("lead")
 }
 
@@ -637,20 +611,22 @@ model Customer {
   wifiCredentials       CustomerWiFiCredential[]
   referrals             CustomerReferral[]
   esewaPayments         ESewaTokenPayment[]
+  externalPayments      ExternalPayment[]
   tickets               Ticket[]
   tasks                 Task[]
   branchRequests        BranchRequest[]
-  externalPayments      ExternalPayment[]
+  customerNotes         CustomerNote[]
 
-  resellerId Int?
-  reseller   Reseller? @relation("ResellerCustomers", fields: [resellerId], references: [id], map: "customer_reseller_fkey")
-
-  status        String?  @default("active")
-  isDeleted     Boolean? @default(false)
-  onboardStatus String?  @default("completed")
-  isFree        Boolean? @default(false)
-  createdAt     DateTime @default(now())
+  status               String?  @default("active")
+  isDeleted            Boolean? @default(false)
+  onboardStatus        String?  @default("completed")
+  isFree               Boolean? @default(false)
+  dropWireMeters       Float?
+  accountingCustomerId String?  @db.VarChar(80)
+  createdAt            DateTime @default(now())
   updatedAt     DateTime @updatedAt
+  resellerId            Int?
+  resellers             Reseller?                   @relation(fields: [resellerId], references: [id], map: "customer_reseller_fkey")
 
   @@index([customerUniqueId])
   @@index([status])
@@ -670,11 +646,31 @@ model CustomerDevice {
   ponVendorIdIncluded Boolean  @default(true)
   provisioningStatus  String   @default("pending")
   notes               String?
+  inventoryItemId     Int?
+  accountingItemName  String?
+  quantity            Float?   @default(1)
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
   @@index([customerId])
   @@index([serialNumber])
+}
+
+model CustomerNote {
+  id          Int      @id @default(autoincrement())
+  customerId  Int
+  customer    Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, map: "customer_note_customer_fkey")
+  title       String?
+  content     String   @db.Text
+  color       String   @default("yellow")
+  isPinned    Boolean  @default(false)
+  createdById Int?
+  createdBy   User?    @relation("CustomerNoteCreator", fields: [createdById], references: [id], map: "customer_note_creator_fkey")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([customerId, isPinned, updatedAt])
+  @@map("customer_notes")
 }
 
 model CustomerServiceConnection {
@@ -701,37 +697,42 @@ model CustomerServiceConnection {
 }
 
 model CustomerSubscribedService {
-  id               Int       @id @default(autoincrement())
-  customerId       Int
-  customer         Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade, map: "customer_subscribed_service_customer_fkey")
-  serviceId        Int
-  service          Service   @relation(fields: [serviceId], references: [id], map: "customer_subscribed_service_service_fkey")
-  status           String    @default("active")
-  validUntil       DateTime?
-  serviceData      Json?
-  externalUsername String?   @db.VarChar(191)
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
+  id          Int       @id @default(autoincrement())
+  customerId  Int
+  customer    Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade, map: "customer_subscribed_service_customer_fkey")
+  serviceId   Int
+  service     Service   @relation(fields: [serviceId], references: [id], map: "customer_subscribed_service_service_fkey")
+  status      String    @default("active")
+  externalUsername String? @db.VarChar(191)
+  validUntil  DateTime?
+  serviceData Json?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
   @@unique([customerId, serviceId])
   @@index([serviceId, externalUsername])
 }
 
 model CustomerDocument {
-  id           Int      @id @default(autoincrement())
-  customerId   Int
-  customer     Customer @relation(fields: [customerId], references: [id], map: "customer_document_customer_fkey")
-  documentType String
-  fileName     String
-  filePath     String
-  mimeType     String?
-  size         Int?
-  uploadedAt   DateTime @default(now())
-  isDeleted    Boolean  @default(false)
-  branchId     Int?
-  branch       Branch?  @relation(fields: [branchId], references: [id], map: "customer_document_branch_fkey")
-  ispId        Int?
-  isp          ISP?     @relation(fields: [ispId], references: [id], map: "customer_document_isp_fkey")
+  id                 Int       @id @default(autoincrement())
+  customerId         Int
+  customer           Customer  @relation(fields: [customerId], references: [id], map: "customer_document_customer_fkey")
+  documentType       String
+  documentTag        String?
+  verificationStatus String    @default("PENDING")
+  verifiedById       Int?
+  verifiedAt         DateTime?
+  rejectionReason    String?
+  fileName           String
+  filePath           String
+  mimeType           String?
+  size               Int?
+  uploadedAt         DateTime  @default(now())
+  isDeleted          Boolean   @default(false)
+  branchId           Int?
+  branch             Branch?   @relation(fields: [branchId], references: [id], map: "customer_document_branch_fkey")
+  ispId              Int?
+  isp                ISP?      @relation(fields: [ispId], references: [id], map: "customer_document_isp_fkey")
 
   @@unique([customerId, documentType])
   @@index([customerId])
@@ -862,8 +863,6 @@ model OLT {
   defaultTransport  String?   @default("ssh")
   branchId          Int?
   branch            Branch?   @relation(fields: [branchId], references: [id], map: "olt_branch_fkey")
-  resellerId        Int?
-  reseller          Reseller? @relation(fields: [resellerId], references: [id], onDelete: SetNull, map: "olt_reseller_fkey")
   ispId             Int
   isp               ISP       @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "olt_isp_fkey")
 
@@ -880,13 +879,14 @@ model OLT {
   oltProfiles  OLTProfile[]
   oltVlans     OLTVLAN[]
   oltLoadFiles OLTLoadFile[]
+  resellerId                 Int?
+  resellers                  Reseller?                   @relation(fields: [resellerId], references: [id], map: "olt_reseller_fkey")
 
   @@unique([ispId, ipAddress], name: "olt_ip_unique")
   @@index([sshHost])
   @@index([status])
   @@index([lastConnected])
   @@index([branchId])
-  @@index([resellerId])
 }
 
 model OLTLoadFile {
@@ -1027,7 +1027,7 @@ model ONT {
 model ONTDetails {
   id                 Int       @id @default(autoincrement())
   ontId              String    @db.VarChar(50)
-  fsp                String    @db.VarChar(20)
+  fsp                String    @db.VarChar(100)
   serialNumber       String    @db.VarChar(100)
   description        String?   @db.VarChar(255)
   controlFlag        String    @db.VarChar(20)
@@ -1247,31 +1247,56 @@ model CustomerSubscription {
 }
 
 model CustomerOrderManagement {
-  id                   Int                  @id @default(autoincrement())
-  customerId           Int
-  customer             Customer             @relation(fields: [customerId], references: [id], map: "customer_order_customer_fkey")
-  subscriptionId       Int
-  subscription         CustomerSubscription @relation(fields: [subscriptionId], references: [id], map: "customer_order_subscription_fkey")
-  package              Int?
-  packagePrice         PackagePrice?        @relation("PackageOrders", fields: [package], references: [id], map: "customer_order_package_fkey")
-  orderDate            DateTime             @default(now())
-  packageStart         DateTime
-  packageEnd           DateTime
-  totalAmount          Float
-  items                OrderDetail[]
-  isPaid               Boolean              @default(false)
-  isActive             Boolean              @default(true)
-  isDeleted            Boolean              @default(false)
-  invoiceId            String?
-  paymentId            String?
-  fiscalYearId         Int?
-  paymentMethodId      Int?
-  accountingProvider   String?
-  accountingInvoiceId  String?
-  accountingInvoiceUrl String?              @db.Text
-  accountingSyncError  String?              @db.Text
-  createdAt            DateTime             @default(now())
-  updatedAt            DateTime             @updatedAt
+  id              Int                  @id @default(autoincrement())
+  customerId      Int
+  customer        Customer             @relation(fields: [customerId], references: [id], map: "customer_order_customer_fkey")
+  subscriptionId  Int
+  subscription    CustomerSubscription @relation(fields: [subscriptionId], references: [id], map: "customer_order_subscription_fkey")
+  package         Int?
+  packagePrice    PackagePrice?        @relation("PackageOrders", fields: [package], references: [id], map: "customer_order_package_fkey")
+  orderDate       DateTime             @default(now())
+  packageStart    DateTime
+  packageEnd      DateTime
+  totalAmount     Float
+  items           OrderDetail[]
+  isPaid          Boolean              @default(false)
+  approvedForOnlinePayment Boolean     @default(false)
+  isActive        Boolean              @default(true)
+  isDeleted       Boolean              @default(false)
+  invoiceId       String?
+  paymentId       String?
+  fiscalYearId    Int?
+  paymentMethodId Int?
+  accountingProvider    String?
+  accountingInvoiceId   String?
+  accountingInvoiceUrl  String?  @db.Text
+  accountingSyncError   String?  @db.Text
+  accountingApiEndpoint String?  @db.VarChar(255)
+  accountingApiPayload  Json?
+  accountingApiResponse Json?
+  createdAt             DateTime             @default(now())
+  updatedAt             DateTime             @updatedAt
+}
+
+model AccountingApiLog {
+  id              Int      @id @default(autoincrement())
+  ispId           Int
+  orderId         Int?
+  invoiceId       String?
+  provider        String
+  method          String   @default("POST")
+  endpoint        String
+  requestPayload  Json?
+  responsePayload Json?
+  statusCode      Int?
+  success         Boolean  @default(false)
+  errorMessage    String?  @db.Text
+  createdAt       DateTime @default(now())
+
+  @@index([ispId])
+  @@index([orderId])
+  @@index([provider])
+  @@map("accounting_api_logs")
 }
 
 model OrderDetail {
@@ -1281,6 +1306,9 @@ model OrderDetail {
   itemName    String
   referenceId String?
   itemPrice   Float
+  rate        Float?
+  discountAmount Float?               @default(0)
+  quantity    Float?                  @default(1)
   createdAt   DateTime                @default(now())
 }
 
@@ -1344,7 +1372,7 @@ model ServiceCredential {
   id             Int      @id @default(autoincrement())
   credentialType String   @db.VarChar(30)
   key            String   @db.VarChar(50)
-  value          String   @db.VarChar(255)
+  value          String   @db.Text
   label          String?  @db.VarChar(100)
   isEncrypted    Boolean  @default(true)
   description    String?
@@ -1646,6 +1674,72 @@ model ESewaRefreshToken {
   @@index([isRevoked])
 }
 
+// ==================== EXTERNAL PAYMENT MODELS ====================
+model ExternalPayment {
+  id               String    @id @default(cuid())
+  ispId            Int
+  customerId       Int?
+  customerUniqueId String?   @db.VarChar(100)
+  username         String?   @db.VarChar(191)
+  requestId        String    @db.VarChar(191)
+  amount           Float
+  paymentMode      String    @default("EXTERNAL") @db.VarChar(100)
+  status           String    @default("COMPLETED") @db.VarChar(50)
+  transactionCode  String?   @db.VarChar(191)
+  packageDuration  String?   @db.VarChar(100)
+  packageDetails   Json?
+  orderId          String?   @db.VarChar(191)
+  referenceCode    String?   @db.VarChar(191)
+  createdAt        DateTime  @default(now())
+  paidAt           DateTime?
+  branchId         Int?
+  branch           Branch?   @relation(fields: [branchId], references: [id], map: "ext_payment_branch_fkey")
+  customer         Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade, map: "ext_payment_customer_fkey")
+  isp              ISP       @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "ext_payment_isp_fkey")
+
+  @@index([requestId])
+  @@index([customerUniqueId])
+  @@index([transactionCode])
+  @@index([status])
+  @@index([customerId])
+  @@index([ispId])
+  @@index([branchId])
+  @@index([username])
+  @@map("external_payments")
+}
+
+model ExternalPaymentConfiguration {
+  ispId              Int                    @id @unique
+  username           String                 @db.VarChar(191)
+  passwordHash       String                 @db.VarChar(191)
+  apiKey             String?                @db.VarChar(191)
+  authMethod         String                 @default("BEARER") @db.VarChar(50)
+  defaultPaymentMode String                 @default("EXTERNAL") @db.VarChar(50)
+  isActive           Boolean                @default(true)
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+  isp                ISP                    @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "ext_pay_config_isp_fkey")
+  tokens             ExternalPaymentToken[]
+
+  @@map("external_payment_configurations")
+}
+
+model ExternalPaymentToken {
+  id        String                       @id @default(cuid())
+  token     String                       @db.Text
+  configId  Int
+  type      String                       @default("access") @db.VarChar(50)
+  expiresAt DateTime
+  isRevoked Boolean                      @default(false)
+  createdAt DateTime                     @default(now())
+  config    ExternalPaymentConfiguration @relation(fields: [configId], references: [ispId], onDelete: Cascade, map: "ext_pay_token_config_fkey")
+
+  @@index([configId])
+  @@index([expiresAt])
+  @@index([isRevoked])
+  @@map("external_payment_tokens")
+}
+
 // ==================== NAS MODEL ====================
 model nas {
   id          Int      @id @default(autoincrement())
@@ -1657,7 +1751,7 @@ model nas {
   server      String?
   community   String?
   description String?
-  radiusNasId Int?     @unique
+  radiusNasId Int?
   isActive    Boolean  @default(true)
   isDeleted   Boolean  @default(false)
   isDefault   Boolean  @default(false)
@@ -1667,6 +1761,7 @@ model nas {
   ispId    Int?
   branchId Int?
 
+  @@unique([ispId, radiusNasId], name: "nas_ispId_radiusNasId_key")
   @@index([nasname])
   @@index([ispId])
   @@index([branchId])
@@ -1676,10 +1771,8 @@ model PackageOneTimeCharge {
   A Int
   B Int
 
-  // PostgreSQL index names are schema-wide. Keep these distinct from the
-  // implicit PackageOneTimeCharges relation table generated by Prisma.
-  @@unique([A, B], map: "_packageonetimecharges_AB_unique")
-  @@index([B], map: "_packageonetimecharges_B_index")
+  @@unique([A, B], map: "_PackageOneTimeCharges_AB_unique")
+  @@index([B], map: "_PackageOneTimeCharges_B_index")
   @@map("_packageonetimecharges")
 }
 
@@ -1701,7 +1794,7 @@ model BranchInvoiceRange {
   fiscalYearId Int?
   isActive     Boolean  @default(true)
   createdAt    DateTime @default(now())
-  updatedAt    DateTime
+  updatedAt    DateTime @updatedAt
 
   @@index([branchId])
   @@map("branch_invoice_ranges")
@@ -1745,7 +1838,7 @@ model BranchSetting {
   value       String   @db.Text
   description String?
   createdAt   DateTime @default(now())
-  updatedAt   DateTime
+  updatedAt   DateTime @updatedAt
 
   @@unique([branchId, key])
   @@index([branchId])
@@ -1767,13 +1860,28 @@ model InventoryItem {
   userId              Int?
   customerId          Int?
   createdAt           DateTime             @default(now())
-  updatedAt           DateTime
+  updatedAt           DateTime @updatedAt
   model               String?
   assignedRoleId      Int?
   qty                 Int                  @default(1)
   availableQty        Int                  @default(1)
   vendorId            Int?
   vendor              Vendor?              @relation(fields: [vendorId], references: [id], onDelete: SetNull)
+  accountingItemId    String?
+  accountingItemKey   String?
+  accountingProvider  String?
+  itemGroup           String?
+  itemCode            String?
+  unit                String?
+  unitSymbol          String?
+  isTaxable           Boolean              @default(true)
+  isTscApplied        Boolean              @default(false)
+  salesRate           Float?
+  purchaseRate        Float?
+  isUsedInAccounting  Boolean              @default(false)
+  accountingUsedNote  String?
+  warehouseId         Int?
+  warehouses          Warehouse?           @relation(fields: [warehouseId], references: [id])
 
   @@index([branchId], map: "InventoryItem_branchId_idx")
   @@index([customerId], map: "InventoryItem_customerId_idx")
@@ -1807,61 +1915,10 @@ model ISPSettings {
   key         String   @unique(map: "ISPSettings_key_key")
   value       String   @db.Text
   description String?
-  updatedAt   DateTime
+  updatedAt   DateTime @updatedAt
 
   @@index([ispId], map: "ISPSettings_ispId_idx")
   @@map("ispsettings")
-}
-
-model WhatsAppConversation {
-  id            Int                   @id @default(autoincrement())
-  ispId         Int
-  phone         String                @db.VarChar(32)
-  displayName   String?               @db.VarChar(191)
-  lastMessage   String?               @db.Text
-  lastMessageAt DateTime?
-  unreadCount   Int                   @default(0)
-  status        String                @default("OPEN") @db.VarChar(20)
-  createdAt     DateTime              @default(now())
-  updatedAt     DateTime              @updatedAt
-  messages      WhatsAppChatMessage[]
-
-  @@unique([ispId, phone])
-  @@index([ispId, lastMessageAt])
-}
-
-model WhatsAppChatMessage {
-  id             Int                  @id @default(autoincrement())
-  ispId          Int
-  conversationId Int
-  conversation   WhatsAppConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  direction      String               @db.VarChar(10)
-  provider       String               @db.VarChar(20)
-  messageId      String?              @db.VarChar(191)
-  body           String               @db.Text
-  status         String               @default("SENT") @db.VarChar(20)
-  automated      Boolean              @default(false)
-  sentByUserId   Int?
-  createdAt      DateTime             @default(now())
-
-  @@unique([ispId, messageId])
-  @@index([ispId, conversationId, createdAt])
-}
-
-model WhatsAppAutomationRule {
-  id                Int      @id @default(autoincrement())
-  ispId             Int
-  name              String   @db.VarChar(191)
-  triggerType       String   @default("KEYWORD") @db.VarChar(20)
-  keywords          Json?
-  response          String   @db.Text
-  enabled           Boolean  @default(true)
-  priority          Int      @default(100)
-  businessHoursOnly Boolean  @default(false)
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
-
-  @@index([ispId, enabled, priority])
 }
 
 model GeneratedLicense {
@@ -1932,7 +1989,7 @@ model Message {
   isRead     Boolean  @default(false)
   isDeleted  Boolean  @default(false)
   createdAt  DateTime @default(now())
-  updatedAt  DateTime
+  updatedAt  DateTime @updatedAt
 
   sender   User    @relation("SentMessages", fields: [senderId], references: [id], onDelete: Cascade)
   receiver User?   @relation("ReceivedMessages", fields: [receiverId], references: [id], onDelete: Cascade)
@@ -1958,7 +2015,7 @@ model Notice {
   createdById Int?
   isDeleted   Boolean   @default(false)
   createdAt   DateTime  @default(now())
-  updatedAt   DateTime
+  updatedAt   DateTime @updatedAt
 
   createdBy User?   @relation("NoticeCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   branch    Branch? @relation(fields: [branchId], references: [id], onDelete: SetNull)
@@ -2009,18 +2066,6 @@ model PackagePlanBranch {
   @@map("package_plan_branches")
 }
 
-model PackagePlanReseller {
-  id            Int      @id @default(autoincrement())
-  packagePlanId Int
-  resellerId    Int
-  createdAt     DateTime @default(now())
-
-  @@unique([packagePlanId, resellerId])
-  @@index([resellerId])
-  @@index([packagePlanId])
-  @@map("package_plan_resellers")
-}
-
 model Task {
   id           Int           @id @default(autoincrement())
   title        String
@@ -2037,7 +2082,7 @@ model Task {
   ispId        Int
   branchId     Int?
   createdAt    DateTime      @default(now())
-  updatedAt    DateTime
+  updatedAt    DateTime @updatedAt
 
   // NEW FIELDS: GPS & Duration
   startLat        Float?
@@ -2100,7 +2145,7 @@ model Ticket {
   resolvedAt       DateTime?
   isDeleted        Boolean         @default(false)
   createdAt        DateTime        @default(now())
-  updatedAt        DateTime
+  updatedAt        DateTime @updatedAt
   leadId           Int?
   ticketTypeId     Int?
   departmentId     Int?
@@ -2177,22 +2222,16 @@ model Tr069Device {
   ipAddress       String?
   status          String?   @default("offline")
   lastContact     DateTime?
-  firmwareVersion String?
-  macAddress      String?
   rxPower         Float?
   uptime          Int?
+  firmwareVersion String?
+  macAddress      String?
   notes           String?
-  wanSnapshot     Json?
-  wanSnapshotAt   DateTime?
-  wifiSnapshot    Json?
-  wifiSnapshotAt  DateTime?
-  lanSnapshot     Json?
-  lanSnapshotAt   DateTime?
   ispId           Int
   isActive        Boolean   @default(true)
   isDeleted       Boolean   @default(false)
   createdAt       DateTime  @default(now())
-  updatedAt       DateTime
+  updatedAt       DateTime @updatedAt
   leadId          Int?
 
   @@index([ispId])
@@ -2200,28 +2239,6 @@ model Tr069Device {
   @@index([serialNumber])
   @@index([status])
   @@map("tr069_devices")
-}
-
-model RequestLog {
-  id         Int      @id @default(autoincrement())
-  requestId  String   @unique @db.VarChar(64)
-  ispId      Int?
-  userId     Int?
-  method     String   @db.VarChar(12)
-  path       String   @db.VarChar(1000)
-  service    String   @db.VarChar(100)
-  statusCode Int
-  durationMs Int
-  ipAddress  String?  @db.VarChar(64)
-  userAgent  String?  @db.Text
-  success    Boolean
-  createdAt  DateTime @default(now())
-
-  @@index([ispId, createdAt])
-  @@index([userId, createdAt])
-  @@index([service, createdAt])
-  @@index([statusCode, createdAt])
-  @@map("request_logs")
 }
 
 model UserBranch {
@@ -2257,6 +2274,8 @@ enum InventoryLog_fromStatus {
   ASSIGNED_TO_ROLE
   RETURNED
   FAULTY
+  DAMAGED
+  REFURBISHED
   SCRAPPED
 }
 
@@ -2276,6 +2295,8 @@ enum InventoryLog_toStatus {
   ASSIGNED_TO_ROLE
   RETURNED
   FAULTY
+  DAMAGED
+  REFURBISHED
   SCRAPPED
 }
 
@@ -2328,6 +2349,8 @@ enum InventoryItem_status {
   ASSIGNED_TO_ROLE
   RETURNED
   FAULTY
+  DAMAGED
+  REFURBISHED
   SCRAPPED
 }
 
@@ -2479,27 +2502,31 @@ model AuditLog {
   browser   String?
   timestamp DateTime @default(now())
 
-  @@index([ispId, timestamp])
   @@index([branchId, timestamp])
+  @@index([ispId, timestamp])
   @@map("audit_logs")
 }
 
-model CalendarDateValue {
-  id             Int      @id @default(autoincrement())
-  ispId          Int
-  branchId       Int?
-  entityType     String   @db.VarChar(50)
-  entityId       String   @db.VarChar(50)
-  fieldName      String   @db.VarChar(50)
-  adDate         DateTime
-  bsDate         String   @db.VarChar(32)
-  sourceCalendar String   @default("AD") @db.VarChar(8)
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+model SystemLog {
+  id         Int      @id @default(autoincrement())
+  ispId      Int?
+  userId     Int?
+  level      String   @db.VarChar(16)
+  operation  String   @db.VarChar(120)
+  message    String   @db.Text
+  method     String?  @db.VarChar(10)
+  path       String?  @db.VarChar(500)
+  statusCode Int?
+  ip         String?  @db.VarChar(191)
+  userAgent  String?  @db.VarChar(500)
+  durationMs Int?
+  details    Json?
+  timestamp  DateTime @default(now())
 
-  @@unique([ispId, entityType, entityId, fieldName])
-  @@index([ispId, adDate])
-  @@map("calendar_date_values")
+  @@index([ispId, timestamp])
+  @@index([level, timestamp])
+  @@index([operation, timestamp])
+  @@map("system_logs")
 }
 
 // ==================== ASTERISK MODELS ====================
@@ -2692,8 +2719,8 @@ model BranchRequest {
   id          Int      @id @default(autoincrement())
   ispId       Int
   branchId    Int
-  customerId  Int
-  type        String   @db.VarChar(50) // 'DISCOUNT' or 'PACKAGE_CHANGE'
+  customerId  Int?
+  type        String   @db.VarChar(50) // 'DISCOUNT', 'PACKAGE_CHANGE', 'BALANCE_TOPUP', 'DEVICE_REQUEST', 'MATERIAL_REQUEST', 'GENERAL'
   status      String   @default("PENDING") @db.VarChar(50) // 'PENDING', 'APPROVED', 'REJECTED'
   details     String   @db.Text // JSON with details (e.g. { packageId, discountAmount, etc. })
   reason      String?  @db.Text
@@ -2702,8 +2729,8 @@ model BranchRequest {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  branch   Branch   @relation(fields: [branchId], references: [id], onDelete: Cascade, map: "branch_request_branch_fkey")
-  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, map: "branch_request_customer_fkey")
+  branch   Branch    @relation(fields: [branchId], references: [id], onDelete: Cascade, map: "branch_request_branch_fkey")
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade, map: "branch_request_customer_fkey")
   isp      ISP      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "branch_request_isp_fkey")
 
   @@map("branch_requests")
@@ -2713,7 +2740,7 @@ model UserPushToken {
   id        Int      @id @default(autoincrement())
   userId    Int
   token     String   @db.VarChar(191)
-  platform  String?  @db.VarChar(50) // "ios" | "android" | "web"
+  platform  String?  @db.VarChar(50)   // "ios" | "android" | "web"
   ispId     Int
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2727,142 +2754,339 @@ model UserPushToken {
   @@map("user_push_tokens")
 }
 
-// ==================== AI VIRTUAL STAFF ====================
-// Additive, tenant-scoped models. Integer references intentionally remain
-// scalar so this module cannot alter deletion behavior of existing entities.
-model AiAgent {
-  id            Int      @id @default(autoincrement())
-  ispId         Int
-  name          String   @db.VarChar(160)
-  slug          String   @db.VarChar(160)
-  avatar        String?  @db.VarChar(500)
-  role          String   @db.VarChar(160)
-  department    String   @db.VarChar(160)
-  description   String?  @db.Text
-  instructions  String?  @db.Text
-  systemPrompt  String?  @db.Text
-  status        String   @default("ACTIVE") @db.VarChar(32)
-  modelProvider String   @default("openai-compatible") @db.VarChar(80)
-  modelName     String   @default("default") @db.VarChar(120)
-  temperature   Float    @default(0.2)
-  maxTokens     Int      @default(4096)
-  language      String   @default("en") @db.VarChar(16)
-  version       Int      @default(1)
-  isPublished   Boolean  @default(true)
-  isDefault     Boolean  @default(false)
-  createdBy     Int?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+model WalletTransaction {
+  id                        Int                @id @default(autoincrement())
+  walletId                  Int
+  type                      String             @db.VarChar(20)
+  amount                    Decimal            @db.Decimal(18, 2)
+  balanceAfter              Decimal            @db.Decimal(18, 2)
+  description               String?
+  reference                 String?            @db.VarChar(191)
+  createdById               Int?
+  relatedCustomerId         Int?
+  relatedInvoiceId          String?            @db.VarChar(191)
+  idempotencyKey            String?            @db.VarChar(191)
+  reversalOfId              Int?               @unique
+  metadata                  Json?
+  resellerId                Int?
+  createdAt                 DateTime           @default(now())
+  ispId                     Int?
+  transactionType           String?            @db.VarChar(50)
+  orderId                   Int?
+  isp                       ISP?               @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "wallet_tx_isp_fkey")
+  resellers                 Reseller?          @relation(fields: [resellerId], references: [id], map: "wallet_txn_reseller_fkey")
+  wallet_transactions       WalletTransaction? @relation("wallet_transactionsTowallet_transactions", fields: [reversalOfId], references: [id], map: "wallet_txn_reversal_fkey")
+  other_wallet_transactions WalletTransaction? @relation("wallet_transactionsTowallet_transactions")
+  wallets                   Wallet             @relation(fields: [walletId], references: [id], map: "wallet_txn_wallet_fkey")
 
-  @@unique([ispId, slug])
-  @@index([ispId, status])
+  @@unique([walletId, idempotencyKey])
   @@index([createdAt])
-  @@map("ai_agents")
+  @@index([resellerId])
+  @@index([walletId])
+  @@map("wallet_transactions")
 }
 
-model AiAgentPermission {
-  id               Int     @id @default(autoincrement())
-  agentId          Int
-  module           String  @db.VarChar(120)
-  resource         String? @db.VarChar(160)
-  canRead          Boolean @default(true)
-  canCreate        Boolean @default(false)
-  canUpdate        Boolean @default(false)
-  canDelete        Boolean @default(false)
-  canExecute       Boolean @default(false)
-  requiresApproval Boolean @default(false)
+model PaymentGatewayCredential {
+  id               Int       @id @default(autoincrement())
+  ispId            Int
+  gatewaySlug      String    @default("external") @db.VarChar(80)
+  gatewayName      String    @db.VarChar(120)
+  paymentMode      String    @default("EXTERNAL") @db.VarChar(60)
+  username         String    @unique @db.VarChar(120)
+  passwordHash     String    @db.VarChar(255)
+  clientSecretHash String?   @db.VarChar(255)
+  description      String?   @db.Text
+  allowedIps       String?   @db.Text
+  isActive         Boolean   @default(true)
+  isBanned         Boolean   @default(false)
+  banReason        String?   @db.VarChar(255)
+  bannedAt         DateTime?
+  lastUsedAt       DateTime?
+  createdById      Int?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 
-  @@index([agentId])
-  @@map("ai_agent_permissions")
+  @@index([ispId])
+  @@index([ispId, gatewaySlug])
+  @@index([ispId, isActive, isBanned])
+  @@map("payment_gateway_credentials")
 }
 
-model AiAgentTool {
-  id               Int     @id @default(autoincrement())
-  agentId          Int
-  toolKey          String  @db.VarChar(120)
-  toolName         String  @db.VarChar(160)
-  description      String? @db.Text
-  configuration    Json?
-  enabled          Boolean @default(true)
-  requiresApproval Boolean @default(false)
-  riskLevel        String  @default("LOW") @db.VarChar(24)
+model PaymentGatewayToken {
+  id           Int      @id @default(autoincrement())
+  credentialId Int
+  ispId        Int
+  token        String   @unique @db.VarChar(512)
+  type         String   @default("access") @db.VarChar(20)
+  expiresAt    DateTime
+  isRevoked    Boolean  @default(false)
+  createdAt    DateTime @default(now())
 
-  @@unique([agentId, toolKey])
-  @@index([agentId])
-  @@map("ai_agent_tools")
+  @@index([credentialId, isRevoked])
+  @@index([ispId])
+  @@map("payment_gateway_tokens")
 }
 
-model AiAgentKnowledgeSource {
-  id          Int     @id @default(autoincrement())
-  agentId     Int
-  sourceType  String  @db.VarChar(80)
-  sourceId    String? @db.VarChar(191)
-  title       String  @db.VarChar(191)
-  description String? @db.Text
-  enabled     Boolean @default(true)
+model PaymentGatewaySession {
+  id               Int       @id @default(autoincrement())
+  requestId        String    @unique @db.VarChar(120)
+  ispId            Int
+  credentialId     Int
+  gatewaySlug      String    @default("external") @db.VarChar(80)
+  gatewayName      String    @db.VarChar(120)
+  customerId       Int
+  customerUsername String?   @db.VarChar(120)
+  packageId        Int?
+  packageName      String?   @db.VarChar(200)
+  duration         String?   @db.VarChar(60)
+  amount           Float
+  paymentMode      String    @default("EXTERNAL") @db.VarChar(60)
+  status           String    @default("INITIATED") @db.VarChar(30)
+  referenceCode    String?   @db.VarChar(120)
+  orderId          Int?
+  subscriptionId   Int?
+  meta             String?   @db.Text
+  expiresAt        DateTime
+  completedAt      DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 
-  @@index([agentId])
-  @@map("ai_agent_knowledge_sources")
+  @@index([ispId, createdAt])
+  @@index([credentialId])
+  @@index([referenceCode])
+  @@map("payment_gateway_sessions")
 }
 
-model AiAgentConversation {
+model NotificationEventRule {
   id            Int      @id @default(autoincrement())
   ispId         Int
-  agentId       Int
-  userId        Int
-  title         String   @db.VarChar(191)
-  status        String   @default("ACTIVE") @db.VarChar(32)
-  summary       String?  @db.Text
-  pinned        Boolean  @default(false)
-  archived      Boolean  @default(false)
-  lastMessageAt DateTime @default(now())
+  name          String   @db.VarChar(120)
+  eventKey      String   @db.VarChar(64)
+  daysOffset    Int      @default(0)
+  sendSms       Boolean  @default(true)
+  sendEmail     Boolean  @default(false)
+  smsTemplate   String?  @db.Text
+  emailSubject  String?  @db.VarChar(200)
+  emailTemplate String?  @db.Text
+  isActive      Boolean  @default(false)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
-  @@index([ispId, userId])
-  @@index([agentId])
-  @@index([lastMessageAt])
-  @@map("ai_agent_conversations")
+  @@index([ispId, eventKey, isActive], map: "idx_notif_rules_isp")
+  @@map("notification_event_rules")
 }
 
-model AiAgentMessage {
-  id             Int      @id @default(autoincrement())
-  conversationId Int
-  senderType     String   @db.VarChar(32)
-  senderId       Int?
-  role           String   @db.VarChar(32)
-  content        String   @db.Text
-  structuredData Json?
-  toolCalls      Json?
-  attachments    Json?
-  createdAt      DateTime @default(now())
+model CustomerNotificationLog {
+  id               Int      @id @default(autoincrement())
+  ispId            Int
+  customerId       Int
+  ruleId           Int?
+  eventKey         String   @db.VarChar(64)
+  channel          String   @db.VarChar(16)
+  recipient        String   @db.VarChar(160)
+  subject          String?  @db.VarChar(200)
+  message          String   @db.Text
+  dedupKey         String   @db.VarChar(160)
+  status           String   @default("SENT") @db.VarChar(24)
+  providerResponse String?  @db.Text
+  sentAt           DateTime @default(now())
 
-  @@index([conversationId, createdAt])
-  @@map("ai_agent_messages")
+  @@unique([ispId, customerId, channel, dedupKey], map: "uniq_cust_notif_dedup")
+  @@index([ispId, customerId, sentAt], map: "idx_cust_notif_customer")
+  @@map("customer_notification_logs")
 }
 
-model AiAgentTask {
-  id          Int       @id @default(autoincrement())
+model NepalPayQrTransaction {
+  id               Int       @id @default(autoincrement())
+  ispId            Int
+  customerId       Int?
+  orderId          Int?
+  packagePriceId   Int?
+  purpose          String    @default("CUSTOMER_PAYMENT") @db.VarChar(32)
+  targetBranchId   Int?
+  walletCredited   Boolean   @default(false)
+  traceId          String    @unique(map: "uniq_nepalpay_traceId") @db.VarChar(80)
+  billNumber       String    @db.VarChar(80)
+  amount           Decimal   @db.Decimal(12, 2)
+  status           String    @default("PENDING") @db.VarChar(32)
+  paymentRef       String?   @db.VarChar(120)
+  payerMobile      String?   @db.VarChar(32)
+  qrString         String?   @db.Text
+  rawPayload       String?   @db.Text
+  completedOrderId Int?
+  createdById      Int?
+  paidAt           DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([ispId, customerId], map: "idx_nepalpay_isp_cust")
+  @@index([billNumber], map: "idx_nepalpay_bill")
+  @@map("nepalpay_qr_transactions")
+}
+
+model ChangeHistoryLog {
+  id              Int       @id @default(autoincrement())
+  ispId           Int?
+  userId          Int?
+  source          String    @db.VarChar(32)
+  provider        String?   @db.VarChar(64)
+  method          String?   @db.VarChar(16)
+  endpoint        String?   @db.VarChar(500)
+  model           String?   @db.VarChar(80)
+  recordId        String?   @db.VarChar(80)
+  action          String    @db.VarChar(32)
+  beforeData      Json?
+  afterData       Json?
+  requestPayload  Json?
+  responsePayload Json?
+  statusCode      Int?
+  success         Boolean   @default(true)
+  isReverted      Boolean   @default(false)
+  revertedAt      DateTime?
+  revertedById    Int?
+  createdAt       DateTime  @default(now())
+
+  @@index([ispId, createdAt], map: "idx_change_hist_isp_created")
+  @@index([source, createdAt], map: "idx_change_hist_src_created")
+  @@index([model, recordId], map: "idx_change_hist_model_rec")
+  @@map("change_history_logs")
+}
+
+model WhatsAppAutomationRule {
+  id                Int      @id @default(autoincrement())
+  ispId             Int
+  name              String   @db.VarChar(191)
+  triggerType       String   @default("KEYWORD") @db.VarChar(20)
+  keywords          Json?
+  response          String
+  enabled           Boolean  @default(true)
+  priority          Int      @default(100)
+  businessHoursOnly Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([ispId, enabled, priority])
+}
+
+model WhatsAppChatMessage {
+  id                   Int                  @id @default(autoincrement())
+  ispId                Int
+  conversationId       Int
+  direction            String               @db.VarChar(10)
+  provider             String               @db.VarChar(20)
+  messageId            String?              @db.VarChar(191)
+  body                 String
+  status               String               @default("SENT") @db.VarChar(20)
+  automated            Boolean              @default(false)
+  sentByUserId         Int?
+  createdAt            DateTime             @default(now())
+  WhatsAppConversation WhatsAppConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([ispId, messageId])
+  @@index([ispId, conversationId, createdAt])
+}
+
+model WhatsAppConversation {
+  id                  Int                   @id @default(autoincrement())
+  ispId               Int
+  phone               String                @db.VarChar(32)
+  displayName         String?               @db.VarChar(191)
+  lastMessage         String?
+  lastMessageAt       DateTime?
+  unreadCount         Int                   @default(0)
+  status              String                @default("OPEN") @db.VarChar(20)
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime @updatedAt
+  WhatsAppChatMessage WhatsAppChatMessage[]
+
+  @@unique([ispId, phone])
+  @@index([ispId, lastMessageAt])
+}
+
+model AccountTransfer {
+  id                                                                           Int                   @id @default(autoincrement())
+  fromAccountId                                                                Int
+  toAccountId                                                                  Int
+  amount                                                                       Decimal               @db.Decimal(18, 2)
+  description                                                                  String?
+  reference                                                                    String                @db.VarChar(191)
+  transferDate                                                                 DateTime              @default(now())
+  ispId                                                                        Int
+  createdById                                                                  Int?
+  createdAt                                                                    DateTime              @default(now())
+  fromAccount BillingAccount @relation("account_transfers_fromAccountIdTobilling_accounts_acct", fields: [fromAccountId], references: [id], map: "transfer_from_fkey")
+  toAccount   BillingAccount @relation("account_transfers_toAccountIdTobilling_accounts_acct", fields: [toAccountId], references: [id], map: "transfer_to_fkey")
+
+  @@unique([ispId, reference])
+  @@index([ispId])
+  @@index([transferDate])
+
+  @@map("account_transfers")
+}
+
+model AccountingCategory {
+  id          Int         @id @default(autoincrement())
+  name        String      @db.VarChar(100)
+  type        String      @db.VarChar(20)
+  description String?
   ispId       Int
-  agentId     Int
-  requestedBy Int
-  title       String    @db.VarChar(191)
-  description String?   @db.Text
-  taskType    String    @db.VarChar(80)
-  priority    String    @default("MEDIUM") @db.VarChar(24)
-  status      String    @default("PENDING") @db.VarChar(32)
-  input       Json?
-  output      Json?
-  error       String?   @db.Text
-  startedAt   DateTime?
-  completedAt DateTime?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  isActive    Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime @updatedAt
+  Expense    Expense[]
+  Purchase   Purchase[]
+  Sale       Sale[]
 
-  @@index([ispId, status])
-  @@index([agentId, status])
-  @@index([createdAt])
-  @@map("ai_agent_tasks")
+  @@unique([ispId, name, type])
+
+  @@map("accounting_categories")
+}
+
+model AccountingItem {
+  id                   Int              @id @default(autoincrement())
+  name                 String           @db.VarChar(100)
+  description          String?
+  unitPrice            Decimal          @default(0) @db.Decimal(18, 2)
+  defaultPurchasePrice Decimal          @default(0) @db.Decimal(18, 2)
+  defaultSellingPrice  Decimal          @default(0) @db.Decimal(18, 2)
+  defaultTax           Decimal          @default(0) @db.Decimal(7, 4)
+  categoryId           Int?
+  trackInventory       Boolean          @default(false)
+  unit                 String?          @db.VarChar(50)
+  sku                  String?          @db.VarChar(100)
+  ispId                Int
+  isActive             Boolean          @default(true)
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime @updatedAt
+  ExpenseItem        ExpenseItem[]
+  PurchaseItem       PurchaseItem[]
+  SaleItem           SaleItem[]
+
+  @@index([ispId])
+
+  @@map("accounting_items")
+}
+
+model AccountingLedgerEntry {
+  id                    Int                   @id @default(autoincrement())
+  ispId                 Int
+  billingAccountId      Int
+  direction             String                @db.VarChar(10)
+  amount                Decimal               @db.Decimal(18, 2)
+  balanceAfter          Decimal               @db.Decimal(18, 2)
+  sourceType            String                @db.VarChar(32)
+  sourceId              Int?
+  reference             String                @db.VarChar(191)
+  description           String?
+  createdById           Int?
+  createdAt             DateTime              @default(now())
+  BillingAccount BillingAccount @relation(fields: [billingAccountId], references: [id], map: "ledger_billing_account_fkey")
+
+  @@unique([billingAccountId, reference, direction])
+  @@index([ispId, createdAt])
+  @@index([sourceType, sourceId])
+
+  @@map("accounting_ledger_entries")
 }
 
 model AiAgentAction {
@@ -2881,9 +3105,27 @@ model AiAgentAction {
   executedAt       DateTime?
   createdAt        DateTime  @default(now())
 
-  @@index([taskId])
   @@index([agentId, createdAt])
+  @@index([taskId])
+
   @@map("ai_agent_actions")
+}
+
+model AiAgentActivityLog {
+  id          Int      @id @default(autoincrement())
+  ispId       Int
+  agentId     Int
+  userId      Int?
+  eventType   String   @db.VarChar(100)
+  description String
+  metadata    Json?
+  createdAt   DateTime @default(now())
+
+  @@index([agentId, createdAt])
+  @@index([ispId, createdAt])
+  @@index([userId])
+
+  @@map("ai_agent_activity_logs")
 }
 
 model AiAgentApproval {
@@ -2896,31 +3138,216 @@ model AiAgentApproval {
   assignedTo   Int?
   approvalType String    @db.VarChar(80)
   status       String    @default("PENDING") @db.VarChar(32)
-  reason       String?   @db.Text
+  reason       String?
   approvedAt   DateTime?
   rejectedAt   DateTime?
   createdAt    DateTime  @default(now())
 
-  @@index([ispId, status])
   @@index([agentId, status])
   @@index([createdAt])
+  @@index([ispId, status])
+
   @@map("ai_agent_approvals")
 }
 
-model AiAgentActivityLog {
-  id          Int      @id @default(autoincrement())
+model AiAgentConversation {
+  id            Int      @id @default(autoincrement())
+  ispId         Int
+  agentId       Int
+  userId        Int
+  title         String   @db.VarChar(191)
+  status        String   @default("ACTIVE") @db.VarChar(32)
+  summary       String?
+  pinned        Boolean  @default(false)
+  archived      Boolean  @default(false)
+  lastMessageAt DateTime @default(now())
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([agentId])
+  @@index([ispId, userId])
+  @@index([lastMessageAt])
+
+  @@map("ai_agent_conversations")
+}
+
+model AiAgentKnowledgeSource {
+  id          Int     @id @default(autoincrement())
+  agentId     Int
+  sourceType  String  @db.VarChar(80)
+  sourceId    String? @db.VarChar(191)
+  title       String  @db.VarChar(191)
+  description String?
+  enabled     Boolean @default(true)
+
+  @@index([agentId])
+
+  @@map("ai_agent_knowledge_sources")
+}
+
+model AiAgentMessage {
+  id             Int      @id @default(autoincrement())
+  conversationId Int
+  senderType     String   @db.VarChar(32)
+  senderId       Int?
+  role           String   @db.VarChar(32)
+  content        String
+  structuredData Json?
+  toolCalls      Json?
+  attachments    Json?
+  createdAt      DateTime @default(now())
+
+  @@index([conversationId, createdAt])
+
+  @@map("ai_agent_messages")
+}
+
+model AiAgentPermission {
+  id               Int     @id @default(autoincrement())
+  agentId          Int
+  module           String  @db.VarChar(120)
+  resource         String? @db.VarChar(160)
+  canRead          Boolean @default(true)
+  canCreate        Boolean @default(false)
+  canUpdate        Boolean @default(false)
+  canDelete        Boolean @default(false)
+  canExecute       Boolean @default(false)
+  requiresApproval Boolean @default(false)
+
+  @@index([agentId])
+
+  @@map("ai_agent_permissions")
+}
+
+model AiAgentRoute {
+  id              Int      @id @default(autoincrement())
+  ispId           Int
+  conversationId  Int
+  messageId       Int?
+  fromAgentId     Int?
+  toAgentId       Int
+  resolvedIntent  String?  @db.VarChar(120)
+  confidence      Float    @default(0)
+  reason          String?
+  contextSnapshot Json?
+  createdAt       DateTime @default(now())
+
+  @@index([ispId, conversationId, createdAt])
+  @@index([toAgentId, createdAt])
+
+  @@map("ai_agent_routes")
+}
+
+model AiAgentTask {
+  id          Int       @id @default(autoincrement())
   ispId       Int
   agentId     Int
-  userId      Int?
-  eventType   String   @db.VarChar(100)
-  description String   @db.Text
-  metadata    Json?
-  createdAt   DateTime @default(now())
+  requestedBy Int
+  title       String    @db.VarChar(191)
+  description String?
+  taskType    String    @db.VarChar(80)
+  priority    String    @default("MEDIUM") @db.VarChar(24)
+  status      String    @default("PENDING") @db.VarChar(32)
+  input       Json?
+  output      Json?
+  error       String?
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime @updatedAt
 
-  @@index([ispId, createdAt])
+  @@index([agentId, status])
+  @@index([createdAt])
+  @@index([ispId, status])
+
+  @@map("ai_agent_tasks")
+}
+
+model AiAgentTool {
+  id               Int     @id @default(autoincrement())
+  agentId          Int
+  toolKey          String  @db.VarChar(120)
+  toolName         String  @db.VarChar(160)
+  description      String?
+  configuration    Json?
+  enabled          Boolean @default(true)
+  requiresApproval Boolean @default(false)
+  riskLevel        String  @default("LOW") @db.VarChar(24)
+
+  @@unique([agentId, toolKey])
+  @@index([agentId])
+
+  @@map("ai_agent_tools")
+}
+
+model AiAgentUsage {
+  id            Int      @id @default(autoincrement())
+  ispId         Int
+  agentId       Int
+  userId        Int
+  modelProvider String   @db.VarChar(80)
+  modelName     String   @db.VarChar(120)
+  inputTokens   Int      @default(0)
+  outputTokens  Int      @default(0)
+  totalTokens   Int      @default(0)
+  estimatedCost Float    @default(0)
+  durationMs    Int      @default(0)
+  createdAt     DateTime @default(now())
+
   @@index([agentId, createdAt])
+  @@index([ispId, createdAt])
   @@index([userId])
-  @@map("ai_agent_activity_logs")
+
+  @@map("ai_agent_usage")
+}
+
+model AiAgentVersion {
+  id           Int       @id @default(autoincrement())
+  agentId      Int
+  version      Int
+  instructions String?
+  systemPrompt String?
+  tools        Json?
+  permissions  Json?
+  publishedBy  Int?
+  publishedAt  DateTime?
+  createdAt    DateTime  @default(now())
+
+  @@unique([agentId, version])
+  @@index([agentId])
+
+  @@map("ai_agent_versions")
+}
+
+model AiAgent {
+  id            Int      @id @default(autoincrement())
+  ispId         Int
+  name          String   @db.VarChar(160)
+  slug          String   @db.VarChar(160)
+  avatar        String?  @db.VarChar(500)
+  role          String   @db.VarChar(160)
+  department    String   @db.VarChar(160)
+  description   String?
+  instructions  String?
+  systemPrompt  String?
+  status        String   @default("ACTIVE") @db.VarChar(32)
+  modelProvider String   @default("openai-compatible") @db.VarChar(80)
+  modelName     String   @default("default") @db.VarChar(120)
+  temperature   Float    @default(0.2)
+  maxTokens     Int      @default(4096)
+  language      String   @default("en") @db.VarChar(16)
+  version       Int      @default(1)
+  isPublished   Boolean  @default(true)
+  isDefault     Boolean  @default(false)
+  createdBy     Int?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([ispId, slug])
+  @@index([createdAt])
+  @@index([ispId, status])
+
+  @@map("ai_agents")
 }
 
 model AiConversationContext {
@@ -2952,17 +3379,58 @@ model AiConversationContext {
   lastSuccessfulToolResult Json?
   lastAssistantClaim       Json?
   entityStack              Json?
-  conversationSummary      String?   @db.Text
+  conversationSummary      String?
   debugTrace               Json?
   expiresAt                DateTime?
   createdAt                DateTime  @default(now())
-  updatedAt                DateTime  @updatedAt
+  updatedAt                DateTime @updatedAt
 
-  @@index([ispId, userId])
   @@index([chatId])
+  @@index([ispId, userId])
   @@index([selectedCustomerId])
   @@index([selectedDeviceId])
+
   @@map("ai_conversation_contexts")
+}
+
+model AiConversationCorrection {
+  id                 Int      @id @default(autoincrement())
+  ispId              Int
+  conversationId     Int
+  userMessageId      Int?
+  disputedMessageId  Int?
+  entityType         String?  @db.VarChar(80)
+  entityId           String?  @db.VarChar(160)
+  previousClaim      String?
+  correctedClaim     String?
+  verificationResult Json?
+  status             String   @default("RESOLVED") @db.VarChar(40)
+  createdAt          DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([ispId, conversationId, createdAt])
+
+  @@map("ai_conversation_corrections")
+}
+
+model AiEntityReference {
+  id             Int      @id @default(autoincrement())
+  ispId          Int
+  conversationId Int
+  messageId      Int?
+  entityType     String   @db.VarChar(80)
+  entityId       String   @db.VarChar(160)
+  displayLabel   String?  @db.VarChar(255)
+  source         String   @default("USER") @db.VarChar(40)
+  isActive       Boolean  @default(true)
+  metadata       Json?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([entityType, entityId])
+  @@index([ispId, conversationId, entityType, isActive], map: "ai_entity_refs_context_type_active_idx")
+
+  @@map("ai_entity_references")
 }
 
 model AiPendingAgentAction {
@@ -2982,17 +3450,18 @@ model AiPendingAgentAction {
   idempotencyKey        String?   @db.VarChar(191)
   approvalId            Int?
   taskId                Int?
-  error                 String?   @db.Text
+  error                 String?
   expiresAt             DateTime?
   confirmationExpiresAt DateTime?
   createdAt             DateTime  @default(now())
-  updatedAt             DateTime  @updatedAt
+  updatedAt             DateTime @updatedAt
 
-  @@index([ispId, conversationId, status])
   @@index([agentId, status])
   @@index([approvalId])
-  @@index([taskId])
+  @@index([ispId, conversationId, status])
   @@index([ispId, idempotencyKey])
+  @@index([taskId])
+
   @@map("ai_pending_agent_actions")
 }
 
@@ -3010,145 +3479,44 @@ model AiToolExecution {
   inputMasked     Json?
   result          Json?
   errorCode       String?   @db.VarChar(100)
-  errorMessage    String?   @db.Text
+  errorMessage    String?
   durationMs      Int       @default(0)
   startedAt       DateTime?
   completedAt     DateTime?
   createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  updatedAt       DateTime @updatedAt
 
   @@unique([ispId, idempotencyKey])
-  @@index([conversationId, createdAt])
   @@index([agentId, status])
+  @@index([conversationId, createdAt])
   @@index([pendingActionId])
+
   @@map("ai_tool_executions")
 }
 
-model AiAgentRoute {
-  id              Int      @id @default(autoincrement())
-  ispId           Int
-  conversationId  Int
-  messageId       Int?
-  fromAgentId     Int?
-  toAgentId       Int
-  resolvedIntent  String?  @db.VarChar(120)
-  confidence      Float    @default(0)
-  reason          String?  @db.Text
-  contextSnapshot Json?
-  createdAt       DateTime @default(now())
-
-  @@index([ispId, conversationId, createdAt])
-  @@index([toAgentId, createdAt])
-  @@map("ai_agent_routes")
-}
-
-model AiEntityReference {
-  id             Int      @id @default(autoincrement())
+model ApiToken {
+  id             Int       @id @default(autoincrement())
+  tokenHash      String    @unique @db.VarChar(64)
+  tokenPrefix    String    @db.VarChar(16)
+  name           String    @db.VarChar(100)
+  description    String?
+  scopes         String
+  ipRestrictions String?
+  branchId       Int?
+  resellerId     Int?
+  createdById    Int
   ispId          Int
-  conversationId Int
-  messageId      Int?
-  entityType     String   @db.VarChar(80)
-  entityId       String   @db.VarChar(160)
-  displayLabel   String?  @db.VarChar(255)
-  source         String   @default("USER") @db.VarChar(40)
-  isActive       Boolean  @default(true)
-  metadata       Json?
-  createdAt      DateTime @default(now())
+  lastUsedAt     DateTime?
+  expiresAt      DateTime?
+  isRevoked      Boolean   @default(false)
+  createdAt      DateTime  @default(now())
   updatedAt      DateTime @updatedAt
+  ISP            ISP       @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "api_token_isp_fkey")
 
-  @@index([ispId, conversationId, entityType, isActive], map: "ai_entity_refs_context_type_active_idx")
-  @@index([entityType, entityId])
-  @@map("ai_entity_references")
-}
+  @@index([ispId])
+  @@index([tokenHash])
 
-model AiConversationCorrection {
-  id                 Int      @id @default(autoincrement())
-  ispId              Int
-  conversationId     Int
-  userMessageId      Int?
-  disputedMessageId  Int?
-  entityType         String?  @db.VarChar(80)
-  entityId           String?  @db.VarChar(160)
-  previousClaim      String?  @db.Text
-  correctedClaim     String?  @db.Text
-  verificationResult Json?
-  status             String   @default("RESOLVED") @db.VarChar(40)
-  createdAt          DateTime @default(now())
-
-  @@index([ispId, conversationId, createdAt])
-  @@index([entityType, entityId])
-  @@map("ai_conversation_corrections")
-}
-
-model AiAgentUsage {
-  id            Int      @id @default(autoincrement())
-  ispId         Int
-  agentId       Int
-  userId        Int
-  modelProvider String   @db.VarChar(80)
-  modelName     String   @db.VarChar(120)
-  inputTokens   Int      @default(0)
-  outputTokens  Int      @default(0)
-  totalTokens   Int      @default(0)
-  estimatedCost Float    @default(0)
-  durationMs    Int      @default(0)
-  createdAt     DateTime @default(now())
-
-  @@index([ispId, createdAt])
-  @@index([agentId, createdAt])
-  @@index([userId])
-  @@map("ai_agent_usage")
-}
-
-model AiAgentVersion {
-  id           Int       @id @default(autoincrement())
-  agentId      Int
-  version      Int
-  instructions String?   @db.Text
-  systemPrompt String?   @db.Text
-  tools        Json?
-  permissions  Json?
-  publishedBy  Int?
-  publishedAt  DateTime?
-  createdAt    DateTime  @default(now())
-
-  @@unique([agentId, version])
-  @@index([agentId])
-  @@map("ai_agent_versions")
-}
-
-// ==================== TENANT THEME STUDIO ====================
-model AppTheme {
-  id          Int      @id @default(autoincrement())
-  ispId       Int
-  name        String   @db.VarChar(160)
-  description String?  @db.Text
-  tokens      Json
-  status      String   @default("DRAFT") @db.VarChar(32)
-  version     Int      @default(1)
-  isPreset    Boolean  @default(false)
-  isDeleted   Boolean  @default(false)
-  createdBy   Int?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-
-  @@unique([ispId, name])
-  @@index([ispId, status, isDeleted])
-  @@map("app_themes")
-}
-
-model AppThemeVersion {
-  id          Int      @id @default(autoincrement())
-  themeId     Int
-  version     Int
-  tokens      Json
-  description String?  @db.Text
-  createdBy   Int?
-  createdAt   DateTime @default(now())
-
-  @@unique([themeId, version])
-  @@index([themeId, createdAt])
-  @@map("app_theme_versions")
+  @@map("api_tokens")
 }
 
 model AppThemeAssignment {
@@ -3163,349 +3531,47 @@ model AppThemeAssignment {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@index([branchId])
   @@index([ispId, scope, isActive])
   @@index([themeId])
-  @@index([branchId])
   @@index([userId])
+
   @@map("app_theme_assignments")
 }
 
-// ==================== MULTI-VENDOR DEVICE MANAGEMENT ====================
-model ManagedDevice {
-  id                         Int       @id @default(autoincrement())
-  uuid                       String    @unique @default(uuid()) @db.VarChar(36)
-  ispId                      Int
-  branchId                   Int?
-  resellerId                 Int?
-  name                       String    @db.VarChar(160)
-  slug                       String    @db.VarChar(191)
-  deviceType                 String    @db.VarChar(64)
-  vendor                     String    @db.VarChar(100)
-  model                      String?   @db.VarChar(160)
-  firmwareVersion            String?   @db.VarChar(160)
-  platform                   String?   @db.VarChar(160)
-  operatingSystem            String?   @db.VarChar(160)
-  operatingSystemVersion     String?   @db.VarChar(160)
-  serialNumber               String?   @db.VarChar(191)
-  host                       String    @db.VarChar(255)
-  endpointKey                String    @db.VarChar(64)
-  managementPort             Int
-  communicationMethod        String    @db.VarChar(24)
-  defaultCommunicationMethod String    @db.VarChar(24)
-  apiBaseUrl                 String?   @db.VarChar(500)
-  apiPort                    Int?
-  tlsEnabled                 Boolean   @default(false)
-  verifyTls                  Boolean   @default(true)
-  site                       String?   @db.VarChar(160)
-  location                   String?   @db.VarChar(255)
-  description                String?   @db.Text
-  tags                       Json?
-  status                     String    @default("offline") @db.VarChar(24)
-  statusMessage              String?   @db.VarChar(1000)
-  failureReason              String?   @db.VarChar(1000)
-  maintenanceReason          String?   @db.VarChar(1000)
-  maintenanceStartedAt       DateTime?
-  lastCheckedAt              DateTime?
-  lastSeenAt                 DateTime?
-  lastSuccessfulConnectionAt DateTime?
-  lastFailureAt              DateTime?
-  consecutiveFailureCount    Int       @default(0)
-  pollingEnabled             Boolean   @default(true)
-  pollingInterval            Int       @default(300)
-  connectionTimeout          Int       @default(15000)
-  commandTimeout             Int       @default(15000)
-  retryCount                 Int       @default(1)
-  sshProfile                 String    @default("AUTO") @db.VarChar(64)
-  legacyCompatibilityEnabled Boolean   @default(false)
-  lastConnectionError        String?   @db.VarChar(1000)
-  lastConnectionDiagnostics  Json?
-  lastConfigurationBackupId  Int?
-  enabled                    Boolean   @default(true)
-  isDeleted                  Boolean   @default(false)
-  createdBy                  Int?
-  updatedBy                  Int?
-  createdAt                  DateTime  @default(now())
-  updatedAt                  DateTime  @updatedAt
-
-  credential         ManagedDeviceCredential?
-  isp                ISP                              @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "managed_devices_ispId_fkey")
-  branch             Branch?                          @relation(fields: [branchId], references: [id], onDelete: SetNull, map: "managed_devices_branchId_fkey")
-  reseller           Reseller?                        @relation(fields: [resellerId], references: [id], onDelete: SetNull, map: "managed_devices_resellerId_fkey")
-  connections        ManagedDeviceConnection[]
-  statusHistory      ManagedDeviceStatusHistory[]
-  snapshots          ManagedDeviceSnapshot[]
-  backups            ManagedDeviceBackup[]
-  audits             ManagedDeviceAudit[]
-  commands           ManagedDeviceCommand[]
-  capabilities       ManagedDeviceCapability[]
-  configurationTasks ManagedDeviceConfigurationTask[]
-  connectionProfile  ManagedDeviceConnectionProfile?
-
-  @@unique([ispId, slug])
-  @@unique([ispId, deviceType, endpointKey])
-  @@index([ispId, deviceType, isDeleted])
-  @@index([ispId, status, enabled, pollingEnabled])
-  @@index([branchId])
-  @@index([resellerId])
-  @@map("managed_devices")
-}
-
-model ManagedDeviceConnectionProfile {
-  id                        Int           @id @default(autoincrement())
-  ispId                     Int
-  deviceId                  Int           @unique
-  mode                      String        @default("AUTO") @db.VarChar(32)
-  preferredProtocol         String        @default("AUTO") @db.VarChar(32)
-  fallbackProtocols         Json?
-  apiPort                   Int?
-  apiTlsPort                Int?
-  restBaseUrl               String?       @db.VarChar(500)
-  restPort                  Int?
-  sshPort                   Int?
-  netconfPort               Int?
-  restconfBaseUrl           String?       @db.VarChar(500)
-  gnmiEndpoint              String?       @db.VarChar(500)
-  snmpPort                  Int?
-  snmpVersion               String?       @db.VarChar(16)
-  tlsEnabled                Boolean       @default(false)
-  verifyTls                 Boolean       @default(true)
-  trustedFingerprint        String?       @db.VarChar(255)
-  legacySshEnabled          Boolean       @default(false)
-  sshAlgorithmProfile       String        @default("AUTO") @db.VarChar(64)
-  readyTimeoutMs            Int           @default(20000)
-  commandTimeoutMs          Int           @default(20000)
-  keepaliveIntervalMs       Int           @default(15000)
-  keepaliveCountMax         Int           @default(3)
-  reconnectEnabled          Boolean       @default(true)
-  maxReconnectAttempts      Int           @default(3)
-  liveMonitoringEnabled     Boolean       @default(true)
-  pollingProfile            Json?
-  lastSuccessfulProtocol    String?       @db.VarChar(32)
-  lastSuccessfulAt          DateTime?
-  lastFailureCode           String?       @db.VarChar(100)
-  lastCapabilityDetectionAt DateTime?
-  createdAt                 DateTime      @default(now())
-  updatedAt                 DateTime      @updatedAt
-  device                    ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-
-  @@index([ispId, preferredProtocol])
-  @@map("managed_device_connection_profiles")
-}
-
-model ManagedDeviceCredential {
-  id                Int           @id @default(autoincrement())
-  deviceId          Int           @unique
-  encryptedPayload  String        @db.Text
-  encryptionVersion Int           @default(1)
-  credentialKinds   Json?
-  lastRotatedAt     DateTime?
-  requiresRotation  Boolean       @default(false)
-  createdAt         DateTime      @default(now())
-  updatedAt         DateTime      @updatedAt
-  device            ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-
-  @@map("managed_device_credentials")
-}
-
-model ManagedDeviceConnection {
-  id                 Int           @id @default(autoincrement())
-  deviceId           Int
-  userId             Int?
-  method             String        @db.VarChar(24)
-  success            Boolean
-  durationMs         Int?
-  failureType        String?       @db.VarChar(64)
-  message            String?       @db.VarChar(1000)
-  requestId          String?       @db.VarChar(64)
-  profile            String?       @db.VarChar(64)
-  profilesAttempted  Json?
-  errorCode          String?       @db.VarChar(100)
-  errorCategory      String?       @db.VarChar(100)
-  algorithmDirection String?       @db.VarChar(40)
-  algorithmType      String?       @db.VarChar(40)
-  diagnostics        Json?
-  createdAt          DateTime      @default(now())
-  device             ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-
-  @@index([deviceId, createdAt])
-  @@map("managed_device_connections")
-}
-
-model ManagedDeviceStatusHistory {
-  id        Int           @id @default(autoincrement())
-  deviceId  Int
-  status    String        @db.VarChar(24)
-  message   String?       @db.VarChar(1000)
-  latencyMs Int?
-  checkedAt DateTime      @default(now())
-  device    ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-
-  @@index([deviceId, checkedAt])
-  @@map("managed_device_status_history")
-}
-
-model ManagedDeviceSnapshot {
-  id          Int           @id @default(autoincrement())
-  deviceId    Int
-  module      String        @db.VarChar(100)
-  reason      String?       @db.VarChar(255)
-  content     String        @db.Text
-  contentHash String        @db.VarChar(64)
+model AppThemeVersion {
+  id          Int      @id @default(autoincrement())
+  themeId     Int
+  version     Int
+  tokens      Json
+  description String?
   createdBy   Int?
-  createdAt   DateTime      @default(now())
-  device      ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  createdAt   DateTime @default(now())
 
-  @@index([deviceId, createdAt])
-  @@map("managed_device_snapshots")
+  @@unique([themeId, version])
+  @@index([themeId, createdAt])
+
+  @@map("app_theme_versions")
 }
 
-model ManagedDeviceBackup {
-  id          Int           @id @default(autoincrement())
-  deviceId    Int
-  name        String        @db.VarChar(191)
-  format      String        @db.VarChar(40)
-  content     String        @db.Text
-  contentHash String        @db.VarChar(64)
-  sizeBytes   Int
+model AppTheme {
+  id          Int      @id @default(autoincrement())
+  ispId       Int
+  name        String   @db.VarChar(160)
+  description String?
+  tokens      Json
+  status      String   @default("DRAFT") @db.VarChar(32)
+  version     Int      @default(1)
+  isPreset    Boolean  @default(false)
+  isDeleted   Boolean  @default(false)
   createdBy   Int?
-  restoredAt  DateTime?
-  restoredBy  Int?
-  createdAt   DateTime      @default(now())
-  device      ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 
-  @@index([deviceId, createdAt])
-  @@map("managed_device_backups")
-}
+  @@unique([ispId, name])
+  @@index([ispId, status, isDeleted])
 
-model ManagedDeviceAudit {
-  id              Int           @id @default(autoincrement())
-  ispId           Int
-  deviceId        Int
-  userId          Int?
-  action          String        @db.VarChar(100)
-  module          String?       @db.VarChar(100)
-  success         Boolean
-  requestSummary  Json?
-  responseSummary Json?
-  sourceIp        String?       @db.VarChar(64)
-  failureReason   String?       @db.VarChar(1000)
-  beforeData      Json?
-  afterData       Json?
-  createdAt       DateTime      @default(now())
-  device          ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-
-  @@index([ispId, createdAt])
-  @@index([deviceId, createdAt])
-  @@map("managed_device_audits")
-}
-
-model ManagedDeviceCommand {
-  id            Int           @id @default(autoincrement())
-  deviceId      Int
-  userId        Int?
-  module        String?       @db.VarChar(100)
-  command       String        @db.Text
-  commandType   String        @db.VarChar(24)
-  success       Boolean
-  output        String?       @db.Text
-  failureReason String?       @db.VarChar(1000)
-  durationMs    Int?
-  createdAt     DateTime      @default(now())
-  device        ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-
-  @@index([deviceId, createdAt])
-  @@map("managed_device_commands")
-}
-
-model ManagedDeviceCapability {
-  id         Int           @id @default(autoincrement())
-  deviceId   Int
-  capability String        @db.VarChar(120)
-  supported  Boolean       @default(true)
-  readOnly   Boolean       @default(false)
-  metadata   Json?
-  detectedAt DateTime      @default(now())
-  device     ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-
-  @@unique([deviceId, capability])
-  @@index([deviceId, supported])
-  @@map("managed_device_capabilities")
-}
-
-model ManagedDeviceConfigurationTask {
-  id                   Int           @id @default(autoincrement())
-  uuid                 String        @unique @default(uuid()) @db.VarChar(36)
-  ispId                Int
-  deviceId             Int
-  capabilityKey        String        @db.VarChar(160)
-  idempotencyKey       String        @db.VarChar(191)
-  requestedInput       Json?
-  encryptedInput       String?       @db.Text
-  proposedCommands     Json
-  verificationCommands Json?
-  rollbackCommands     Json?
-  riskLevel            String        @db.VarChar(24)
-  status               String        @default("DRAFT") @db.VarChar(40)
-  approvalId           Int?
-  backupId             Int?
-  requestedBy          Int?
-  approvedBy           Int?
-  result               Json?
-  verification         Json?
-  rollbackResult       Json?
-  failureReason        String?       @db.VarChar(1000)
-  createdAt            DateTime      @default(now())
-  approvedAt           DateTime?
-  executedAt           DateTime?
-  updatedAt            DateTime      @updatedAt
-  device               ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-
-  @@unique([ispId, idempotencyKey])
-  @@index([deviceId, createdAt])
-  @@index([ispId, status])
-  @@map("managed_device_configuration_tasks")
-}
-
-// ==================== UPGRADED ASTERISK MODELS ====================
-model AsteriskAiAgent {
-  id              Int      @id @default(autoincrement())
-  ispId           Int
-  extension       String
-  name            String
-  description     String?  @db.Text
-  provider        String   @default("gemini_live")
-  model           String
-  voice           String
-  languageMode    String   @default("automatic")
-  prompt          String   @db.Text
-  promptVersion   Int      @default(1)
-  audioSocketHost String   @default("127.0.0.1")
-  audioSocketPort Int
-  serviceName     String
-  enabled         Boolean  @default(true)
-  runtimeStatus   String   @default("stopped")
-  dialplanStatus  String   @default("configured")
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-
-  // Upgraded Fields from 5. AI-AGENT DATA MODEL
-  extensionNumber       String?
-  agentName             String?
-  systemPrompt          String? @db.Text
-  runtimeType           String? @default("python")
-  runtimePath           String?
-  promptFilePath        String?
-  virtualEnvPath        String?
-  systemdServiceName    String?
-  dialplanContext       String? @default("internal")
-  dialplanFile          String? @db.Text
-  autoStart             Boolean @default(true)
-  managedByProvisioning Boolean @default(true)
-
-  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_ai_agent_isp_fkey")
-
-  @@unique([ispId, extension])
-  @@map("asterisk_ai_agents")
+  @@map("app_themes")
 }
 
 model AsteriskAiAgentPromptVersion {
@@ -3513,14 +3579,53 @@ model AsteriskAiAgentPromptVersion {
   ispId     Int
   agentId   Int
   version   Int
-  prompt    String   @db.Text
+  prompt    String
   changedBy String?
   createdAt DateTime @default(now())
-
-  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_ai_agent_prompt_version_isp_fkey")
+  ISP       ISP      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_ai_agent_prompt_version_isp_fkey")
 
   @@unique([ispId, agentId, version])
+
   @@map("asterisk_ai_agent_prompt_versions")
+}
+
+model AsteriskAiAgent {
+  id                    Int      @id @default(autoincrement())
+  ispId                 Int
+  extension             String
+  name                  String
+  description           String?
+  provider              String   @default("gemini_live")
+  model                 String
+  voice                 String
+  languageMode          String   @default("automatic")
+  prompt                String
+  promptVersion         Int      @default(1)
+  audioSocketHost       String   @default("127.0.0.1")
+  audioSocketPort       Int
+  serviceName           String
+  enabled               Boolean  @default(true)
+  runtimeStatus         String   @default("stopped")
+  dialplanStatus        String   @default("configured")
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  extensionNumber       String?
+  agentName             String?
+  systemPrompt          String?
+  runtimeType           String?  @default("python")
+  runtimePath           String?
+  promptFilePath        String?
+  virtualEnvPath        String?
+  systemdServiceName    String?
+  dialplanContext       String?  @default("internal")
+  dialplanFile          String?
+  autoStart             Boolean  @default(true)
+  managedByProvisioning Boolean  @default(true)
+  ISP                   ISP      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_ai_agent_isp_fkey")
+
+  @@unique([ispId, extension])
+
+  @@map("asterisk_ai_agents")
 }
 
 model AsteriskInboundRoute {
@@ -3537,10 +3642,29 @@ model AsteriskInboundRoute {
   enabled             Boolean  @default(true)
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
-
-  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_inbound_route_isp_fkey")
+  ISP                 ISP      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_inbound_route_isp_fkey")
 
   @@map("asterisk_inbound_routes")
+}
+
+model AsteriskIvr {
+  id                 Int      @id @default(autoincrement())
+  ispId              Int
+  name               String
+  extension          String
+  greeting           String
+  timeout            Int      @default(10)
+  invalidDestination String?
+  timeoutDestination String?
+  menuMappings       Json
+  enabled            Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  ISP                ISP      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_ivr_isp_fkey")
+
+  @@unique([ispId, extension])
+
+  @@map("asterisk_ivrs")
 }
 
 model AsteriskOutboundRoute {
@@ -3556,10 +3680,64 @@ model AsteriskOutboundRoute {
   enabled        Boolean  @default(true)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
-
-  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_outbound_route_isp_fkey")
+  ISP            ISP      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_outbound_route_isp_fkey")
 
   @@map("asterisk_outbound_routes")
+}
+
+model AsteriskProvisioningConfig {
+  id                      Int       @id @default(autoincrement())
+  ispId                   Int       @unique
+  enabled                 Boolean   @default(true)
+  pbxHost                 String?   @default("10.3.2.16")
+  sipPort                 Int?      @default(5060)
+  ariEnabled              Boolean   @default(true)
+  ariHost                 String?   @default("10.3.2.16")
+  ariPort                 Int?      @default(8088)
+  ariAppName              String?   @default("kisan")
+  ariUsername             String?   @default("kashtrix-api")
+  ariPassword             String?
+  amiEnabled              Boolean   @default(true)
+  amiHost                 String?   @default("10.3.2.16")
+  amiPort                 Int?      @default(5038)
+  amiUsername             String?   @default("kashtrix-ami")
+  amiPassword             String?
+  provisioningEnabled     Boolean   @default(true)
+  provisioningMode        String    @default("local")
+  provisioningHost        String?   @default("10.3.2.16")
+  provisioningPort        Int?      @default(22)
+  provisioningUsername    String?   @default("kashtrix-api")
+  sshPrivateKey           String?
+  asteriskConfigDirectory String?   @default("/etc/asterisk")
+  asteriskCliPath         String?   @default("/usr/sbin/asterisk")
+  asteriskSystemdService  String?   @default("asterisk")
+  customDialplanFile      String?   @default("/etc/asterisk/extensions_custom.conf")
+  audioSocketBindHost     String?   @default("127.0.0.1")
+  cdrSourceType           String?   @default("internal_cache")
+  cdrConnectionSettings   String?
+  lastHealthStatus        String?
+  lastSuccessfulSync      DateTime?
+  lastError               String?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime @updatedAt
+  mode                    String    @default("local")
+  host                    String?
+  port                    Int?      @default(22)
+  username                String?
+  credentialReference     String?
+  pjsipConfigPath         String?
+  dialplanConfigPath      String?
+  managedDialplanContext  String?   @default("internal")
+  lastTestedAt            DateTime?
+  configFiles             Json?
+  sshHost                 String?
+  sshPort                 Int?      @default(22)
+  sshUsername             String?
+  sshPassword             String?
+  localConfigDir          String?
+  ISP                     ISP       @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_provisioning_config_isp_fkey")
+
+  @@map("asterisk_provisioning_configs")
 }
 
 model AsteriskQueue {
@@ -3577,11 +3755,26 @@ model AsteriskQueue {
   enabled             Boolean  @default(true)
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
-
-  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_queue_isp_fkey")
+  ISP                 ISP      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_queue_isp_fkey")
 
   @@unique([ispId, number])
+
   @@map("asterisk_queues")
+}
+
+model AsteriskRecording {
+  id        Int      @id @default(autoincrement())
+  ispId     Int
+  fileName  String
+  filePath  String
+  callId    String?
+  duration  Int?
+  fileSize  Int?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  ISP       ISP      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_recording_isp_fkey")
+
+  @@map("asterisk_recordings")
 }
 
 model AsteriskRingGroup {
@@ -3596,105 +3789,11 @@ model AsteriskRingGroup {
   enabled             Boolean  @default(true)
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
-
-  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_ring_group_isp_fkey")
+  ISP                 ISP      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_ring_group_isp_fkey")
 
   @@unique([ispId, number])
+
   @@map("asterisk_ring_groups")
-}
-
-model AsteriskIvr {
-  id                 Int      @id @default(autoincrement())
-  ispId              Int
-  name               String
-  extension          String
-  greeting           String
-  timeout            Int      @default(10)
-  invalidDestination String?
-  timeoutDestination String?
-  menuMappings       Json
-  enabled            Boolean  @default(true)
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
-
-  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_ivr_isp_fkey")
-
-  @@unique([ispId, extension])
-  @@map("asterisk_ivrs")
-}
-
-model AsteriskRecording {
-  id        Int      @id @default(autoincrement())
-  ispId     Int
-  fileName  String
-  filePath  String
-  callId    String?
-  duration  Int?
-  fileSize  Int?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-
-  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_recording_isp_fkey")
-
-  @@map("asterisk_recordings")
-}
-
-model AsteriskProvisioningConfig {
-  id                      Int       @id @default(autoincrement())
-  ispId                   Int       @unique
-  enabled                 Boolean   @default(true)
-  pbxHost                 String?   @default("10.3.2.16")
-  sipPort                 Int?      @default(5060)
-  ariEnabled              Boolean   @default(true)
-  ariHost                 String?   @default("10.3.2.16")
-  ariPort                 Int?      @default(8088)
-  ariAppName              String?   @default("kisan")
-  ariUsername             String?   @default("kashtrix-api")
-  ariPassword             String?   @db.Text
-  amiEnabled              Boolean   @default(true)
-  amiHost                 String?   @default("10.3.2.16")
-  amiPort                 Int?      @default(5038)
-  amiUsername             String?   @default("kashtrix-ami")
-  amiPassword             String?   @db.Text
-  provisioningEnabled     Boolean   @default(true)
-  provisioningMode        String    @default("local")
-  provisioningHost        String?   @default("10.3.2.16")
-  provisioningPort        Int?      @default(22)
-  provisioningUsername    String?   @default("kashtrix-api")
-  sshPrivateKey           String?   @db.Text
-  asteriskConfigDirectory String?   @default("/etc/asterisk")
-  asteriskCliPath         String?   @default("/usr/sbin/asterisk")
-  asteriskSystemdService  String?   @default("asterisk")
-  customDialplanFile      String?   @default("/etc/asterisk/extensions_custom.conf")
-  audioSocketBindHost     String?   @default("127.0.0.1")
-  cdrSourceType           String?   @default("internal_cache")
-  cdrConnectionSettings   String?   @db.Text
-  lastHealthStatus        String?   @db.Text
-  lastSuccessfulSync      DateTime?
-  lastError               String?   @db.Text
-  createdAt               DateTime  @default(now())
-  updatedAt               DateTime  @updatedAt
-
-  // Compatibility fields
-  mode                   String    @default("local")
-  host                   String?
-  port                   Int?      @default(22)
-  username               String?
-  credentialReference    String?
-  pjsipConfigPath        String?
-  dialplanConfigPath     String?
-  managedDialplanContext String?   @default("internal")
-  lastTestedAt           DateTime?
-  configFiles            Json?
-  sshHost                String?
-  sshPort                Int?      @default(22)
-  sshUsername            String?
-  sshPassword            String?
-  localConfigDir         String?
-
-  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "asterisk_provisioning_config_isp_fkey")
-
-  @@map("asterisk_provisioning_configs")
 }
 
 model AsteriskToolAssignment {
@@ -3710,44 +3809,742 @@ model AsteriskToolAssignment {
   updatedAt            DateTime @updatedAt
 
   @@unique([ispId, agentId, toolName])
+
   @@map("asterisk_tool_assignments")
 }
 
-// ==================== WALLET TRANSACTIONS ====================
+model BillingAccount {
+  id                                                                       Int                         @id @default(autoincrement())
+  name                                                                     String                      @db.VarChar(100)
+  type                                                                     String                      @db.VarChar(50)
+  accountNo                                                                String?                     @db.VarChar(100)
+  openingBalance                                                           Decimal                     @default(0) @db.Decimal(18, 2)
+  balance                                                                  Decimal                     @default(0) @db.Decimal(18, 2)
+  allowNegative                                                            Boolean                     @default(false)
+  notes                                                                    String?
+  createdById                                                              Int?
+  updatedById                                                              Int?
+  isActive                                                                 Boolean                     @default(true)
+  ispId                                                                    Int
+  branchId                                                                 Int?
+  createdAt                                                                DateTime                    @default(now())
+  updatedAt                                                                DateTime @updatedAt
+  account_transfers_account_transfers_fromAccountIdTobilling_accounts_acct AccountTransfer[]         @relation("account_transfers_fromAccountIdTobilling_accounts_acct")
+  account_transfers_account_transfers_toAccountIdTobilling_accounts_acct   AccountTransfer[]         @relation("account_transfers_toAccountIdTobilling_accounts_acct")
+  AccountingLedgerEntry                                                AccountingLedgerEntry[]
+  Expense                                                                 Expense[]
+  Purchase                                                                Purchase[]
+  Sale                                                                    Sale[]
 
-model WalletTransaction {
-  id                Int                @id @default(autoincrement())
-  walletId          Int
-  wallet            Wallet             @relation(fields: [walletId], references: [id], onDelete: Restrict, map: "wallet_txn_wallet_fkey")
-  type              String             @db.VarChar(20) // CREDIT, DEBIT
-  amount            Decimal            @db.Decimal(18, 2)
-  balanceAfter      Decimal            @db.Decimal(18, 2)
-  description       String?            @db.Text
-  reference         String?            @db.VarChar(191) // orderId, rechargeId, etc.
-  createdById       Int?
-  relatedCustomerId Int?
-  relatedInvoiceId  String?            @db.VarChar(191)
-  idempotencyKey    String?            @db.VarChar(191)
-  reversalOfId      Int?               @unique
-  reversalOf        WalletTransaction? @relation("WalletTransactionReversal", fields: [reversalOfId], references: [id], map: "wallet_txn_reversal_fkey")
-  reversedBy        WalletTransaction? @relation("WalletTransactionReversal")
-  metadata          Json?
-  resellerId        Int?
-  reseller          Reseller?          @relation(fields: [resellerId], references: [id], map: "wallet_txn_reseller_fkey")
-  createdAt         DateTime           @default(now())
+  @@index([ispId])
 
-  @@unique([walletId, idempotencyKey])
-  @@index([walletId])
-  @@index([resellerId])
-  @@index([createdAt])
-  @@map("wallet_transactions")
+  @@map("billing_accounts_acct")
 }
 
-// ==================== GPS LOCATION TRACKING ====================
+model CalendarDateValue {
+  id             Int      @id @default(autoincrement())
+  ispId          Int
+  branchId       Int?
+  entityType     String   @db.VarChar(50)
+  entityId       String   @db.VarChar(50)
+  fieldName      String   @db.VarChar(50)
+  adDate         DateTime
+  bsDate         String   @db.VarChar(32)
+  sourceCalendar String   @default("AD") @db.VarChar(8)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([ispId, entityType, entityId, fieldName])
+  @@index([ispId, adDate])
+
+  @@map("calendar_date_values")
+}
+
+model DeliveryChallanItem {
+  id                Int               @id @default(autoincrement())
+  challanId         Int
+  inventoryItemId   Int?
+  itemType          String
+  itemName          String
+  model             String?
+  serialNumber      String?
+  macAddress        String?
+  qty               Int               @default(1)
+  unitPrice         Float             @default(0.0)
+  totalPrice        Float             @default(0.0)
+  condition         String            @default("Good")
+  remarks           String?
+  DeliveryChallan DeliveryChallan @relation(fields: [challanId], references: [id], onDelete: Cascade)
+
+  @@index([challanId])
+  @@index([inventoryItemId])
+
+  @@map("delivery_challan_items")
+}
+
+model DeliveryChallan {
+  id                                                       Int                      @id @default(autoincrement())
+  challanNumber                                            String                   @unique
+  proformaNumber                                           String?
+  ispId                                                    Int
+  branchId                                                 Int?
+  requisitionId                                            Int?
+  fromWarehouseId                                          Int
+  toWarehouseId                                            Int?
+  issuedToUserId                                           Int?
+  issuedToCustomerId                                       Int?
+  issuedByUserId                                           Int
+  deliveryMethod                                           String                   @default("HAND_DELIVERY")
+  vehicleNumber                                            String?
+  driverName                                               String?
+  driverPhone                                              String?
+  status                                                   String                   @default("ISSUED")
+  totalItems                                               Int                      @default(0)
+  totalAmount                                              Float                    @default(0.0)
+  notes                                                    String?
+  receivedBySignature                                      String?
+  deliveredAt                                              DateTime?
+  createdAt                                                DateTime                 @default(now())
+  updatedAt                                                DateTime @updatedAt
+  items           DeliveryChallanItem[]
+  fromWarehouse Warehouse               @relation("delivery_challans_fromWarehouseIdTowarehouses", fields: [fromWarehouseId], references: [id])
+  StockRequisition                                       StockRequisition?      @relation(fields: [requisitionId], references: [id])
+  targetWarehouse   Warehouse?              @relation("delivery_challans_toWarehouseIdTowarehouses", fields: [toWarehouseId], references: [id])
+  StockReconciliation                                    StockReconciliation[]
+
+  @@index([branchId])
+  @@index([fromWarehouseId])
+  @@index([ispId])
+  @@index([issuedToUserId])
+  @@index([status])
+
+  @@map("delivery_challans")
+}
+
+model ExpenseItem {
+  id               Int               @id @default(autoincrement())
+  expenseId        Int
+  itemId           Int?
+  description      String?           @db.VarChar(255)
+  quantity         Decimal           @default(1) @db.Decimal(18, 4)
+  unitPrice        Decimal           @default(0) @db.Decimal(18, 2)
+  total            Decimal           @default(0) @db.Decimal(18, 2)
+  Expense         Expense          @relation(fields: [expenseId], references: [id], onDelete: Cascade, map: "expense_item_expense_fkey")
+  AccountingItem AccountingItem? @relation(fields: [itemId], references: [id], map: "expense_item_item_fkey")
+
+  @@index([expenseId])
+
+  @@map("expense_items")
+}
+
+model Expense {
+  id                    Int                    @id @default(autoincrement())
+  categoryId            Int?
+  billingAccountId      Int?
+  vendorId              Int?
+  description           String?
+  amount                Decimal                @default(0) @db.Decimal(18, 2)
+  taxAmount             Decimal                @default(0) @db.Decimal(18, 2)
+  totalAmount           Decimal                @default(0) @db.Decimal(18, 2)
+  expenseDate           DateTime               @default(now())
+  ispId                 Int
+  branchId              Int?
+  createdById           Int?
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime @updatedAt
+  items                 ExpenseItem[]
+  BillingAccount BillingAccount? @relation(fields: [billingAccountId], references: [id], map: "expense_billing_fkey")
+  AccountingCategory AccountingCategory? @relation(fields: [categoryId], references: [id], map: "expense_category_fkey")
+
+  @@index([categoryId])
+  @@index([expenseDate])
+  @@index([ispId])
+
+  @@map("expenses")
+}
+
+model ManagedDeviceAudit {
+  id              Int             @id @default(autoincrement())
+  ispId           Int
+  deviceId        Int
+  userId          Int?
+  action          String          @db.VarChar(100)
+  module          String?         @db.VarChar(100)
+  success         Boolean
+  requestSummary  Json?
+  responseSummary Json?
+  sourceIp        String?         @db.VarChar(64)
+  failureReason   String?         @db.VarChar(1000)
+  beforeData      Json?
+  afterData       Json?
+  createdAt       DateTime        @default(now())
+  ManagedDevice ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, createdAt])
+  @@index([ispId, createdAt])
+
+  @@map("managed_device_audits")
+}
+
+model ManagedDeviceBackup {
+  id              Int             @id @default(autoincrement())
+  deviceId        Int
+  name            String          @db.VarChar(191)
+  format          String          @db.VarChar(40)
+  content         String
+  contentHash     String          @db.VarChar(64)
+  sizeBytes       Int
+  createdBy       Int?
+  restoredAt      DateTime?
+  restoredBy      Int?
+  createdAt       DateTime        @default(now())
+  ManagedDevice ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, createdAt])
+
+  @@map("managed_device_backups")
+}
+
+model ManagedDeviceCapability {
+  id              Int             @id @default(autoincrement())
+  deviceId        Int
+  capability      String          @db.VarChar(120)
+  supported       Boolean         @default(true)
+  readOnly        Boolean         @default(false)
+  metadata        Json?
+  detectedAt      DateTime        @default(now())
+  ManagedDevice ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceId, capability])
+  @@index([deviceId, supported])
+
+  @@map("managed_device_capabilities")
+}
+
+model ManagedDeviceCommand {
+  id              Int             @id @default(autoincrement())
+  deviceId        Int
+  userId          Int?
+  module          String?         @db.VarChar(100)
+  command         String
+  commandType     String          @db.VarChar(24)
+  success         Boolean
+  output          String?
+  failureReason   String?         @db.VarChar(1000)
+  durationMs      Int?
+  createdAt       DateTime        @default(now())
+  ManagedDevice ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, createdAt])
+
+  @@map("managed_device_commands")
+}
+
+model ManagedDeviceConfigurationTask {
+  id                   Int             @id @default(autoincrement())
+  uuid                 String          @unique @db.VarChar(36)
+  ispId                Int
+  deviceId             Int
+  capabilityKey        String          @db.VarChar(160)
+  idempotencyKey       String          @db.VarChar(191)
+  requestedInput       Json?
+  encryptedInput       String?
+  proposedCommands     Json
+  verificationCommands Json?
+  rollbackCommands     Json?
+  riskLevel            String          @db.VarChar(24)
+  status               String          @default("DRAFT") @db.VarChar(40)
+  approvalId           Int?
+  backupId             Int?
+  requestedBy          Int?
+  approvedBy           Int?
+  result               Json?
+  verification         Json?
+  rollbackResult       Json?
+  failureReason        String?         @db.VarChar(1000)
+  createdAt            DateTime        @default(now())
+  approvedAt           DateTime?
+  executedAt           DateTime?
+  updatedAt            DateTime @updatedAt
+  ManagedDevice      ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@unique([ispId, idempotencyKey])
+  @@index([deviceId, createdAt])
+  @@index([ispId, status])
+
+  @@map("managed_device_configuration_tasks")
+}
+
+model ManagedDeviceConnectionProfile {
+  id                        Int             @id @default(autoincrement())
+  ispId                     Int
+  deviceId                  Int             @unique
+  mode                      String          @default("AUTO") @db.VarChar(32)
+  preferredProtocol         String          @default("AUTO") @db.VarChar(32)
+  fallbackProtocols         Json?
+  apiPort                   Int?
+  apiTlsPort                Int?
+  restBaseUrl               String?         @db.VarChar(500)
+  restPort                  Int?
+  sshPort                   Int?
+  netconfPort               Int?
+  restconfBaseUrl           String?         @db.VarChar(500)
+  gnmiEndpoint              String?         @db.VarChar(500)
+  snmpPort                  Int?
+  snmpVersion               String?         @db.VarChar(16)
+  tlsEnabled                Boolean         @default(false)
+  verifyTls                 Boolean         @default(true)
+  trustedFingerprint        String?         @db.VarChar(255)
+  legacySshEnabled          Boolean         @default(false)
+  sshAlgorithmProfile       String          @default("AUTO") @db.VarChar(64)
+  readyTimeoutMs            Int             @default(20000)
+  commandTimeoutMs          Int             @default(20000)
+  keepaliveIntervalMs       Int             @default(15000)
+  keepaliveCountMax         Int             @default(3)
+  reconnectEnabled          Boolean         @default(true)
+  maxReconnectAttempts      Int             @default(3)
+  liveMonitoringEnabled     Boolean         @default(true)
+  pollingProfile            Json?
+  lastSuccessfulProtocol    String?         @db.VarChar(32)
+  lastSuccessfulAt          DateTime?
+  lastFailureCode           String?         @db.VarChar(100)
+  lastCapabilityDetectionAt DateTime?
+  createdAt                 DateTime        @default(now())
+  updatedAt                 DateTime @updatedAt
+  ManagedDevice           ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([ispId, preferredProtocol])
+
+  @@map("managed_device_connection_profiles")
+}
+
+model ManagedDeviceConnection {
+  id                 Int             @id @default(autoincrement())
+  deviceId           Int
+  userId             Int?
+  method             String          @db.VarChar(24)
+  success            Boolean
+  durationMs         Int?
+  failureType        String?         @db.VarChar(64)
+  message            String?         @db.VarChar(1000)
+  requestId          String?         @db.VarChar(64)
+  profile            String?         @db.VarChar(64)
+  profilesAttempted  Json?
+  errorCode          String?         @db.VarChar(100)
+  errorCategory      String?         @db.VarChar(100)
+  algorithmDirection String?         @db.VarChar(40)
+  algorithmType      String?         @db.VarChar(40)
+  diagnostics        Json?
+  createdAt          DateTime        @default(now())
+  ManagedDevice    ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, createdAt])
+
+  @@map("managed_device_connections")
+}
+
+model ManagedDeviceCredential {
+  id                Int             @id @default(autoincrement())
+  deviceId          Int             @unique
+  encryptedPayload  String
+  encryptionVersion Int             @default(1)
+  credentialKinds   Json?
+  lastRotatedAt     DateTime?
+  requiresRotation  Boolean         @default(false)
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime @updatedAt
+  ManagedDevice   ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@map("managed_device_credentials")
+}
+
+model ManagedDeviceSnapshot {
+  id              Int             @id @default(autoincrement())
+  deviceId        Int
+  module          String          @db.VarChar(100)
+  reason          String?         @db.VarChar(255)
+  content         String
+  contentHash     String          @db.VarChar(64)
+  createdBy       Int?
+  createdAt       DateTime        @default(now())
+  ManagedDevice ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, createdAt])
+
+  @@map("managed_device_snapshots")
+}
+
+model ManagedDeviceStatusHistory {
+  id              Int             @id @default(autoincrement())
+  deviceId        Int
+  status          String          @db.VarChar(24)
+  message         String?         @db.VarChar(1000)
+  latencyMs       Int?
+  checkedAt       DateTime        @default(now())
+  ManagedDevice ManagedDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, checkedAt])
+
+  @@map("managed_device_status_history")
+}
+
+model ManagedDevice {
+  id                                 Int                                  @id @default(autoincrement())
+  uuid                               String                               @unique @db.VarChar(36)
+  ispId                              Int
+  branchId                           Int?
+  resellerId                         Int?
+  name                               String                               @db.VarChar(160)
+  slug                               String                               @db.VarChar(191)
+  deviceType                         String                               @db.VarChar(64)
+  vendor                             String                               @db.VarChar(100)
+  model                              String?                              @db.VarChar(160)
+  firmwareVersion                    String?                              @db.VarChar(160)
+  platform                           String?                              @db.VarChar(160)
+  operatingSystem                    String?                              @db.VarChar(160)
+  operatingSystemVersion             String?                              @db.VarChar(160)
+  serialNumber                       String?                              @db.VarChar(191)
+  host                               String                               @db.VarChar(255)
+  endpointKey                        String                               @db.VarChar(64)
+  managementPort                     Int
+  communicationMethod                String                               @db.VarChar(24)
+  defaultCommunicationMethod         String                               @db.VarChar(24)
+  apiBaseUrl                         String?                              @db.VarChar(500)
+  apiPort                            Int?
+  tlsEnabled                         Boolean                              @default(false)
+  verifyTls                          Boolean                              @default(true)
+  site                               String?                              @db.VarChar(160)
+  location                           String?                              @db.VarChar(255)
+  description                        String?
+  tags                               Json?
+  status                             String                               @default("offline") @db.VarChar(24)
+  statusMessage                      String?                              @db.VarChar(1000)
+  failureReason                      String?                              @db.VarChar(1000)
+  maintenanceReason                  String?                              @db.VarChar(1000)
+  maintenanceStartedAt               DateTime?
+  lastCheckedAt                      DateTime?
+  lastSeenAt                         DateTime?
+  lastSuccessfulConnectionAt         DateTime?
+  lastFailureAt                      DateTime?
+  consecutiveFailureCount            Int                                  @default(0)
+  pollingEnabled                     Boolean                              @default(true)
+  pollingInterval                    Int                                  @default(300)
+  connectionTimeout                  Int                                  @default(15000)
+  commandTimeout                     Int                                  @default(15000)
+  retryCount                         Int                                  @default(1)
+  sshProfile                         String                               @default("AUTO") @db.VarChar(64)
+  legacyCompatibilityEnabled         Boolean                              @default(false)
+  lastConnectionError                String?                              @db.VarChar(1000)
+  lastConnectionDiagnostics          Json?
+  lastConfigurationBackupId          Int?
+  enabled                            Boolean                              @default(true)
+  isDeleted                          Boolean                              @default(false)
+  createdBy                          Int?
+  updatedBy                          Int?
+  createdAt                          DateTime                             @default(now())
+  updatedAt                          DateTime @updatedAt
+  ManagedDeviceAudit              ManagedDeviceAudit[]
+  ManagedDeviceBackup             ManagedDeviceBackup[]
+  capabilities                       ManagedDeviceCapability[]
+  ManagedDeviceCommand            ManagedDeviceCommand[]
+  ManagedDeviceConfigurationTask ManagedDeviceConfigurationTask[]
+  connectionProfile                  ManagedDeviceConnectionProfile?
+  ManagedDeviceConnection         ManagedDeviceConnection[]
+  credential                         ManagedDeviceCredential?
+  ManagedDeviceSnapshot           ManagedDeviceSnapshot[]
+  ManagedDeviceStatusHistory      ManagedDeviceStatusHistory[]
+  branches                           Branch?                              @relation(fields: [branchId], references: [id])
+  ISP                                ISP                                  @relation(fields: [ispId], references: [id], onDelete: Cascade)
+  Reseller                          Reseller?                           @relation(fields: [resellerId], references: [id])
+
+  @@unique([ispId, deviceType, endpointKey])
+  @@unique([ispId, slug])
+  @@index([branchId])
+  @@index([ispId, deviceType, isDeleted])
+  @@index([ispId, status, enabled, pollingEnabled])
+  @@index([resellerId])
+
+  @@map("managed_devices")
+}
+
+model PackagePlanReseller {
+  id            Int      @id @default(autoincrement())
+  packagePlanId Int
+  resellerId    Int
+  createdAt     DateTime @default(now())
+
+  @@unique([packagePlanId, resellerId])
+  @@index([packagePlanId])
+  @@index([resellerId])
+
+  @@map("package_plan_resellers")
+}
+
+model PurchaseItem {
+  id               Int               @id @default(autoincrement())
+  purchaseId       Int
+  itemId           Int?
+  description      String?           @db.VarChar(255)
+  quantity         Decimal           @default(1) @db.Decimal(18, 4)
+  unitPrice        Decimal           @default(0) @db.Decimal(18, 2)
+  total            Decimal           @default(0) @db.Decimal(18, 2)
+  AccountingItem AccountingItem? @relation(fields: [itemId], references: [id], map: "purchase_item_item_fkey")
+  Purchase        Purchase         @relation(fields: [purchaseId], references: [id], onDelete: Cascade, map: "purchase_item_purchase_fkey")
+
+  @@index([purchaseId])
+
+  @@map("purchase_items")
+}
+
+model Purchase {
+  id                    Int                    @id @default(autoincrement())
+  vendorId              Int?
+  vendorName            String?                @db.VarChar(100)
+  categoryId            Int?
+  billingAccountId      Int?
+  subtotal              Decimal                @default(0) @db.Decimal(18, 2)
+  taxAmount             Decimal                @default(0) @db.Decimal(18, 2)
+  totalAmount           Decimal                @default(0) @db.Decimal(18, 2)
+  paidAmount            Decimal                @default(0) @db.Decimal(18, 2)
+  dueAmount             Decimal                @default(0) @db.Decimal(18, 2)
+  status                String                 @default("PENDING") @db.VarChar(20)
+  notes                 String?
+  purchaseDate          DateTime               @default(now())
+  ispId                 Int
+  branchId              Int?
+  createdById           Int?
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime @updatedAt
+  items                 PurchaseItem[]
+  BillingAccount BillingAccount? @relation(fields: [billingAccountId], references: [id], map: "purchase_billing_fkey")
+  AccountingCategory AccountingCategory? @relation(fields: [categoryId], references: [id], map: "purchase_category_fkey")
+
+  @@index([ispId])
+  @@index([purchaseDate])
+  @@index([vendorId])
+
+  @@map("purchases")
+}
+
+model RequestLog {
+  id         Int      @id @default(autoincrement())
+  requestId  String   @unique @db.VarChar(64)
+  ispId      Int?
+  userId     Int?
+  method     String   @db.VarChar(12)
+  path       String   @db.VarChar(1000)
+  service    String   @db.VarChar(100)
+  statusCode Int
+  durationMs Int
+  ipAddress  String?  @db.VarChar(64)
+  userAgent  String?
+  success    Boolean
+  createdAt  DateTime @default(now())
+
+  @@index([ispId, createdAt])
+  @@index([service, createdAt])
+  @@index([statusCode, createdAt])
+  @@index([userId, createdAt])
+
+  @@map("request_logs")
+}
+
+model Reseller {
+  id                  Int                 @id @default(autoincrement())
+  name                String              @db.VarChar(100)
+  code                String              @unique @db.VarChar(100)
+  email               String?             @db.VarChar(191)
+  phoneNumber         String?             @db.VarChar(50)
+  address             String?             @db.VarChar(255)
+  city                String?             @db.VarChar(100)
+  state               String?             @db.VarChar(100)
+  zipCode             String?             @db.VarChar(30)
+  country             String?             @db.VarChar(100)
+  website             String?             @db.VarChar(191)
+  legalName           String?             @db.VarChar(191)
+  registrationNo      String?             @db.VarChar(100)
+  panNo               String?             @db.VarChar(100)
+  notes               String?
+  contactPerson       String?             @db.VarChar(100)
+  logoUrl             String?             @db.VarChar(255)
+  isActive            Boolean             @default(true)
+  isDeleted           Boolean             @default(false)
+  commissionType      String?             @default("PERCENTAGE") @db.VarChar(20)
+  commissionValue     Float?              @default(0)
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime @updatedAt
+  ispId               Int
+  customers           Customer[]
+  OLT                 OLT[]
+  User                User[]
+  lead                Lead[]
+  ManagedDevice     ManagedDevice[]
+  ISP                 ISP                 @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "reseller_isp_fkey")
+  wallet_transactions WalletTransaction[]
+  wallet              Wallet?
+
+  @@index([ispId])
+
+  @@map("resellers")
+}
+
+model SaleItem {
+  id               Int               @id @default(autoincrement())
+  saleId           Int
+  itemId           Int?
+  description      String?           @db.VarChar(255)
+  quantity         Decimal           @default(1) @db.Decimal(18, 4)
+  unitPrice        Decimal           @default(0) @db.Decimal(18, 2)
+  discount         Decimal           @default(0) @db.Decimal(18, 2)
+  tax              Decimal           @default(0) @db.Decimal(18, 2)
+  total            Decimal           @default(0) @db.Decimal(18, 2)
+  AccountingItem AccountingItem? @relation(fields: [itemId], references: [id], map: "sale_item_item_fkey")
+  Sale            Sale             @relation(fields: [saleId], references: [id], onDelete: Cascade, map: "sale_item_sale_fkey")
+
+  @@index([saleId])
+
+  @@map("sale_items")
+}
+
+model Sale {
+  id                    Int                    @id @default(autoincrement())
+  invoiceNumber         String?                @db.VarChar(100)
+  customerId            Int?
+  customerName          String?                @db.VarChar(100)
+  categoryId            Int?
+  billingAccountId      Int?
+  subtotal              Decimal                @default(0) @db.Decimal(18, 2)
+  discountAmount        Decimal                @default(0) @db.Decimal(18, 2)
+  discountPercent       Decimal?               @db.Decimal(7, 4)
+  taxAmount             Decimal                @default(0) @db.Decimal(18, 2)
+  taxPercent            Decimal?               @db.Decimal(7, 4)
+  totalAmount           Decimal                @default(0) @db.Decimal(18, 2)
+  paidAmount            Decimal                @default(0) @db.Decimal(18, 2)
+  dueAmount             Decimal                @default(0) @db.Decimal(18, 2)
+  status                String                 @default("PENDING") @db.VarChar(20)
+  notes                 String?
+  saleDate              DateTime               @default(now())
+  dueDate               DateTime?
+  ispId                 Int
+  branchId              Int?
+  createdById           Int?
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime @updatedAt
+  items                 SaleItem[]
+  BillingAccount BillingAccount? @relation(fields: [billingAccountId], references: [id], map: "sale_billing_fkey")
+  AccountingCategory AccountingCategory? @relation(fields: [categoryId], references: [id], map: "sale_category_fkey")
+
+  @@index([customerId])
+  @@index([ispId])
+  @@index([saleDate])
+  @@index([status])
+
+  @@map("sales")
+}
+
+model StockReconciliationItem {
+  id                    Int                   @id @default(autoincrement())
+  reconciliationId      Int
+  inventoryItemId       Int?
+  itemType              String
+  itemName              String?
+  serialNumber          String?
+  expectedQty           Int                   @default(0)
+  actualQty             Int                   @default(0)
+  variance              Int                   @default(0)
+  condition             String                @default("Good")
+  returnReason          String?
+  actionTaken           String?
+  StockReconciliation StockReconciliation @relation(fields: [reconciliationId], references: [id], onDelete: Cascade)
+
+  @@index([reconciliationId])
+
+  @@map("stock_reconciliation_items")
+}
+
+model StockReconciliation {
+  id                         Int                          @id @default(autoincrement())
+  reconciliationNumber       String                       @unique
+  ispId                      Int
+  branchId                   Int?
+  warehouseId                Int
+  challanId                  Int?
+  type                       String                       @default("RETURN_FROM_FIELD")
+  conductedById              Int
+  status                     String                       @default("COMPLETED")
+  notes                      String?
+  discrepancyCount           Int                          @default(0)
+  createdAt                  DateTime                     @default(now())
+  updatedAt                  DateTime @updatedAt
+  items         StockReconciliationItem[]
+  challan       DeliveryChallan?           @relation(fields: [challanId], references: [id])
+  warehouse     Warehouse                   @relation(fields: [warehouseId], references: [id])
+
+  @@index([ispId])
+  @@index([status])
+  @@index([warehouseId])
+
+  @@map("stock_reconciliations")
+}
+
+model StockRequisitionItem {
+  id                 Int                @id @default(autoincrement())
+  requisitionId      Int
+  itemType           String
+  model              String?
+  requestedQty       Int                @default(1)
+  approvedQty        Int                @default(1)
+  dispatchedQty      Int                @default(0)
+  allocatedSerials   String?
+  unitPrice          Float?             @default(0.0)
+  notes              String?
+  StockRequisition StockRequisition @relation(fields: [requisitionId], references: [id], onDelete: Cascade)
+
+  @@index([requisitionId])
+
+  @@map("stock_requisition_items")
+}
+
+model StockRequisition {
+  id                                                               Int                       @id @default(autoincrement())
+  requisitionNumber                                                String                    @unique
+  ispId                                                            Int
+  branchId                                                         Int?
+  requestedById                                                    Int
+  targetWarehouseId                                                Int?
+  destinationWarehouseId                                           Int?
+  purpose                                                          String
+  priority                                                         String                    @default("NORMAL")
+  status                                                           String                    @default("PENDING")
+  ticketId                                                         Int?
+  customerId                                                       Int?
+  notes                                                            String?
+  approvalNotes                                                    String?
+  approvedById                                                     Int?
+  approvedAt                                                       DateTime?
+  rejectedById                                                     Int?
+  rejectedAt                                                       DateTime?
+  dispatchedById                                                   Int?
+  dispatchedAt                                                     DateTime?
+  receivedAt                                                       DateTime?
+  createdAt                                                        DateTime                  @default(now())
+  updatedAt                                                        DateTime @updatedAt
+  challans                                                         DeliveryChallan[]
+  items                StockRequisitionItem[]
+  destinationWarehouse Warehouse?               @relation("stock_requisitions_destinationWarehouseIdTowarehouses", fields: [destinationWarehouseId], references: [id])
+  targetWarehouse      Warehouse?               @relation("stock_requisitions_targetWarehouseIdTowarehouses", fields: [targetWarehouseId], references: [id])
+
+  @@index([branchId])
+  @@index([ispId])
+  @@index([requestedById])
+  @@index([status])
+
+  @@map("stock_requisitions")
+}
+
 model UserGPSLocation {
   id               Int       @id @default(autoincrement())
   userId           Int
-  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade, map: "gps_user_fkey")
   latitude         Float
   longitude        Float
   accuracy         Float?
@@ -3759,372 +4556,155 @@ model UserGPSLocation {
   receivedAt       DateTime  @default(now())
   permissionStatus String    @default("GRANTED") @db.VarChar(32)
   timestamp        DateTime  @default(now())
+  User             User      @relation(fields: [userId], references: [id], onDelete: Cascade, map: "gps_user_fkey")
 
-  @@index([userId, timestamp])
   @@index([userId])
+  @@index([userId, timestamp])
+
   @@map("user_gps_locations")
 }
 
-// ==================== ACCOUNTING MANAGEMENT ====================
-model BillingAccount {
-  id             Int      @id @default(autoincrement())
-  name           String   @db.VarChar(100)
-  type           String   @db.VarChar(50) // CASH, BANK, DIGITAL_WALLET
-  accountNo      String?  @db.VarChar(100)
-  openingBalance Decimal  @default(0) @db.Decimal(18, 2)
-  balance        Decimal  @default(0) @db.Decimal(18, 2)
-  allowNegative  Boolean  @default(false)
-  notes          String?  @db.Text
-  createdById    Int?
-  updatedById    Int?
-  isActive       Boolean  @default(true)
-  ispId          Int
-  branchId       Int?
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-
-  salesReceivedIn   Sale[]                  @relation("SaleBillingAccount")
-  purchasesPaidFrom Purchase[]              @relation("PurchaseBillingAccount")
-  expensesPaidFrom  Expense[]               @relation("ExpenseBillingAccount")
-  transfersFrom     AccountTransfer[]       @relation("TransferFrom")
-  transfersTo       AccountTransfer[]       @relation("TransferTo")
-  ledgerEntries     AccountingLedgerEntry[]
+model Wallet {
+  id                  Int                 @id @default(autoincrement())
+  balance             Decimal             @default(0) @db.Decimal(18, 2)
+  reservedBalance     Decimal             @default(0) @db.Decimal(18, 2)
+  lowBalanceThreshold Decimal             @default(0) @db.Decimal(18, 2)
+  ispId               Int
+  branchId            Int?                @unique
+  resellerId          Int?                @unique
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime @updatedAt
+  wallet_transactions WalletTransaction[]
+  branches            Branch?             @relation(fields: [branchId], references: [id], map: "wallet_branch_fkey")
+  Reseller           Reseller?          @relation(fields: [resellerId], references: [id], map: "wallet_reseller_fkey")
 
   @@index([ispId])
-  @@map("billing_accounts_acct")
+
+  @@map("wallets")
 }
 
-model AccountingCategory {
-  id          Int      @id @default(autoincrement())
-  name        String   @db.VarChar(100)
-  type        String   @db.VarChar(20) // SALE, PURCHASE, EXPENSE
-  description String?  @db.Text
-  ispId       Int
-  isActive    Boolean  @default(true)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+model Warehouse {
+  id                                                                       Int                     @id @default(autoincrement())
+  ispId                                                                    Int
+  branchId                                                                 Int?
+  name                                                                     String
+  code                                                                     String?                 @unique
+  type                                                                     String                  @default("CENTRAL")
+  address                                                                  String?
+  contactPerson                                                            String?
+  contactPhone                                                             String?
+  isPrimary                                                                Boolean                 @default(false)
+  isActive                                                                 Boolean                 @default(true)
+  managerId                                                                Int?
+  createdAt                                                                DateTime                @default(now())
+  updatedAt                                                                DateTime @updatedAt
+  dispatchedChallans  DeliveryChallan[]     @relation("delivery_challans_fromWarehouseIdTowarehouses")
+  delivery_challans_delivery_challans_toWarehouseIdTowarehouses            DeliveryChallan[]     @relation("delivery_challans_toWarehouseIdTowarehouses")
+  items                                                                    InventoryItem[]
+  StockReconciliation                                                    StockReconciliation[]
+  stock_requisitions_stock_requisitions_destinationWarehouseIdTowarehouses StockRequisition[]    @relation("stock_requisitions_destinationWarehouseIdTowarehouses")
+  requisitions        StockRequisition[]    @relation("stock_requisitions_targetWarehouseIdTowarehouses")
 
-  sales     Sale[]
-  purchases Purchase[]
-  expenses  Expense[]
-
-  @@unique([ispId, name, type])
-  @@map("accounting_categories")
-}
-
-model AccountingItem {
-  id                   Int      @id @default(autoincrement())
-  name                 String   @db.VarChar(100)
-  description          String?  @db.Text
-  unitPrice            Decimal  @default(0) @db.Decimal(18, 2)
-  defaultPurchasePrice Decimal  @default(0) @db.Decimal(18, 2)
-  defaultSellingPrice  Decimal  @default(0) @db.Decimal(18, 2)
-  defaultTax           Decimal  @default(0) @db.Decimal(7, 4)
-  categoryId           Int?
-  trackInventory       Boolean  @default(false)
-  unit                 String?  @db.VarChar(50) // pcs, kg, month, etc.
-  sku                  String?  @db.VarChar(100)
-  ispId                Int
-  isActive             Boolean  @default(true)
-  createdAt            DateTime @default(now())
-  updatedAt            DateTime @updatedAt
-
-  saleItems     SaleItem[]
-  purchaseItems PurchaseItem[]
-  expenseItems  ExpenseItem[]
-
+  @@index([branchId])
   @@index([ispId])
-  @@map("accounting_items")
+
+  @@map("warehouses")
 }
 
-model Sale {
-  id               Int                 @id @default(autoincrement())
-  invoiceNumber    String?             @db.VarChar(100)
-  customerId       Int?
-  customerName     String?             @db.VarChar(100)
-  categoryId       Int?
-  category         AccountingCategory? @relation(fields: [categoryId], references: [id], map: "sale_category_fkey")
-  billingAccountId Int?
-  billingAccount   BillingAccount?     @relation("SaleBillingAccount", fields: [billingAccountId], references: [id], map: "sale_billing_fkey")
-  subtotal         Decimal             @default(0) @db.Decimal(18, 2)
-  discountAmount   Decimal             @default(0) @db.Decimal(18, 2)
-  discountPercent  Decimal?            @db.Decimal(7, 4)
-  taxAmount        Decimal             @default(0) @db.Decimal(18, 2)
-  taxPercent       Decimal?            @db.Decimal(7, 4)
-  totalAmount      Decimal             @default(0) @db.Decimal(18, 2)
-  paidAmount       Decimal             @default(0) @db.Decimal(18, 2)
-  dueAmount        Decimal             @default(0) @db.Decimal(18, 2)
-  status           String              @default("PENDING") @db.VarChar(20) // PENDING, PAID, PARTIAL, CANCELLED
-  notes            String?             @db.Text
-  saleDate         DateTime            @default(now())
-  dueDate          DateTime?
-  ispId            Int
-  branchId         Int?
-  createdById      Int?
-  createdAt        DateTime            @default(now())
-  updatedAt        DateTime            @updatedAt
+// ==================== KASHTRIX SMS GATEWAY ====================
 
-  items SaleItem[]
-
-  @@index([ispId])
-  @@index([customerId])
-  @@index([status])
-  @@index([saleDate])
-  @@map("sales")
+enum SmsGatewayMessageStatus {
+  QUEUED
+  PROCESSING
+  SENT
+  DELIVERED
+  FAILED
 }
 
-model SaleItem {
-  id          Int             @id @default(autoincrement())
-  saleId      Int
-  sale        Sale            @relation(fields: [saleId], references: [id], onDelete: Cascade, map: "sale_item_sale_fkey")
-  itemId      Int?
-  item        AccountingItem? @relation(fields: [itemId], references: [id], map: "sale_item_item_fkey")
-  description String?         @db.VarChar(255)
-  quantity    Decimal         @default(1) @db.Decimal(18, 4)
-  unitPrice   Decimal         @default(0) @db.Decimal(18, 2)
-  discount    Decimal         @default(0) @db.Decimal(18, 2)
-  tax         Decimal         @default(0) @db.Decimal(18, 2)
-  total       Decimal         @default(0) @db.Decimal(18, 2)
-
-  @@index([saleId])
-  @@map("sale_items")
-}
-
-model Purchase {
-  id               Int                 @id @default(autoincrement())
-  vendorId         Int?
-  vendorName       String?             @db.VarChar(100)
-  categoryId       Int?
-  category         AccountingCategory? @relation(fields: [categoryId], references: [id], map: "purchase_category_fkey")
-  billingAccountId Int?
-  billingAccount   BillingAccount?     @relation("PurchaseBillingAccount", fields: [billingAccountId], references: [id], map: "purchase_billing_fkey")
-  subtotal         Decimal             @default(0) @db.Decimal(18, 2)
-  taxAmount        Decimal             @default(0) @db.Decimal(18, 2)
-  totalAmount      Decimal             @default(0) @db.Decimal(18, 2)
-  paidAmount       Decimal             @default(0) @db.Decimal(18, 2)
-  dueAmount        Decimal             @default(0) @db.Decimal(18, 2)
-  status           String              @default("PENDING") @db.VarChar(20)
-  notes            String?             @db.Text
-  purchaseDate     DateTime            @default(now())
-  ispId            Int
-  branchId         Int?
-  createdById      Int?
-  createdAt        DateTime            @default(now())
-  updatedAt        DateTime            @updatedAt
-
-  items PurchaseItem[]
-
-  @@index([ispId])
-  @@index([vendorId])
-  @@index([purchaseDate])
-  @@map("purchases")
-}
-
-model PurchaseItem {
-  id          Int             @id @default(autoincrement())
-  purchaseId  Int
-  purchase    Purchase        @relation(fields: [purchaseId], references: [id], onDelete: Cascade, map: "purchase_item_purchase_fkey")
-  itemId      Int?
-  item        AccountingItem? @relation(fields: [itemId], references: [id], map: "purchase_item_item_fkey")
-  description String?         @db.VarChar(255)
-  quantity    Decimal         @default(1) @db.Decimal(18, 4)
-  unitPrice   Decimal         @default(0) @db.Decimal(18, 2)
-  total       Decimal         @default(0) @db.Decimal(18, 2)
-
-  @@index([purchaseId])
-  @@map("purchase_items")
-}
-
-model Expense {
-  id               Int                 @id @default(autoincrement())
-  categoryId       Int?
-  category         AccountingCategory? @relation(fields: [categoryId], references: [id], map: "expense_category_fkey")
-  billingAccountId Int?
-  billingAccount   BillingAccount?     @relation("ExpenseBillingAccount", fields: [billingAccountId], references: [id], map: "expense_billing_fkey")
-  vendorId         Int?
-  description      String?             @db.Text
-  amount           Decimal             @default(0) @db.Decimal(18, 2)
-  taxAmount        Decimal             @default(0) @db.Decimal(18, 2)
-  totalAmount      Decimal             @default(0) @db.Decimal(18, 2)
-  expenseDate      DateTime            @default(now())
-  ispId            Int
-  branchId         Int?
-  createdById      Int?
-  createdAt        DateTime            @default(now())
-  updatedAt        DateTime            @updatedAt
-
-  items ExpenseItem[]
-
-  @@index([ispId])
-  @@index([categoryId])
-  @@index([expenseDate])
-  @@map("expenses")
-}
-
-model ExpenseItem {
-  id          Int             @id @default(autoincrement())
-  expenseId   Int
-  expense     Expense         @relation(fields: [expenseId], references: [id], onDelete: Cascade, map: "expense_item_expense_fkey")
-  itemId      Int?
-  item        AccountingItem? @relation(fields: [itemId], references: [id], map: "expense_item_item_fkey")
-  description String?         @db.VarChar(255)
-  quantity    Decimal         @default(1) @db.Decimal(18, 4)
-  unitPrice   Decimal         @default(0) @db.Decimal(18, 2)
-  total       Decimal         @default(0) @db.Decimal(18, 2)
-
-  @@index([expenseId])
-  @@map("expense_items")
-}
-
-model AccountTransfer {
-  id            Int            @id @default(autoincrement())
-  fromAccountId Int
-  fromAccount   BillingAccount @relation("TransferFrom", fields: [fromAccountId], references: [id], map: "transfer_from_fkey")
-  toAccountId   Int
-  toAccount     BillingAccount @relation("TransferTo", fields: [toAccountId], references: [id], map: "transfer_to_fkey")
-  amount        Decimal        @db.Decimal(18, 2)
-  description   String?        @db.Text
-  reference     String         @db.VarChar(191)
-  transferDate  DateTime       @default(now())
-  ispId         Int
-  createdById   Int?
-  createdAt     DateTime       @default(now())
-
-  @@unique([ispId, reference])
-  @@index([ispId])
-  @@index([transferDate])
-  @@map("account_transfers")
-}
-
-model AccountingLedgerEntry {
-  id               Int            @id @default(autoincrement())
-  ispId            Int
-  billingAccountId Int
-  billingAccount   BillingAccount @relation(fields: [billingAccountId], references: [id], map: "ledger_billing_account_fkey")
-  direction        String         @db.VarChar(10)
-  amount           Decimal        @db.Decimal(18, 2)
-  balanceAfter     Decimal        @db.Decimal(18, 2)
-  sourceType       String         @db.VarChar(32)
-  sourceId         Int?
-  reference        String         @db.VarChar(191)
-  description      String?        @db.Text
-  createdById      Int?
-  createdAt        DateTime       @default(now())
-
-  @@unique([billingAccountId, reference, direction])
-  @@index([ispId, createdAt])
-  @@index([sourceType, sourceId])
-  @@map("accounting_ledger_entries")
-}
-
-// ==================== THIRD-PARTY API TOKENS ====================
-model ApiToken {
-  id             Int       @id @default(autoincrement())
-  tokenHash      String    @unique @db.VarChar(64)
-  tokenPrefix    String    @db.VarChar(16) // e.g. "ks_live_a1b2..." for identification
-  name           String    @db.VarChar(100)
-  description    String?   @db.Text
-  scopes         String    @db.Text // JSON or comma-separated scopes
-  ipRestrictions String?   @db.Text // Comma-separated allowed IPs
-  branchId       Int?
-  resellerId     Int?
-  createdById    Int
-  ispId          Int
-  lastUsedAt     DateTime?
-  expiresAt      DateTime?
-  isRevoked      Boolean   @default(false)
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
-
-  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "api_token_isp_fkey")
-
-  @@index([ispId])
-  @@index([tokenHash])
-  @@map("api_tokens")
-}
-
-// ==================== SYSTEM LOGS ====================
-model SystemLog {
-  id         Int      @id @default(autoincrement())
-  ispId      Int?
-  userId     Int?
-  level      String   @db.VarChar(16)
-  operation  String   @db.VarChar(120)
-  message    String   @db.Text
-  method     String?  @db.VarChar(10)
-  path       String?  @db.VarChar(500)
-  statusCode Int?
-  ip         String?  @db.VarChar(191)
-  userAgent  String?  @db.VarChar(500)
-  durationMs Int?
-  details    Json?
-  timestamp  DateTime @default(now())
-
-  @@index([ispId, timestamp])
-  @@index([level, timestamp])
-  @@index([operation, timestamp])
-  @@map("system_logs")
-}
-
-// ==================== EXTERNAL PAYMENT MODELS ====================
-model ExternalPayment {
-  id               String    @id @default(cuid())
-  ispId            Int
-  customerId       Int?
-  customerUniqueId String?   @db.VarChar(100)
-  username         String?   @db.VarChar(191)
-  requestId        String    @db.VarChar(191)
-  amount           Float
-  paymentMode      String    @default("EXTERNAL") @db.VarChar(100)
-  status           String    @default("COMPLETED") @db.VarChar(50)
-  transactionCode  String?   @db.VarChar(191)
-  packageDuration  String?   @db.VarChar(100)
-  packageDetails   Json?
-  orderId          String?   @db.VarChar(191)
-  referenceCode    String?   @db.VarChar(191)
-  createdAt        DateTime  @default(now())
-  paidAt           DateTime?
-  branchId         Int?
-  branch           Branch?   @relation(fields: [branchId], references: [id], map: "ext_payment_branch_fkey")
-  customer         Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade, map: "ext_payment_customer_fkey")
-  isp              ISP       @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "ext_payment_isp_fkey")
-
-  @@index([requestId])
-  @@index([customerUniqueId])
-  @@index([transactionCode])
-  @@index([status])
-  @@map("external_payments")
-}
-
-model ExternalPaymentConfiguration {
-  ispId              Int                    @id @unique
-  username           String                 @db.VarChar(191)
-  passwordHash       String                 @db.VarChar(191)
-  apiKey             String?                @db.VarChar(191)
-  authMethod         String                 @default("BEARER") @db.VarChar(50)
-  defaultPaymentMode String                 @default("EXTERNAL") @db.VarChar(50)
-  isActive           Boolean                @default(true)
-  createdAt          DateTime               @default(now())
-  updatedAt          DateTime               @updatedAt
-  isp                ISP                    @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "ext_pay_config_isp_fkey")
-  tokens             ExternalPaymentToken[]
-
-  @@map("external_payment_configurations")
-}
-
-model ExternalPaymentToken {
-  id        String                       @id @default(cuid())
-  token     String                       @db.Text
-  configId  Int
-  type      String                       @default("access") @db.VarChar(50)
+model SmsGatewayPairingCode {
+  id        String    @id @default(cuid())
+  ispId     Int
+  userId    Int?
+  codeHash  String    @unique
   expiresAt DateTime
-  isRevoked Boolean                      @default(false)
-  createdAt DateTime                     @default(now())
-  config    ExternalPaymentConfiguration @relation(fields: [configId], references: [ispId], onDelete: Cascade, map: "ext_pay_token_config_fkey")
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
 
-  @@index([configId])
-  @@index([expiresAt])
-  @@index([isRevoked])
-  @@map("external_payment_tokens")
+  @@index([ispId, createdAt])
+  @@map("sms_gateway_pairing_codes")
 }
 
+model SmsGatewayDevice {
+  id             String               @id @default(cuid())
+  ispId          Int
+  userId         Int?
+  name           String
+  model          String?
+  androidVersion String?
+  tokenHash      String               @unique
+  lastSeenAt     DateTime?
+  revokedAt      DateTime?
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+  sims           SmsGatewayDeviceSim[]
+  messages       SmsGatewayMessage[]
+
+  @@index([ispId, revokedAt])
+  @@map("sms_gateway_devices")
+}
+
+model SmsGatewayDeviceSim {
+  id             String           @id @default(cuid())
+  deviceId       String
+  slot           Int
+  subscriptionId Int
+  carrier        String?
+  displayName    String?
+  phoneNumber    String?
+  device         SmsGatewayDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceId, slot])
+  @@map("sms_gateway_device_sims")
+}
+
+model SmsGatewayApiKey {
+  id         String              @id @default(cuid())
+  ispId      Int
+  userId     Int?
+  name       String
+  prefix     String              @unique
+  keyHash    String
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime            @default(now())
+  messages   SmsGatewayMessage[]
+
+  @@index([ispId, revokedAt])
+  @@map("sms_gateway_api_keys")
+}
+
+model SmsGatewayMessage {
+  id             String                  @id @default(cuid())
+  ispId          Int
+  userId         Int?
+  apiKeyId       String?
+  targetDeviceId String?
+  deviceId       String?
+  to             String
+  body           String                  @db.Text
+  simSlot        Int?
+  status         SmsGatewayMessageStatus @default(QUEUED)
+  error          String?
+  attempts       Int                     @default(0)
+  leaseUntil     DateTime?
+  createdAt      DateTime                @default(now())
+  sentAt         DateTime?
+  deliveredAt    DateTime?
+  apiKey         SmsGatewayApiKey?       @relation(fields: [apiKeyId], references: [id], onDelete: SetNull)
+  device         SmsGatewayDevice?       @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+
+  @@index([ispId, createdAt])
+  @@index([status, ispId, createdAt])
+  @@index([deviceId])
+  @@map("sms_gateway_messages")
+}

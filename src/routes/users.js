@@ -8,6 +8,8 @@ const {
   createUser,
   getAllUsers,
   getUserById,
+  getUserPermissions,
+  updateUserPermissions,
   updateUser,
   deleteUser
 } = require('../controllers/users.controller');
@@ -120,6 +122,23 @@ module.exports = (prisma) => {
     handleValidationErrors, // Apply validation handler for param
     checkPermission('users_read'),
     getUserById
+  );
+
+  // Get & Update User-wise Permission Overrides
+  router.get(
+    '/:id/permissions',
+    param('id').isInt({ gt: 0 }).withMessage('User ID must be a positive integer.'),
+    handleValidationErrors,
+    checkPermission('users_read'),
+    getUserPermissions
+  );
+
+  router.put(
+    '/:id/permissions',
+    param('id').isInt({ gt: 0 }).withMessage('User ID must be a positive integer.'),
+    handleValidationErrors,
+    checkPermission('users_update'),
+    updateUserPermissions
   );
 
   // Update User

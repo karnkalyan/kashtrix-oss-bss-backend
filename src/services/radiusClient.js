@@ -2,17 +2,19 @@ const axios = require('axios');
 const { PrismaClient } = require('@prisma/client');
 const { SERVICE_CODES } = require('../lib/serviceConstants');
 const { formatRadiusExpiration } = require('../utils/radiusExpiration');
-const { normalizeExternalPayload, toCanonicalAdValue } = require('../utils/externalDatePayload');
 const prisma = new PrismaClient();
+const expirationSyncs = new Map();
 
 class RadiusClient {
   #config;
   #token = null;
   #tokenExpiry = null;
   #api;
+  #ispId;
 
   constructor(config) {
     this.#config = config;
+    this.#ispId = config.ispId;
     this.#api = axios.create({
       baseURL: config.baseUrl,
       headers: { 'Content-Type': 'application/json' },
@@ -70,12 +72,12 @@ class RadiusClient {
     console.log(`[RADIUS] Creating client for baseUrl: ${baseUrl}, username: ${username}`);
 
     return new RadiusClient({
-      ispId: Number(ispId),
       baseUrl: baseUrl,
       username: username,
       password: password,
       apiVersion: radiusService.apiVersion || 'v1',
-      config: radiusService.config || {}
+      config: radiusService.config || {},
+      ispId: ispId
     });
   }
 
@@ -207,10 +209,9 @@ class RadiusClient {
     return this.#token;
   }
 
-  async #apiRequest(method, endpoint, data = undefined, retry = true) {
+  async #apiRequest(method, endpoint, data = undefined, retry = true, requestOptions = {}) {
     try {
       const token = await this.#getToken();
-      const externalData = data === undefined ? undefined : normalizeExternalPayload(data);
 
       const config = {
         method: method.toLowerCase(),
@@ -219,45 +220,44 @@ class RadiusClient {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`
         },
-        timeout: 10000
+        timeout: Number(requestOptions?.timeout) || 10000
       };
 
-      if (['get', 'delete'].includes(method.toLowerCase())) {
-        config.params = { ...(externalData || {}), ispId: this.#config.ispId };
+      if (method.toLowerCase() === 'get') {
+        config.params = data && typeof data === 'object' ? { ...data } : {};
+        if (this.#ispId && config.params.ispid === undefined) {
+          config.params.ispid = this.#ispId;
+        }
       }
 
       if (['post', 'put', 'patch'].includes(method.toLowerCase())) {
-        config.data = { ...(externalData || {}), ispId: this.#config.ispId };
+        if (data && typeof data === 'object') {
+          config.data = { ...data };
+          if (this.#ispId && config.data.ispid === undefined) {
+            config.data.ispid = this.#ispId;
+          }
+        } else {
+          config.data = data;
+        }
       }
 
       const response = await this.#api.request(config);
-      const tableMatch = config.url.match(/^\/api\/(radcheck|radreply|radusergroup|radgroupreply|radgroupcheck|radacct|radpostauth|nasreload|nas)(?:\/|\?|$)/i);
-      if (method.toLowerCase() === 'get' && tableMatch) {
-        const payload = response.data;
-        if (Array.isArray(payload)) return payload.filter((row) => this.#rowBelongsToIsp(row));
-        if (payload && Array.isArray(payload.rows)) return { ...payload, rows: payload.rows.filter((row) => this.#rowBelongsToIsp(row)) };
-        if (payload && Array.isArray(payload.data)) return { ...payload, data: payload.data.filter((row) => this.#rowBelongsToIsp(row)) };
-        if (payload && typeof payload === 'object' && !this.#rowBelongsToIsp(payload)) {
-          const tenantError = new Error('Radius record was not found for the authenticated ISP');
-          tenantError.statusCode = 404;
-          throw tenantError;
-        }
-      }
       return response.data;
 
     } catch (error) {
-      if (error.statusCode) throw error;
-      console.error(`[RADIUS API ERROR] ${method} ${endpoint}:`, {
+      if (!requestOptions?.silent) {
+        console.error(`[RADIUS API ERROR] ${method} ${endpoint}:`, {
         status: error.response?.status,
         data: error.response?.data,
         message: error.message
-      });
+        });
+      }
 
       if (error.response?.status === 401 && retry) {
         console.log('[RADIUS] Token expired, re-authenticating...');
         this.#token = null;
         this.#tokenExpiry = null;
-        return this.#apiRequest(method, endpoint, data, false);
+        return this.#apiRequest(method, endpoint, data, false, requestOptions);
       }
 
       const err = new Error(error.response?.data?.message || error.message);
@@ -306,18 +306,36 @@ class RadiusClient {
   // ---------------- RADGROUPREPLY API METHODS ----------------
 
   // Get all radgroupreply
-  async getRadgroupreply() {
-    return this.#apiRequest('get', '/api/radgroupreply');
+  async getRadgroupreply(limit = 10000, offset = 0) {
+    const params = {};
+    if (limit) params.limit = limit;
+    if (offset) params.offset = offset;
+    return this.#apiRequest('get', '/api/radgroupreply', params);
   }
 
-  // Get radgroupreply by groupname
+  // Get radgroupreply by groupname (with direct query + pagination fallback)
   async getRadgroupreplyByGroupname(groupname) {
     try {
-      const all = await this.getRadgroupreply();
-      if (Array.isArray(all)) {
-        return all.filter(entry => entry.groupname === groupname);
+      const direct = await this.#apiRequest('get', `/api/radgroupreply?groupname=${encodeURIComponent(groupname)}&limit=500`).catch(() => null);
+      if (Array.isArray(direct) && direct.length > 0 && direct.every(entry => entry.groupname === groupname)) {
+        return direct;
       }
-      return [];
+      const matches = [];
+      const seenFirstIds = new Set();
+      let offset = 0;
+      const limit = 1000;
+      while (true) {
+        const page = await this.getRadgroupreply(limit, offset);
+        if (!Array.isArray(page) || page.length === 0) break;
+        const firstId = page[0]?.id;
+        if (firstId !== undefined && seenFirstIds.has(firstId)) break;
+        if (firstId !== undefined) seenFirstIds.add(firstId);
+        for (const entry of page) {
+          if (entry.groupname === groupname) matches.push(entry);
+        }
+        offset += page.length;
+      }
+      return matches;
     } catch (error) {
       throw new Error(`Failed to get radgroupreply for group ${groupname}: ${error.message}`);
     }
@@ -453,9 +471,12 @@ class RadiusClient {
 
 
 
-  // Get all radcheck entries
-  async getRadcheck() {
-    return this.#apiRequest('get', '/api/radcheck');
+  // Get all radcheck entries (with optional limit & offset query support)
+  async getRadcheck(limit = 10000, offset = 0) {
+    const params = {};
+    if (limit) params.limit = limit;
+    if (offset) params.offset = offset;
+    return this.#apiRequest('get', '/api/radcheck', params);
   }
 
   // Get radcheck by ID
@@ -463,14 +484,39 @@ class RadiusClient {
     return this.#apiRequest('get', `/api/radcheck/${id}`);
   }
 
-  // Get radcheck by username
+  #invalidateRadcheckCache() {
+    for (const key of RadiusClient.#tableCache.keys()) {
+      if (key.includes(':user_index:radcheck:')) {
+        RadiusClient.#tableCache.delete(key);
+      }
+    }
+  }
+
+  // Get radcheck by username (direct query fast path + parallel cached index fallback)
   async getRadcheckByUsername(username) {
     try {
-      const allRadcheck = await this.getRadcheck();
-      if (Array.isArray(allRadcheck)) {
-        return allRadcheck.filter(entry => entry.username === username);
+      const cleanUser = String(username || '').trim();
+      const targetLower = cleanUser.toLowerCase();
+      if (!targetLower) return [];
+
+      for (const ep of [
+        `/api/radcheck/username/${encodeURIComponent(cleanUser)}`,
+        `/api/radcheck/user/${encodeURIComponent(cleanUser)}`,
+        `/api/radcheck?username=${encodeURIComponent(cleanUser)}&limit=500`
+      ]) {
+        const raw = await this.#apiRequest('get', ep, undefined, true, { silent: true }).catch(() => null);
+        const rows = this.#unwrapRadiusRows(raw);
+        if (
+          Array.isArray(rows) &&
+          rows.length > 0 &&
+          rows.every((entry) => String(entry?.username || entry?.UserName || '').trim().toLowerCase() === targetLower)
+        ) {
+          return rows;
+        }
       }
-      return [];
+
+      const radcheckIndex = await this.#getPaginatedUserIndex('radcheck', '/api/radcheck', 200000, 15000);
+      return radcheckIndex.get(targetLower) || [];
     } catch (error) {
       throw new Error(`Failed to get radcheck for username ${username}: ${error.message}`);
     }
@@ -485,17 +531,23 @@ class RadiusClient {
       throw new Error(`Missing required fields: ${missingFields.join(', ')}`);
     }
 
-    return this.#apiRequest('post', '/api/radcheck', data);
+    const res = await this.#apiRequest('post', '/api/radcheck', data);
+    this.#invalidateRadcheckCache();
+    return res;
   }
 
   // Update radcheck entry
   async updateRadcheck(id, data) {
-    return this.#apiRequest('put', `/api/radcheck/${id}`, data);
+    const res = await this.#apiRequest('put', `/api/radcheck/${id}`, data);
+    this.#invalidateRadcheckCache();
+    return res;
   }
 
   // Delete radcheck entry
   async deleteRadcheck(id) {
-    return this.#apiRequest('delete', `/api/radcheck/${id}`);
+    const res = await this.#apiRequest('delete', `/api/radcheck/${id}`);
+    this.#invalidateRadcheckCache();
+    return res;
   }
 
   // Get all radreply entries
@@ -531,8 +583,11 @@ class RadiusClient {
   }
 
   // Get all radusergroup entries
-  async getRadusergroup() {
-    return this.#apiRequest('get', '/api/radusergroup');
+  async getRadusergroup(limit = 10000, offset = 0) {
+    const params = {};
+    if (limit) params.limit = limit;
+    if (offset) params.offset = offset;
+    return this.#apiRequest('get', '/api/radusergroup', params);
   }
 
   // Get radusergroup by ID
@@ -540,14 +595,29 @@ class RadiusClient {
     return this.#apiRequest('get', `/api/radusergroup/${id}`);
   }
 
-  // Get radusergroup by username
+  // Get radusergroup by username (with direct query + pagination fallback)
   async getRadusergroupByUsername(username) {
     try {
-      const allGroups = await this.getRadusergroup();
-      if (Array.isArray(allGroups)) {
-        return allGroups.filter(entry => entry.username === username);
+      const direct = await this.#apiRequest('get', `/api/radusergroup?username=${encodeURIComponent(username)}&limit=500`).catch(() => null);
+      if (Array.isArray(direct) && (direct.length === 0 || direct.every(entry => entry.username === username))) {
+        return direct;
       }
-      return [];
+      const matches = [];
+      const seenFirstIds = new Set();
+      let offset = 0;
+      const limit = 1000;
+      while (true) {
+        const page = await this.getRadusergroup(limit, offset);
+        if (!Array.isArray(page) || page.length === 0) break;
+        const firstId = page[0]?.id;
+        if (firstId !== undefined && seenFirstIds.has(firstId)) break;
+        if (firstId !== undefined) seenFirstIds.add(firstId);
+        for (const entry of page) {
+          if (entry.username === username) matches.push(entry);
+        }
+        offset += page.length;
+      }
+      return matches;
     } catch (error) {
       throw new Error(`Failed to get radusergroup for username ${username}: ${error.message}`);
     }
@@ -580,8 +650,8 @@ class RadiusClient {
     return this.#apiRequest('get', '/api/radacct');
   }
 
-  async getRadacctlimit(limit) {
-    return this.#apiRequest('get', `/api/radacct?limit=${limit}`);
+  async getRadacctlimit(limit, offset = 0) {
+    return this.#apiRequest('get', offset ? `/api/radacct?limit=${limit}&offset=${offset}` : `/api/radacct?limit=${limit}`);
   }
 
   async getNasreload(limit = 500) {
@@ -607,14 +677,12 @@ class RadiusClient {
     }
 
     const rows = await loader();
-    const rawList = Array.isArray(rows) ? rows : [];
-    const list = rawList.filter((row) => this.#rowBelongsToIsp(row));
+    const list = Array.isArray(rows) ? rows : [];
     const start = Math.max(Number(offset) || 0, 0);
     const safeLimit = Math.min(Math.max(Number(limit) || 500, 1), 2000);
 
     return {
       table,
-      ispId: this.#config.ispId,
       rows: list.slice(start, start + safeLimit),
       total: list.length,
       limit: safeLimit,
@@ -623,64 +691,213 @@ class RadiusClient {
     };
   }
 
-  #rowBelongsToIsp(row) {
-    if (!row || typeof row !== 'object') return false;
-    const tenantValue = row.ispId ?? row.ispid ?? row.isp_id ?? row.ISP_ID;
-    return tenantValue !== undefined && Number(tenantValue) === Number(this.#config.ispId);
-  }
-
-  #editableTable(table) {
-    const normalized = String(table || '').toLowerCase();
-    const editable = new Set(['radcheck', 'radreply', 'radusergroup', 'radgroupreply', 'radgroupcheck', 'nas']);
-    if (!editable.has(normalized)) {
-      throw new Error('This Radius table is read-only or unsupported');
-    }
-    return normalized;
-  }
-
-  async createTableRow(table, data) {
-    const normalized = this.#editableTable(table);
-    return this.#apiRequest('post', `/api/${normalized}`, { ...(data || {}), ispId: this.#config.ispId });
-  }
-
-  async updateTableRow(table, id, data) {
-    const normalized = this.#editableTable(table);
-    await this.#assertTableRowOwned(normalized, id);
-    return this.#apiRequest('put', `/api/${normalized}/${encodeURIComponent(id)}`, { ...(data || {}), ispId: this.#config.ispId });
-  }
-
-  async deleteTableRow(table, id) {
-    const normalized = this.#editableTable(table);
-    await this.#assertTableRowOwned(normalized, id);
-    return this.#apiRequest('delete', `/api/${normalized}/${encodeURIComponent(id)}`);
-  }
-
-  async #assertTableRowOwned(table, id) {
-    const result = await this.getTable(table, 2000, 0);
-    const owned = result.rows.some((row) => String(row.id ?? row.ID) === String(id));
-    if (!owned) {
-      const error = new Error('Radius record was not found for the authenticated ISP');
-      error.statusCode = 404;
-      throw error;
-    }
-  }
-
   // Get radacct by ID
   async getRadacctById(id) {
     return this.#apiRequest('get', `/api/radacct/${id}`);
   }
 
-  // Get radacct by username
-  async getRadacctByUsername(username, limit = 10000) {
-    try {
-      const allAcct = await this.getRadacctlimit(limit);
-      console.log('total', allAcct.length);
-      if (Array.isArray(allAcct)) {
-        return allAcct
-          .filter(entry => entry.username === username)
-          .slice(0, limit);
+  static #tableCache = new Map();
+  static #inFlightCache = new Map();
+
+  async #getCachedTable(cacheKey, fetcher, ttlMs = 10000) {
+    const fullKey = `${this.#config?.baseUrl || this.#ispId || ""}:${cacheKey}`;
+    const cached = RadiusClient.#tableCache.get(fullKey);
+    if (cached && Date.now() - cached.ts < ttlMs) return cached.data;
+
+    if (RadiusClient.#inFlightCache.has(fullKey)) {
+      return RadiusClient.#inFlightCache.get(fullKey);
+    }
+
+    const promise = (async () => {
+      try {
+        const data = await fetcher();
+        if (Array.isArray(data)) {
+          RadiusClient.#tableCache.set(fullKey, { ts: Date.now(), data });
+        }
+        return data;
+      } catch (err) {
+        if (cached && Array.isArray(cached.data)) {
+          return cached.data;
+        }
+        throw err;
+      } finally {
+        RadiusClient.#inFlightCache.delete(fullKey);
       }
-      return [];
+    })();
+
+    RadiusClient.#inFlightCache.set(fullKey, promise);
+    return promise;
+  }
+
+  #unwrapRadiusRows(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (payload && typeof payload === 'object') {
+      if (Array.isArray(payload.data)) return payload.data;
+      if (Array.isArray(payload.rows)) return payload.rows;
+      if (Array.isArray(payload.items)) return payload.items;
+    }
+    return null;
+  }
+
+  #normalizeRadacctRow(entry) {
+    if (!entry || typeof entry !== 'object') return entry;
+    const GW = 4294967296;
+    const inOctets = Number(entry.acctinputoctets || 0) + Number(entry.acctinputgigawords || 0) * GW;
+    const outOctets = Number(entry.acctoutputoctets || 0) + Number(entry.acctoutputgigawords || 0) * GW;
+    const isOpen = !entry.acctstoptime || entry.acctstoptime === '0000-00-00 00:00:00';
+    let sessionTime = Number(entry.acctsessiontime || 0);
+    if (isOpen && sessionTime <= 0 && entry.acctstarttime) {
+      const startMs = new Date(entry.acctstarttime).getTime();
+      if (!isNaN(startMs) && startMs > 0) {
+        sessionTime = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+      }
+    }
+    return {
+      ...entry,
+      acctinputoctets: inOctets,
+      acctoutputoctets: outOctets,
+      acctsessiontime: sessionTime,
+      acctstoptime: isOpen ? null : entry.acctstoptime
+    };
+  }
+
+  async #getPaginatedUserIndex(cacheName, endpointPath, maxRows = 100000, ttlMs = 20000) {
+    const fullKey = `${this.#config?.baseUrl || this.#ispId || ''}:user_index:${cacheName}:${maxRows}`;
+    const cached = RadiusClient.#tableCache.get(fullKey);
+    if (cached && Date.now() - cached.ts < ttlMs) return cached.data;
+
+    if (RadiusClient.#inFlightCache.has(fullKey)) {
+      return RadiusClient.#inFlightCache.get(fullKey);
+    }
+
+    const promise = (async () => {
+      try {
+        const byUser = new Map();
+        const seenFirstKeys = new Set();
+        const pageSize = 1000;
+        const batchConcurrency = 5;
+        let offset = 0;
+        let stopPaging = false;
+
+        while (offset < maxRows && !stopPaging) {
+          const offsets = [];
+          for (let i = 0; i < batchConcurrency && offset + i * pageSize < maxRows; i++) {
+            offsets.push(offset + i * pageSize);
+          }
+
+          const pages = await Promise.all(
+            offsets.map((off) =>
+              this.#apiRequest('get', `${endpointPath}?limit=${pageSize}&offset=${off}`, undefined, true, { silent: true })
+                .then((res) => this.#unwrapRadiusRows(res))
+                .catch(() => null)
+            )
+          );
+
+          for (const page of pages) {
+            if (!Array.isArray(page) || page.length === 0) {
+              stopPaging = true;
+              break;
+            }
+            const first = page[0];
+            const firstKey = first?.radacctid ?? first?.id ?? first?.acctuniqueid ?? `${first?.username || ''}:${first?.authdate || first?.acctstarttime || ''}`;
+            if (firstKey !== undefined && seenFirstKeys.has(firstKey)) {
+              stopPaging = true;
+              break;
+            }
+            if (firstKey !== undefined) seenFirstKeys.add(firstKey);
+
+            for (const row of page) {
+              const uname = String(row?.username || row?.UserName || '').trim().toLowerCase();
+              if (!uname) continue;
+              let list = byUser.get(uname);
+              if (!list) {
+                list = [];
+                byUser.set(uname, list);
+              }
+              list.push(row);
+            }
+
+            if (page.length < pageSize) {
+              stopPaging = true;
+              break;
+            }
+          }
+
+          offset += offsets.length * pageSize;
+        }
+
+        RadiusClient.#tableCache.set(fullKey, { ts: Date.now(), data: byUser });
+        return byUser;
+      } catch (err) {
+        if (cached && cached.data instanceof Map) return cached.data;
+        throw err;
+      } finally {
+        RadiusClient.#inFlightCache.delete(fullKey);
+      }
+    })();
+
+    RadiusClient.#inFlightCache.set(fullKey, promise);
+    return promise;
+  }
+
+  // Get radacct by username (supports direct filtered endpoints + paginated 100k index + active session merge)
+  async getRadacctByUsername(username, limit = 1000) {
+    try {
+      const cleanUser = String(username || '').trim();
+      const targetLower = cleanUser.toLowerCase();
+      if (!targetLower) return [];
+
+      // 1. Try direct username-filtered endpoints first
+      for (const ep of [
+        `/api/radacct/username/${encodeURIComponent(cleanUser)}`,
+        `/api/radacct/user/${encodeURIComponent(cleanUser)}`,
+        `/api/radacct?username=${encodeURIComponent(cleanUser)}&limit=${Math.min(limit, 500)}`
+      ]) {
+        const raw = await this.#apiRequest('get', ep, undefined, true, { silent: true }).catch(() => null);
+        const rows = this.#unwrapRadiusRows(raw);
+        if (
+          Array.isArray(rows) &&
+          rows.length > 0 &&
+          rows.every((e) => String(e?.username || e?.UserName || '').trim().toLowerCase() === targetLower)
+        ) {
+          return rows
+            .map((r) => this.#normalizeRadacctRow(r))
+            .sort((a, b) => (Number(b.radacctid || 0) - Number(a.radacctid || 0)) || (new Date(b.acctstarttime || 0) - new Date(a.acctstarttime || 0)))
+            .slice(0, limit);
+        }
+      }
+
+      // 2. Fallback when FreeRADIUS API ignores `?username=` and returns global rows:
+      //    Scan up to 100,000 recent radacct rows via shared cached index AND merge getActiveSessions()
+      //    so long-running open PPPoE sessions (started days ago beyond top 1000 rows) are NEVER missed!
+      const [acctIndex, activeSessions] = await Promise.all([
+        this.#getPaginatedUserIndex('radacct', '/api/radacct', 100000, 20000),
+        this.getActiveSessions().catch(() => [])
+      ]);
+
+      const mergedByKey = new Map();
+      const addRow = (row) => {
+        if (!row) return;
+        const key = String(row.radacctid ?? row.id ?? row.acctuniqueid ?? `${row.acctsessionid || ''}:${row.acctstarttime || ''}`);
+        if (!mergedByKey.has(key)) {
+          mergedByKey.set(key, this.#normalizeRadacctRow(row));
+        }
+      };
+
+      const indexedRows = acctIndex.get(targetLower) || [];
+      for (const r of indexedRows) addRow(r);
+
+      if (Array.isArray(activeSessions)) {
+        for (const s of activeSessions) {
+          if (String(s?.username || s?.UserName || '').trim().toLowerCase() === targetLower) {
+            addRow(s);
+          }
+        }
+      }
+
+      return Array.from(mergedByKey.values())
+        .sort((a, b) => (Number(b.radacctid || 0) - Number(a.radacctid || 0)) || (new Date(b.acctstarttime || 0) - new Date(a.acctstarttime || 0)))
+        .slice(0, limit);
     } catch (error) {
       throw new Error(`Failed to get radacct for username ${username}: ${error.message}`);
     }
@@ -691,35 +908,112 @@ class RadiusClient {
     return this.#apiRequest('get', '/api/radpostauth');
   }
 
-  async getRadpostauthlimit(limit) {
-    return this.#apiRequest('get', `/api/radpostauth?limit=${limit}`);
+  async getRadpostauthlimit(limit, offset = 0) {
+    return this.#apiRequest('get', offset ? `/api/radpostauth?limit=${limit}&offset=${offset}` : `/api/radpostauth?limit=${limit}`);
   }
 
-  // Get radpostauth by username
-  async getRadpostauthByUsername(username, limit = 10000) {
+  // Get radpostauth by username (supports direct filtered endpoints + paginated 50k index)
+  async getRadpostauthByUsername(username, limit = 1000) {
     try {
-      const allPostAuth = await this.getRadpostauthlimit(limit);
-      if (Array.isArray(allPostAuth)) {
-        return allPostAuth
-          .filter(entry => entry.username === username)
-          .slice(0, limit);
+      const cleanUser = String(username || '').trim();
+      const targetLower = cleanUser.toLowerCase();
+      if (!targetLower) return [];
+
+      for (const ep of [
+        `/api/radpostauth/username/${encodeURIComponent(cleanUser)}`,
+        `/api/radpostauth/user/${encodeURIComponent(cleanUser)}`,
+        `/api/radpostauth?username=${encodeURIComponent(cleanUser)}&limit=${Math.min(limit, 500)}`
+      ]) {
+        const raw = await this.#apiRequest('get', ep, undefined, true, { silent: true }).catch(() => null);
+        const rows = this.#unwrapRadiusRows(raw);
+        if (
+          Array.isArray(rows) &&
+          rows.length > 0 &&
+          rows.every((e) => String(e?.username || e?.UserName || '').trim().toLowerCase() === targetLower)
+        ) {
+          return rows.slice(0, limit);
+        }
       }
-      return [];
+
+      const postAuthIndex = await this.#getPaginatedUserIndex('radpostauth', '/api/radpostauth', 50000, 20000);
+      return (postAuthIndex.get(targetLower) || []).slice(0, limit);
     } catch (error) {
       throw new Error(`Failed to get radpostauth for username ${username}: ${error.message}`);
     }
   }
 
-  // Get active sessions
-  async getActiveSessions() {
+  // Get active sessions (paginated to bypass RADIUS API per-request limit caps, deduplicated by lowercased username)
+  async getActiveSessions(limit = 100000) {
     try {
-      const allAcct = await this.getRadacct();
-      if (Array.isArray(allAcct)) {
-        return allAcct.filter(entry =>
-          !entry.acctstoptime || entry.acctstoptime === '0000-00-00 00:00:00'
-        );
-      }
-      return [];
+      return await this.#getCachedTable(
+        `active_sessions:${limit}`,
+        async () => {
+          const pageSize = 1000;
+          const uniqueByUsername = new Map();
+          const seenFirstKeys = new Set();
+          let offset = 0;
+          let totalFetched = 0;
+          let consecutiveZeroActivePages = 0;
+          let useActiveParam = true;
+
+          while (totalFetched < limit) {
+            let page = null;
+            if (useActiveParam) {
+              page = await this.#apiRequest('get', `/api/radacct?active=true&limit=${pageSize}&offset=${offset}`).catch(() => null);
+              if (!Array.isArray(page)) {
+                useActiveParam = false;
+              }
+            }
+            if (!useActiveParam) {
+              page = await this.#apiRequest('get', `/api/radacct?limit=${pageSize}&offset=${offset}`);
+            }
+            if (!Array.isArray(page) || page.length === 0) break;
+
+            const firstKey = page[0]?.radacctid ?? page[0]?.id ?? page[0]?.acctuniqueid ?? page[0]?.acctsessionid;
+            if (firstKey !== undefined && seenFirstKeys.has(firstKey)) {
+              // RADIUS API ignored offset and returned the same page; avoid infinite loop.
+              break;
+            }
+            if (firstKey !== undefined) seenFirstKeys.add(firstKey);
+
+            let activeInPage = 0;
+            for (const entry of page) {
+              if (!entry.acctstoptime || entry.acctstoptime === '0000-00-00 00:00:00') {
+                activeInPage++;
+                const uname = String(entry?.username || entry?.UserName || '').trim().toLowerCase();
+                if (!uname) continue;
+                const existing = uniqueByUsername.get(uname);
+                if (!existing) {
+                  uniqueByUsername.set(uname, entry);
+                } else {
+                  const existingTime = new Date(existing.acctupdatetime || existing.acctstarttime || 0).getTime() || 0;
+                  const entryTime = new Date(entry.acctupdatetime || entry.acctstarttime || 0).getTime() || 0;
+                  const existingId = Number(existing.radacctid ?? existing.id ?? 0) || 0;
+                  const entryId = Number(entry.radacctid ?? entry.id ?? 0) || 0;
+                  if (entryTime > existingTime || (entryTime === existingTime && entryId > existingId)) {
+                    uniqueByUsername.set(uname, entry);
+                  }
+                }
+              }
+            }
+
+            totalFetched += page.length;
+            offset += page.length;
+
+            if (page.length < pageSize) break;
+
+            if (activeInPage === 0 && uniqueByUsername.size > 0) {
+              consecutiveZeroActivePages++;
+              if (consecutiveZeroActivePages >= 15) break;
+            } else {
+              consecutiveZeroActivePages = 0;
+            }
+          }
+
+          return Array.from(uniqueByUsername.values());
+        },
+        30000
+      );
     } catch (error) {
       throw new Error(`Failed to get active sessions: ${error.message}`);
     }
@@ -733,10 +1027,11 @@ class RadiusClient {
     const action = options.action || 'disconnect';
     if (action === 'disconnect') {
       const sessionId = options.sessionId || options.acctSessionId;
+      const reqOpts = { timeout: options.timeout, silent: options.silent };
       if (sessionId) {
-        return this.#apiRequest('post', `/api/disconnect/session/${sessionId}`);
+        return this.#apiRequest('post', `/api/disconnect/session/${sessionId}`, null, true, reqOpts);
       } else {
-        return this.#apiRequest('post', `/api/disconnect/${username}`);
+        return this.#apiRequest('post', `/api/disconnect/${username}`, null, true, reqOpts);
       }
     }
 
@@ -808,16 +1103,21 @@ class RadiusClient {
         }
       }
 
-      // 3. Add to groups if provided
-      if (groups.length > 0) {
+      // 3. Sync groups if provided (update in-place when single group to prevent duplicates)
+      if (groups.length === 1) {
+        const groupResult = await this.updateUserGroup(username, groups[0]);
+        results.radusergroup = groupResult ? [groupResult] : [];
+      } else if (groups.length > 1) {
+        const existing = await this.getRadusergroupByUsername(username).catch(() => []);
+        for (const entry of existing) {
+          if (entry.id && !groups.includes(entry.groupname)) {
+            await this.deleteRadusergroup(entry.id).catch(() => {});
+          }
+        }
         results.radusergroup = [];
         for (const groupname of groups) {
-          const groupData = {
-            username: username,
-            groupname: groupname,
-            priority: 0
-          };
-          const groupResult = await this.createRadusergroup(groupData);
+          if (existing.some(e => e.groupname === groupname)) continue;
+          const groupResult = await this.createRadusergroup({ username, groupname, priority: 0 });
           results.radusergroup.push(groupResult);
         }
       }
@@ -834,12 +1134,219 @@ class RadiusClient {
   }
 
   /**
+   * Update User Password in FreeRadius (radcheck)
+   */
+  async updateUserPassword(username, newPassword) {
+    if (!username || !newPassword) {
+      throw new Error('Username and new password are required');
+    }
+
+    try {
+      const radcheckEntries = await this.getRadcheckByUsername(username);
+      const passwordEntries = (Array.isArray(radcheckEntries) ? radcheckEntries : []).filter(
+        entry => ['cleartext-password', 'user-password', 'md5-password', 'password'].includes(String(entry.attribute || '').toLowerCase())
+      );
+
+      if (passwordEntries.length > 0) {
+        const [primary, ...duplicates] = passwordEntries;
+        await this.updateRadcheck(primary.id, {
+          username,
+          attribute: 'Cleartext-Password',
+          op: ':=',
+          value: String(newPassword)
+        });
+        for (const dup of duplicates) {
+          if (dup?.id) await this.deleteRadcheck(dup.id).catch(() => {});
+        }
+        console.log(`[RADIUS] Updated existing password radcheck for ${username}`);
+      } else {
+        await this.createRadcheck({
+          username,
+          attribute: 'Cleartext-Password',
+          op: ':=',
+          value: String(newPassword)
+        });
+        console.log(`[RADIUS] Created new password radcheck for ${username}`);
+      }
+
+      return {
+        success: true,
+        message: `Password for ${username} updated in FreeRADIUS successfully`
+      };
+    } catch (error) {
+      console.error(`Error updating RADIUS password for ${username}:`, error);
+      throw new Error(`Failed to update RADIUS password: ${error.message}`);
+    }
+  }
+
+  /**
+   * Update User Group in Radius (radusergroup)
+   */
+  async updateUserGroup(username, groupname) {
+    try {
+      const existingEntries = await this.getRadusergroupByUsername(username).catch(() => []);
+      if (groupname) {
+        if (existingEntries.length > 0) {
+          const [primary, ...duplicates] = existingEntries;
+          const updated = await this.updateRadusergroup(primary.id, {
+            username,
+            groupname,
+            priority: primary.priority ?? 0
+          });
+          for (const dup of duplicates) {
+            if (dup.id) await this.deleteRadusergroup(dup.id).catch(() => {});
+          }
+          return updated;
+        }
+        return await this.createRadusergroup({
+          username,
+          groupname,
+          priority: 0
+        });
+      }
+      for (const entry of existingEntries) {
+        if (entry.id) {
+          await this.deleteRadusergroup(entry.id).catch(() => {});
+        }
+      }
+      return null;
+    } catch (error) {
+      console.error(`[RADIUS GROUP] Failed to update group for user ${username}:`, error.message);
+      throw error;
+    }
+  }
+
+  async fetchAllPaginated(fetchPage, pageSize = 1000) {
+    const rows = [];
+    const seenFirstIds = new Set();
+    let offset = 0;
+    while (true) {
+      const page = await fetchPage(pageSize, offset);
+      if (!Array.isArray(page) || page.length === 0) break;
+      const firstId = page[0]?.id ?? page[0]?.radacctid;
+      if (firstId !== undefined && seenFirstIds.has(firstId)) break;
+      if (firstId !== undefined) seenFirstIds.add(firstId);
+      rows.push(...page);
+      if (page.length < pageSize) break;
+      offset += page.length;
+    }
+    return rows;
+  }
+
+  async getBulkSyncSnapshot() {
+    const [radcheckRows, radusergroupRows] = await Promise.all([
+      this.fetchAllPaginated((limit, offset) => this.getRadcheck(limit, offset), 1000),
+      this.fetchAllPaginated((limit, offset) => this.getRadusergroup(limit, offset), 1000),
+    ]);
+
+    const expirationByUser = new Map();
+    const radcheckUsersSet = new Set();
+    for (const row of radcheckRows) {
+      const uname = String(row?.username || '').trim().toLowerCase();
+      if (!uname) continue;
+      radcheckUsersSet.add(uname);
+      if (String(row?.attribute || '').trim().toLowerCase() === 'expiration') {
+        if (!expirationByUser.has(uname)) expirationByUser.set(uname, []);
+        expirationByUser.get(uname).push(row);
+      }
+    }
+
+    const groupByUser = new Map();
+    for (const row of radusergroupRows) {
+      const uname = String(row?.username || '').trim().toLowerCase();
+      if (!uname) continue;
+      if (!groupByUser.has(uname)) groupByUser.set(uname, []);
+      groupByUser.get(uname).push(row);
+    }
+
+    return {
+      expirationByUser,
+      groupByUser,
+      radcheckUsersSet,
+      radcheckTotal: radcheckRows.length,
+      radusergroupTotal: radusergroupRows.length,
+    };
+  }
+
+  async upsertUserGroupDirect(username, groupname, existingEntries = []) {
+    const entries = Array.isArray(existingEntries) ? existingEntries : [];
+    if (groupname) {
+      if (entries.length > 0) {
+        const [primary, ...duplicates] = entries;
+        let result = primary;
+        if (primary.groupname !== groupname || primary.username !== username) {
+          result = await this.updateRadusergroup(primary.id, {
+            username,
+            groupname,
+            priority: primary.priority ?? 0
+          });
+        }
+        for (const dup of duplicates) {
+          if (dup?.id) await this.deleteRadusergroup(dup.id).catch(() => {});
+        }
+        return result;
+      }
+      return await this.createRadusergroup({
+        username,
+        groupname,
+        priority: 0
+      });
+    }
+    for (const entry of entries) {
+      if (entry?.id) await this.deleteRadusergroup(entry.id).catch(() => {});
+    }
+    return null;
+  }
+
+  async upsertExpirationDirect(username, date, existingExpirationEntries = []) {
+    const expirationDate = date instanceof Date ? date : new Date(date);
+    if (Number.isNaN(expirationDate.getTime())) throw new Error('Invalid expiration date');
+    const formattedDate = formatRadiusExpiration(expirationDate);
+    const entries = Array.isArray(existingExpirationEntries) ? existingExpirationEntries : [];
+
+    if (entries.length > 0) {
+      const [keep, ...duplicates] = entries;
+      let result = keep;
+      if (keep.value !== formattedDate || keep.op !== ':=' || keep.username !== username) {
+        result = await this.updateRadcheck(keep.id, {
+          username,
+          attribute: keep.attribute || 'Expiration',
+          op: ':=',
+          value: formattedDate
+        });
+      }
+      for (const dup of duplicates) {
+        if (dup?.id) await this.deleteRadcheck(dup.id).catch(() => {});
+      }
+      return result;
+    }
+
+    return await this.createRadcheck({
+      username,
+      attribute: 'Expiration',
+      op: ':=',
+      value: formattedDate
+    });
+  }
+
+  /**
    * Update User Expiration in Radius
    */
   async updateExpiration(username, date) {
+    const key = `${this.#ispId}:${username}`;
+    const previous = expirationSyncs.get(key) || Promise.resolve();
+    const current = previous.catch(() => {}).then(() => this.#syncExpiration(username, date));
+    expirationSyncs.set(key, current);
     try {
-      const canonicalDate = date instanceof Date ? date : toCanonicalAdValue(date);
-      const expirationDate = canonicalDate instanceof Date ? canonicalDate : new Date(canonicalDate);
+      return await current;
+    } finally {
+      if (expirationSyncs.get(key) === current) expirationSyncs.delete(key);
+    }
+  }
+
+  async #syncExpiration(username, date) {
+    try {
+      const expirationDate = date instanceof Date ? date : new Date(date);
       if (Number.isNaN(expirationDate.getTime())) throw new Error('Invalid expiration date');
 
       console.log('[RADIUS EXPIRATION] Sync started', {
@@ -848,14 +1355,14 @@ class RadiusClient {
         timezone: 'Asia/Kathmandu'
       });
 
-      const [radcheck, radreply] = await Promise.all([
+      const [radcheck, directReplies] = await Promise.all([
         this.getRadcheckByUsername(username),
-        this.getRadreply().catch(() => [])
+        this.#apiRequest('get', `/api/radreply?username=${encodeURIComponent(username)}&limit=200`).catch(() => [])
       ]);
       const expirationEntries = (Array.isArray(radcheck) ? radcheck : []).filter(entry =>
         String(entry.attribute || '').toLowerCase() === 'expiration'
       );
-      const staleReplyEntries = (Array.isArray(radreply) ? radreply : []).filter(entry =>
+      const staleReplyEntries = (Array.isArray(directReplies) ? directReplies : []).filter(entry =>
         entry.username === username && String(entry.attribute || '').toLowerCase() === 'expiration'
       );
       await Promise.all(staleReplyEntries.map(entry => this.deleteRadreply(entry.id)));
@@ -869,12 +1376,18 @@ class RadiusClient {
       const formattedDate = formatRadiusExpiration(expirationDate);
 
       if (expirationEntries.length) {
-        const result = await Promise.all(expirationEntries.map(entry =>
-          this.updateRadcheck(entry.id, { op: ':=', value: formattedDate })
-        ));
+        const [keep, ...duplicates] = expirationEntries;
+        const result = await this.updateRadcheck(keep.id, {
+          username,
+          attribute: keep.attribute || 'Expiration',
+          op: ':=',
+          value: formattedDate
+        });
+        await Promise.all(duplicates.map(entry => this.deleteRadcheck(entry.id)));
         console.log('[RADIUS EXPIRATION] Existing radcheck updated', {
           username,
-          entryIds: expirationEntries.map(entry => entry.id),
+          entryIds: [keep.id],
+          removedDuplicateIds: duplicates.map(entry => entry.id),
           value: formattedDate
         });
         return result;
@@ -992,7 +1505,8 @@ class RadiusClient {
   // List all users
   async listUsers(limit = 100, offset = 0) {
     try {
-      const radcheckEntries = await this.getRadcheck();
+      const fetchLimit = (!limit || limit <= 0) ? 50000 : Math.max(10000, Number(limit) + Number(offset));
+      const radcheckEntries = await this.getRadcheck(fetchLimit, 0);
 
       if (!Array.isArray(radcheckEntries)) {
         return {
@@ -1006,8 +1520,10 @@ class RadiusClient {
       // Extract unique usernames
       const uniqueUsernames = [...new Set(radcheckEntries.map(entry => entry.username))];
 
-      // Apply pagination
-      const paginatedUsernames = uniqueUsernames.slice(offset, offset + limit);
+      // Apply pagination (if limit is 0 or negative, return all)
+      const paginatedUsernames = (!limit || limit <= 0)
+        ? uniqueUsernames.slice(offset)
+        : uniqueUsernames.slice(offset, offset + limit);
 
       // Get user details for paginated users
       const usersWithDetails = await Promise.all(
@@ -1021,12 +1537,14 @@ class RadiusClient {
         }))
       );
 
+      const parsedLimit = (!limit || limit <= 0) ? uniqueUsernames.length : limit;
+
       return {
         users: usersWithDetails,
         total: uniqueUsernames.length,
-        limit,
+        limit: parsedLimit,
         offset,
-        hasMore: offset + limit < uniqueUsernames.length
+        hasMore: (!limit || limit <= 0) ? false : (offset + parsedLimit < uniqueUsernames.length)
       };
     } catch (error) {
       console.error('Error listing users:', error);
@@ -1090,6 +1608,43 @@ class RadiusClient {
     return this.#apiRequest('post', `/api/disconnect/session/${sessionId}`);
   }
 
+  async disconnectUserSession(username) {
+    if (!username) return;
+    let disconnectedBySessionId = false;
+    try {
+      const sessionInfo = await this.getSessionInfo(username);
+      const sessions = Array.isArray(sessionInfo)
+        ? sessionInfo
+        : Array.isArray(sessionInfo?.sessions)
+          ? sessionInfo.sessions
+          : Array.isArray(sessionInfo?.data)
+            ? sessionInfo.data
+            : Array.isArray(sessionInfo?.data?.sessions)
+              ? sessionInfo.data.sessions
+              : [];
+      const activeSessions = sessions.filter(
+        session => !session.acctstoptime && !session.acctStopTime && !session.stop_time
+      );
+      for (const session of activeSessions) {
+        const sessionId = session.acctsessionid || session.acctSessionId || session.session_id || session.sessionId;
+        if (!sessionId) continue;
+        await this.disconnectBySessionId(sessionId);
+        disconnectedBySessionId = true;
+      }
+    } catch (error) {
+      console.warn(`[RADIUS] Session-ID disconnect attempt failed for ${username}:`, error.message);
+    }
+
+    if (!disconnectedBySessionId) {
+      try {
+        await this.disconnectAllSessions(username);
+      } catch (error) {
+        console.warn(`[RADIUS] Username-wide disconnect failed for ${username}:`, error.message);
+      }
+    }
+  }
+
+
 
 
 
@@ -1112,7 +1667,15 @@ class RadiusClient {
       ]);
 
       const uniqueUsers = Array.isArray(radcheck) ?
-        new Set(radcheck.map(entry => entry.username)).size : 0;
+        new Set(radcheck.map(entry => String(entry?.username || '').trim().toLowerCase()).filter(Boolean)).size : 0;
+
+      const uniqueActiveCount = Array.isArray(activeSessions)
+        ? new Set(
+            activeSessions
+              .map(entry => String(entry?.username || entry?.UserName || '').trim().toLowerCase())
+              .filter(Boolean)
+          ).size
+        : 0;
 
       return {
         timestamp: new Date().toISOString(),
@@ -1121,7 +1684,7 @@ class RadiusClient {
           radreply: Array.isArray(radreply) ? radreply.length : 0,
           radusergroup: Array.isArray(radusergroup) ? radusergroup.length : 0,
           radacct: Array.isArray(radacct) ? radacct.length : 0,
-          activeSessions: Array.isArray(activeSessions) ? activeSessions.length : 0
+          activeSessions: uniqueActiveCount
         },
         uniqueUsers,
         summary: {
@@ -1129,7 +1692,7 @@ class RadiusClient {
           totalEntries: (Array.isArray(radcheck) ? radcheck.length : 0) +
             (Array.isArray(radreply) ? radreply.length : 0) +
             (Array.isArray(radusergroup) ? radusergroup.length : 0),
-          activeConnections: Array.isArray(activeSessions) ? activeSessions.length : 0
+          activeConnections: uniqueActiveCount
         }
       };
     } catch (error) {

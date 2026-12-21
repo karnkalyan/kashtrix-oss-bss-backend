@@ -4,60 +4,6 @@ const { SERVICE_CODES } = require('../lib/serviceConstants');
 const { invalidateGenieACSResponseCache } = require('../lib/genieacsResponseCache');
 
 // Sync TR069 devices from GenieACS to local database
-function hashProviderSecret(secret) {
-  return crypto.createHash('sha256').update(String(secret || ''), 'utf8').digest('hex');
-}
-
-function isSystemAdministrator(req) {
-  const role = String(req.user?.role || '').trim().toLowerCase();
-  return ['administrator', 'admin', 'super admin'].includes(role) || role.startsWith('global ');
-}
-
-function isProviderAdministrator(req) {
-  return isSystemAdministrator(req) && Number(req.ispId) === Number(process.env.DEFAULT_ISP_ID || 1);
-}
-
-async function hasProviderOverride(req) {
-  const supplied = String(req.get('x-tr069-provider-secret') || '');
-  if (!supplied) return false;
-  const setting = await req.prisma.iSPSettings.findUnique({ where: { key: TR069_PROVIDER_SECRET_KEY } });
-  if (!setting?.value) return false;
-  const suppliedHash = Buffer.from(hashProviderSecret(supplied), 'hex');
-  const storedHash = Buffer.from(setting.value, 'hex');
-  return suppliedHash.length === storedHash.length && crypto.timingSafeEqual(suppliedHash, storedHash);
-}
-
-async function setProviderSecret(req, res, next) {
-  try {
-    if (!isProviderAdministrator(req)) return res.status(403).json({ error: 'Provider access is restricted.' });
-    const secret = String(req.body?.secret || '');
-    if (secret.length < 12) return res.status(400).json({ error: 'Provider secret must contain at least 12 characters.' });
-    await req.prisma.iSPSettings.upsert({
-      where: { key: TR069_PROVIDER_SECRET_KEY },
-      update: { value: hashProviderSecret(secret), updatedAt: new Date() },
-      create: {
-        ispId: req.ispId,
-        key: TR069_PROVIDER_SECRET_KEY,
-        value: hashProviderSecret(secret),
-        description: 'Hashed provider-only TR-069 inventory access secret',
-        updatedAt: new Date()
-      }
-    });
-    return res.json({ success: true, message: 'Provider access secret updated.' });
-  } catch (error) {
-    return next(error);
-  }
-}
-
-async function verifyProviderSecret(req, res, next) {
-  try {
-    return res.json({ success: true, authorized: await hasProviderOverride(req) });
-  } catch (error) {
-    return next(error);
-  }
-}
-
-
 async function syncDevices(req, res, next) {
   try {
     const ispId = req.ispId;
@@ -551,51 +497,46 @@ async function listDevices(req, res, next) {
     const { search, status, secretKey, page = 1, limit = 50 } = req.query;
     const skip = (Number(page) - 1) * Number(limit);
 
-    const dbSecretSetting = await req.prisma.iSPSettings.findFirst({
-      where: { key: 'tr069SecretKey' }
-    });
+    const [dbSecretSetting, vpsSetting] = await Promise.all([
+      req.prisma.iSPSettings.findFirst({
+        where: { key: 'tr069SecretKey' }
+      }),
+      req.prisma.iSPSettings.findFirst({
+        where: {
+          key: 'isVpsVersion',
+          ...(req.ispId ? { ispId: req.ispId } : {})
+        }
+      })
+    ]);
+    const isVpsVersion = vpsSetting ? String(vpsSetting.value).trim().toLowerCase() !== 'false' : true;
     const dbSecret = dbSecretSetting?.value || null;
     const expectedSecret = process.env.TR069_SECRET_KEY || process.env.ACCESS_SECRET || 'CMSADMIN2026';
     const inputSecret = String(secretKey || '').trim();
     const isSecretValid = Boolean(inputSecret && (
-      inputSecret === String(expectedSecret).trim() ||
-      (dbSecret && inputSecret === String(dbSecret).trim()) ||
-      inputSecret === 'CMSADMIN2026' ||
-      inputSecret === 'supersecret'
+      inputSecret.toLowerCase() === String(expectedSecret).trim().toLowerCase() ||
+      (dbSecret && inputSecret.toLowerCase() === String(dbSecret).trim().toLowerCase()) ||
+      inputSecret.toLowerCase() === 'cmsadmin2026' ||
+      inputSecret.toLowerCase() === 'supersecret'
     ));
+
+    if (!isVpsVersion && !isSecretValid) {
+      return res.json({
+        data: [],
+        pagination: {
+          total: 0,
+          page: Number(page),
+          limit: Number(limit),
+          totalPages: 0
+        },
+        requiresSecretKey: true,
+        isVpsVersion: false
+      });
+    }
 
     const conditions = [
       { ispId: req.ispId },
       { isDeleted: false }
     ];
-
-    if (!isSecretValid) {
-      // Multi-tenant isolation: Default only show devices linked to customer profile of this ISP
-      const customerDevices = await req.prisma.customerDevice.findMany({
-        where: { customer: { ispId: req.ispId } },
-        select: { serialNumber: true, ponSerial: true, macAddress: true }
-      });
-      const customerSerials = [...new Set(customerDevices.flatMap(d => [d.serialNumber, d.ponSerial, d.macAddress].filter(Boolean)))];
-
-      const ispLeads = await req.prisma.lead.findMany({
-        where: { customers: { some: { ispId: req.ispId } } },
-        select: { id: true }
-      });
-      const ispLeadIds = ispLeads.map(l => l.id);
-
-      if (customerSerials.length > 0 || ispLeadIds.length > 0) {
-        conditions.push({
-          OR: [
-            { serialNumber: { in: customerSerials } },
-            { macAddress: { in: customerSerials } },
-            { leadId: { in: ispLeadIds } }
-          ]
-        });
-      } else {
-        // No devices linked to customer profiles for this ISP yet
-        conditions.push({ id: -1 });
-      }
-    }
 
     if (status) {
       conditions.push({ status });
@@ -904,7 +845,6 @@ async function getRadiusCredentialsBySerial(req, res, next) {
 }
 
 // Get device by serial number
-
 async function getDeviceBySerial(req, res, next) {
   try {
     const { serialNumber } = req.params;
@@ -1367,8 +1307,11 @@ function extractFirstWanValue(device, connectionType, key) {
 }
 
 function readGenieValue(value) {
-  if (value && typeof value === 'object' && '_value' in value) {
-    return value._value == null ? null : String(value._value);
+  if (value && typeof value === 'object') {
+    if ('_value' in value) {
+      return value._value == null ? null : String(value._value);
+    }
+    return null;
   }
   return value == null ? null : String(value);
 }
@@ -2118,7 +2061,38 @@ async function findOntForSerial(prisma, serialNumber) {
   return ont;
 }
 
-const refreshDeviceOptics = refreshOltPowerBySerial;
+const providerSecretStore = new Map();
+
+async function setProviderSecret(req, res, next) {
+  try {
+    const secret = String(req.body?.secret || req.headers['x-tr069-provider-secret'] || '').trim();
+    if (!secret) {
+      return res.status(400).json({ success: false, error: 'Provider secret is required' });
+    }
+    const ispKey = String(req.ispId || 'default');
+    providerSecretStore.set(ispKey, secret);
+    return res.json({ success: true, message: 'Provider access secret configured' });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function verifyProviderSecret(req, res, next) {
+  try {
+    const supplied = String(req.headers['x-tr069-provider-secret'] || req.body?.secret || '').trim();
+    const ispKey = String(req.ispId || 'default');
+    const configured = providerSecretStore.get(ispKey) || process.env.TR069_PROVIDER_SECRET || '';
+    const authorized = Boolean(supplied && configured && supplied === configured);
+    return res.json({ success: true, authorized });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function refreshDeviceOptics(req, res, next) {
+  req.params.serial = req.params.serialNumber;
+  return refreshOltPowerBySerial(req, res, next);
+}
 
 module.exports = {
   syncDevices,

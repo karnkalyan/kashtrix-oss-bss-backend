@@ -1,18 +1,9 @@
-const whatsappService = require('../services/whatsapp.service');
-const databaseBackupService = require('../services/database-backup.service');
-
 /**
  * Get all ISP settings
  */
 function isSystemAdmin(req) {
-    const role = String(typeof req.user?.role === 'object' ? req.user.role?.name : req.user?.role || '').toLowerCase();
-    return role === 'administrator' || role === 'admin' || role === 'super admin' || role === 'super_admin' || role.startsWith('global');
-}
-
-function canManageDatabaseBackups(req) {
-    // A full SQL dump contains every tenant, so ISP-scoped admins must not access it.
-    const role = String(typeof req.user?.role === 'object' ? req.user.role?.name : req.user?.role || '').trim().toLowerCase();
-    return ['administrator', 'admin', 'super admin', 'super_admin'].includes(role) || role.startsWith('global');
+    const role = String(req.user?.role || '').toLowerCase();
+    return role === 'administrator' || role === 'admin' || role === 'isp_admin' || role === 'isp admin' || role === 'super admin' || role.startsWith('global');
 }
 
 const SENSITIVE_SETTING_KEYS = new Set([
@@ -71,7 +62,7 @@ function normalizeSettingsInput(settings = []) {
 async function getSettings(req, res, next) {
     try {
         const ispId = req.ispId;
-        const settings = await req.prisma.iSPSettings.findMany({
+        const settings = await req.prisma.ISPSettings.findMany({
             where: { ispId }
         });
 
@@ -82,19 +73,6 @@ async function getSettings(req, res, next) {
         }, {});
 
         res.json(sanitizeSettingsForResponse(settingsObj));
-    } catch (err) {
-        next(err);
-    }
-}
-
-async function getCalendarSystem(req, res, next) {
-    try {
-        const setting = await req.prisma.iSPSettings.findFirst({
-            where: { ispId: req.ispId, key: 'defaultCalendarSystem' },
-            select: { value: true }
-        });
-        const system = String(setting?.value || 'AD').toUpperCase() === 'BS' ? 'BS' : 'AD';
-        res.json({ system });
     } catch (err) {
         next(err);
     }
@@ -117,7 +95,7 @@ async function updateSetting(req, res, next) {
         }
 
         const operations = normalizedSettings.map(setting =>
-            req.prisma.iSPSettings.upsert({
+            req.prisma.ISPSettings.upsert({
                 where: { key: setting.key },
                 update: { value: setting.value, description: setting.description, updatedAt: new Date() },
                 create: { key: setting.key, value: setting.value, description: setting.description, ispId, updatedAt: new Date() }
@@ -125,6 +103,11 @@ async function updateSetting(req, res, next) {
         );
 
         const [updated] = await req.prisma.$transaction(operations);
+
+        if (normalizedSettings.some(s => s.key === 'defaultReadPermissions')) {
+            const isAuthenticated = require('../middlewares/isAuthenticated');
+            isAuthenticated.invalidateDefaultReadPermissionsCache?.(ispId);
+        }
 
         res.json(updated);
     } catch (err) {
@@ -145,7 +128,7 @@ async function batchUpdateSettings(req, res, next) {
         const normalizedSettings = normalizeSettingsInput(Array.isArray(settings) ? settings : []);
 
         const operations = normalizedSettings.map(s =>
-            req.prisma.iSPSettings.upsert({
+            req.prisma.ISPSettings.upsert({
                 where: { key: s.key }, // Note: key must be unique per ISP if we want this simple, or scoped
                 update: { value: String(s.value), description: s.description, updatedAt: new Date() },
                 create: { key: s.key, value: String(s.value), description: s.description, ispId, updatedAt: new Date() }
@@ -154,6 +137,10 @@ async function batchUpdateSettings(req, res, next) {
 
         if (operations.length > 0) {
             await req.prisma.$transaction(operations);
+        }
+        if (normalizedSettings.some(s => s.key === 'defaultReadPermissions')) {
+            const isAuthenticated = require('../middlewares/isAuthenticated');
+            isAuthenticated.invalidateDefaultReadPermissionsCache?.(ispId);
         }
         res.json({ message: 'Settings updated successfully' });
     } catch (err) {
@@ -341,7 +328,7 @@ function normalizePool(input) {
 }
 
 async function readRadiusPools(prisma, ispId) {
-    const setting = await prisma.iSPSettings.findUnique({ where: { key: RADIUS_POOLS_KEY(ispId) } });
+    const setting = await prisma.ISPSettings.findUnique({ where: { key: RADIUS_POOLS_KEY(ispId) } });
     if (!setting?.value) return [];
     try {
         const parsed = JSON.parse(setting.value);
@@ -353,7 +340,7 @@ async function readRadiusPools(prisma, ispId) {
 
 async function writeRadiusPools(prisma, ispId, pools) {
     const value = JSON.stringify(pools.map(normalizePool).filter(Boolean));
-    return prisma.iSPSettings.upsert({
+    return prisma.ISPSettings.upsert({
         where: { key: RADIUS_POOLS_KEY(ispId) },
         update: { value, description: 'RADIUS framed pool values', updatedAt: new Date() },
         create: { key: RADIUS_POOLS_KEY(ispId), value, description: 'RADIUS framed pool values', ispId, updatedAt: new Date() }
@@ -402,150 +389,208 @@ async function deleteRadiusPool(req, res, next) {
     }
 }
 
+async function getKhaltiConfiguration(req, res, next) {
+    try {
+        const service = await req.prisma.iSPService.findFirst({
+            where: { ispId: req.ispId, service: { code: 'KHALTI' }, isDeleted: false },
+            include: { credentials: true }
+        });
+        const cfg = service?.config && typeof service.config === 'object' ? service.config : {};
+        const creds = Array.isArray(service?.credentials) ? service.credentials : [];
+        const hasSecret = Boolean(creds.find(c => String(c.key || '').toLowerCase().includes('secret') && c.value));
+        const envCred = creds.find(c => ['env', 'environment', 'mode'].includes(String(c.key || '').toLowerCase()))?.value;
+        const websiteCred = creds.find(c => String(c.key || '').toLowerCase().includes('website'))?.value;
+        res.json({
+            epayEnabled: cfg.epayEnabled !== false && Boolean(service?.isEnabled),
+            env: cfg.env || envCred || 'production',
+            websiteUrl: cfg.websiteUrl || websiteCred || '',
+            returnUrl: cfg.returnUrl || '',
+            secretKeyConfigured: hasSecret,
+            serviceEnabled: Boolean(service?.isActive && service?.isEnabled)
+        });
+    } catch (err) { next(err); }
+}
+
+async function saveKhaltiConfiguration(req, res, next) {
+    try {
+        if (!isSystemAdmin(req)) {
+            return res.status(403).json({ error: 'Only system administrators can configure Khalti.' });
+        }
+        const { epayEnabled, env, websiteUrl, returnUrl, secretKey } = req.body || {};
+        const origin = String(req.headers.origin || `${req.protocol}://${req.get('host')}` || process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '');
+        const resolvedWebsiteUrl = String(websiteUrl || '').trim() || origin;
+        const resolvedReturnUrl = String(returnUrl || '').trim() || `${resolvedWebsiteUrl}/payment/khalti/callback`;
+
+        let catalog = await req.prisma.service.findFirst({ where: { code: 'KHALTI' } });
+        if (!catalog) {
+            catalog = await req.prisma.service.create({
+                data: {
+                    name: 'Khalti',
+                    code: 'KHALTI',
+                    description: 'Khalti ePayment v2 digital payment gateway',
+                    category: 'PAYMENT',
+                    iconUrl: '/icons/khalti.svg',
+                    isActive: true
+                }
+            });
+        }
+        let service = await req.prisma.iSPService.findFirst({
+            where: { ispId: req.ispId, serviceId: catalog.id, isDeleted: false }
+        });
+        const currentConfig = service?.config && typeof service.config === 'object' ? service.config : {};
+        const nextConfig = {
+            ...currentConfig,
+            epayEnabled: Boolean(epayEnabled),
+            env: env === 'sandbox' ? 'sandbox' : 'production',
+            websiteUrl: resolvedWebsiteUrl,
+            returnUrl: resolvedReturnUrl
+        };
+
+        if (!service) {
+            service = await req.prisma.iSPService.create({
+                data: {
+                    ispId: req.ispId,
+                    serviceId: catalog.id,
+                    isActive: true,
+                    isEnabled: Boolean(epayEnabled),
+                    config: nextConfig
+                }
+            });
+        } else {
+            service = await req.prisma.iSPService.update({
+                where: { id: service.id },
+                data: {
+                    isActive: true,
+                    isEnabled: Boolean(epayEnabled),
+                    config: nextConfig
+                }
+            });
+        }
+
+        const upsertCred = async (key, value) => {
+            if (value === undefined || value === null || value === '') return;
+            const existing = await req.prisma.serviceCredential.findFirst({
+                where: { ispServiceId: service.id, key }
+            });
+            if (existing) {
+                await req.prisma.serviceCredential.update({
+                    where: { id: existing.id },
+                    data: { value: String(value) }
+                });
+            } else {
+                await req.prisma.serviceCredential.create({
+                    data: { ispServiceId: service.id, key, value: String(value) }
+                });
+            }
+        };
+
+        if (secretKey) await upsertCred('secret_key', String(secretKey).trim());
+        await upsertCred('env', nextConfig.env);
+        if (nextConfig.websiteUrl) await upsertCred('website_url', nextConfig.websiteUrl);
+
+        res.json({ success: true, message: 'Khalti configuration saved' });
+    } catch (err) { next(err); }
+}
+
+async function getCalendarSystem(req, res, next) {
+    try {
+        const setting = await req.prisma.ISPSettings.findFirst({
+            where: { ispId: req.ispId, key: 'defaultCalendarSystem' }
+        });
+        const system = String(setting?.value || 'AD').toUpperCase() === 'BS' ? 'BS' : 'AD';
+        res.json({ system });
+    } catch (err) { next(err); }
+}
+
+const whatsappService = require('../services/whatsapp.service');
+const databaseBackupService = require('../services/database-backup.service');
+
 async function getWhatsAppSettings(req, res, next) {
+    try { res.json({ success: true, data: await whatsappService.getSettings(req.ispId) }); } catch (err) { next(err); }
+}
+async function getWhatsAppStatus(req, res, next) {
+    try { res.json({ success: true, data: await whatsappService.getStatus(req.ispId) }); } catch (err) { next(err); }
+}
+async function sendCustomWhatsAppMessage(req, res, next) {
     try {
-        const data = await whatsappService.getSettings(req.ispId);
-        res.json(data);
+        const roleName = String(req.user?.role || '').toLowerCase();
+        const isAdmin = ['administrator', 'admin', 'super admin', 'superadmin', 'isp_admin', 'isp admin'].includes(roleName);
+        const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+        const canSend = isAdmin || ['customer_send_sms', 'communication_messaging', 'settings_update'].some(p => perms.includes(p));
+        if (!canSend) {
+            return res.status(403).json({ success: false, message: 'You do not have permission to send custom WhatsApp messages.' });
+        }
+        const { customerId = null, phone, message } = req.body || {};
+        const result = await whatsappService.sendCustomCustomerMessage(req.prisma, req.ispId, {
+            customerId,
+            phone,
+            message,
+            userId: req.user?.id || null
+        });
+        res.json({ success: true, data: result });
     } catch (err) {
-        next(err);
+        res.status(400).json({ success: false, message: err.message || 'Failed to send WhatsApp message' });
     }
 }
-
 async function updateWhatsAppSettings(req, res, next) {
-    try {
-        if (!isSystemAdmin(req)) {
-            return res.status(403).json({ error: 'Only system administrators can update WhatsApp configurations.' });
-        }
-        const data = await whatsappService.updateSettings(req.ispId, req.body);
-        res.json(data);
-    } catch (err) {
-        next(err);
-    }
+    try { res.json({ success: true, data: await whatsappService.updateSettings(req.ispId, req.body || {}) }); } catch (err) { next(err); }
 }
-
 async function generateWhatsAppQr(req, res, next) {
-    try {
-        if (!isSystemAdmin(req)) {
-            return res.status(403).json({ error: 'Only system administrators can manage WhatsApp sessions.' });
-        }
-        const data = await whatsappService.generateQrSession(req.ispId);
-        res.json(data);
-    } catch (err) {
-        next(err);
-    }
+    try { res.json({ success: true, data: await whatsappService.generateQrSession(req.ispId) }); } catch (err) { next(err); }
 }
-
 async function disconnectWhatsAppQr(req, res, next) {
-    try {
-        if (!isSystemAdmin(req)) {
-            return res.status(403).json({ error: 'Only system administrators can manage WhatsApp sessions.' });
-        }
-        const data = await whatsappService.disconnectQrSession(req.ispId);
-        res.json(data);
-    } catch (err) {
-        next(err);
-    }
+    try { res.json({ success: true, data: await whatsappService.disconnectQrSession(req.ispId) }); } catch (err) { next(err); }
 }
-
 async function simulateWhatsAppQrScan(req, res, next) {
-    try {
-        if (!isSystemAdmin(req)) {
-            return res.status(403).json({ error: 'Only system administrators can manage WhatsApp sessions.' });
-        }
-        const data = await whatsappService.simulateQrScan(req.ispId);
-        res.json(data);
-    } catch (err) {
-        next(err);
-    }
+    try { res.json({ success: true, data: await whatsappService.simulateQrScan(req.ispId, req.body?.phoneNumber) }); } catch (err) { next(err); }
 }
-
 async function listWhatsAppChats(req, res, next) {
-    try {
-        res.json(await whatsappService.listConversations(req.ispId));
-    } catch (err) { next(err); }
+    try { res.json({ success: true, data: await whatsappService.listConversations(req.ispId) }); } catch (err) { next(err); }
 }
-
 async function getWhatsAppChatMessages(req, res, next) {
-    try {
-        res.json(await whatsappService.getConversationMessages(req.ispId, req.params.phone));
-    } catch (err) { next(err); }
+    try { res.json({ success: true, data: await whatsappService.getConversationMessages(req.ispId, req.params.phone) }); } catch (err) { next(err); }
 }
-
 async function sendWhatsAppChatMessage(req, res, next) {
-    try {
-        const data = await whatsappService.sendChatMessage(req.ispId, req.params.phone, req.body?.body, req.user?.id);
-        res.json(data);
-    } catch (err) { next(err); }
+    try { res.json({ success: true, data: await whatsappService.sendChatMessage(req.ispId, req.params.phone, req.body?.message || req.body?.body || '') }); } catch (err) { next(err); }
 }
-
 async function listWhatsAppAutomationRules(req, res, next) {
-    try {
-        res.json(await whatsappService.listAutomationRules(req.ispId));
-    } catch (err) { next(err); }
+    try { res.json({ success: true, data: await whatsappService.listAutomationRules(req.ispId) }); } catch (err) { next(err); }
 }
-
 async function saveWhatsAppAutomationRule(req, res, next) {
-    try {
-        if (!isSystemAdmin(req)) return res.status(403).json({ error: 'Only system administrators can manage WhatsApp automation.' });
-        res.json(await whatsappService.saveAutomationRule(req.ispId, req.body));
-    } catch (err) { next(err); }
+    try { res.json({ success: true, data: await whatsappService.saveAutomationRule(req.ispId, req.body || {}) }); } catch (err) { next(err); }
 }
-
 async function deleteWhatsAppAutomationRule(req, res, next) {
-    try {
-        if (!isSystemAdmin(req)) return res.status(403).json({ error: 'Only system administrators can manage WhatsApp automation.' });
-        res.json(await whatsappService.deleteAutomationRule(req.ispId, req.params.id));
-    } catch (err) { next(err); }
+    try { res.json({ success: true, data: await whatsappService.deleteAutomationRule(req.ispId, req.params.id) }); } catch (err) { next(err); }
 }
 
 async function getDatabaseBackupSettings(req, res, next) {
-    try {
-        if (!canManageDatabaseBackups(req)) {
-            return res.status(403).json({ error: 'Only system administrators can access full database backups.' });
-        }
-        res.json(await databaseBackupService.getConfig(req.ispId));
-    } catch (err) { next(err); }
+    try { res.json({ success: true, data: await databaseBackupService.getConfig() }); } catch (err) { next(err); }
 }
-
 async function updateDatabaseBackupSettings(req, res, next) {
-    try {
-        if (!canManageDatabaseBackups(req)) {
-            return res.status(403).json({ error: 'Only system administrators can configure full database backups.' });
-        }
-        res.json(await databaseBackupService.saveConfig(req.ispId, req.body));
-    } catch (err) {
-        if (/valid|must|between|required/i.test(err.message)) return res.status(400).json({ error: err.message });
-        next(err);
-    }
+    try { res.json({ success: true, data: await databaseBackupService.saveConfig(req.body || {}, req.user?.id) }); } catch (err) { next(err); }
 }
-
 async function runDatabaseBackupNow(req, res, next) {
-    try {
-        if (!canManageDatabaseBackups(req)) {
-            return res.status(403).json({ error: 'Only system administrators can run full database backups.' });
-        }
-        const data = await databaseBackupService.runBackup(req.ispId, { trigger: 'manual' });
-        res.json({ success: true, message: 'Database backup created and emailed successfully.', data });
-    } catch (err) {
-        if (/already running|configure a valid/i.test(err.message)) return res.status(409).json({ error: err.message });
-        next(err);
-    }
+    try { res.json({ success: true, data: await databaseBackupService.runBackup({ trigger: 'MANUAL', userId: req.user?.id }) }); } catch (err) { next(err); }
 }
 
 module.exports = {
     getSettings,
-    getCalendarSystem,
     updateSetting,
     batchUpdateSettings,
     generateEsewaBase64,
     getEsewaConfiguration,
     saveEsewaConfiguration,
+    getKhaltiConfiguration,
+    saveKhaltiConfiguration,
     getExternalPaymentConfiguration,
     saveExternalPaymentConfiguration,
     listRadiusPools,
     upsertRadiusPool,
     deleteRadiusPool,
+    getCalendarSystem,
     getWhatsAppSettings,
+    getWhatsAppStatus,
+    sendCustomWhatsAppMessage,
     updateWhatsAppSettings,
     generateWhatsAppQr,
     disconnectWhatsAppQr,

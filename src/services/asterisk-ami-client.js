@@ -13,10 +13,13 @@ class AsteriskAmiClient extends EventEmitter {
     this.pendingActions = new Map();
     this.buffer = '';
     this.reconnectAttempts = 0;
+    this.stopped = false;
+    this.authFailed = false;
+    this.lastError = null;
   }
 
   connect() {
-    if (this.socket) return;
+    if (this.socket || this.stopped || this.authFailed) return;
     
     this.socket = new net.Socket();
     this.socket.setTimeout(10000);
@@ -37,11 +40,15 @@ class AsteriskAmiClient extends EventEmitter {
         if (res.Response === 'Success' || res.Message === 'Authentication accepted') {
           console.log('[AMI CLIENT] Authentication successful');
           this.connected = true;
+          this.authFailed = false;
+          this.lastError = null;
           this.reconnectAttempts = 0;
           this.startPing();
           this.emit('connected');
         } else {
-          console.error('[AMI CLIENT] Authentication failed:', res.Message);
+          console.warn('[AMI CLIENT] Authentication failed:', res.Message, '— pausing AMI auto-reconnect (check manager.conf permit subnet).');
+          this.authFailed = true;
+          this.lastError = `${res.Message || 'Authentication failed'} — check permit subnet in /etc/asterisk/manager.conf on ${host}`;
           this.disconnect();
         }
       }).catch(err => {
@@ -235,17 +242,20 @@ class AsteriskAmiClient extends EventEmitter {
       this.socket.destroy();
       this.socket = null;
     }
+    if (this.stopped || this.authFailed) return;
     if (!this.reconnectTimer) {
-      const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts++), 30000);
+      const delay = Math.min(2000 * Math.pow(2, this.reconnectAttempts++), 60000);
       console.log(`[AMI CLIENT] Scheduling reconnect in ${delay / 1000}s (Attempt ${this.reconnectAttempts})`);
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null;
         this.connect();
       }, delay);
+      if (typeof this.reconnectTimer.unref === 'function') this.reconnectTimer.unref();
     }
   }
 
   disconnect() {
+    this.stopped = true;
     this.connected = false;
     if (this.pingTimer) clearInterval(this.pingTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);

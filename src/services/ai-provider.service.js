@@ -3,6 +3,7 @@ class AiProvider {
 }
 
 const { buildSystemPrompt } = require('./ai-prompt-builder.service');
+const { formatAiOperationResponse } = require('./ai-response-formatter.service');
 
 const usageFrom = (message, output, provider, model) => ({
   content: output,
@@ -26,8 +27,14 @@ const geminiSchema = schema => {
   if(source.description)result.description=String(source.description);
   if(Array.isArray(source.enum))result.enum=source.enum.map(String);
   if(Array.isArray(source.required)&&source.required.length)result.required=source.required.map(String);
-  if(source.properties&&typeof source.properties==='object')result.properties=Object.fromEntries(Object.entries(source.properties).map(([key,value])=>[key,geminiSchema(value)]));
-  if(source.items)result.items=geminiSchema(source.items);
+  if(source.properties&&typeof source.properties==='object'&&Object.keys(source.properties).length){
+    result.properties=Object.fromEntries(Object.entries(source.properties).map(([key,value])=>[key,geminiSchema(value)]));
+  }
+  if(result.type==='ARRAY'){
+    result.items=source.items?geminiSchema(source.items):{type:'STRING'};
+  }else if(source.items){
+    result.items=geminiSchema(source.items);
+  }
   return result;
 };
 const geminiTools = tools => [{functionDeclarations:(tools || []).map(tool=>({name:tool.name,description:tool.description,parameters:geminiSchema(tool.inputSchema)}))}];
@@ -44,83 +51,198 @@ const providerSignal = () => AbortSignal.timeout(Math.max(1000,Number(process.en
 class GeminiProvider extends AiProvider {
   constructor(key, options = {}) {
     super();
-    this.key = key;
+    this.key = String(key || '').trim();
+    this.isVertexExpressKey = this.key.startsWith('AQ.');
     this.baseUrl = options.baseUrl || 'https://generativelanguage.googleapis.com';
-    this.apiVersion = /^v1beta$/i.test(String(options.apiVersion || '')) ? options.apiVersion : 'v1beta';
-    this.defaultModel = options.model || 'gemini-2.5-flash';
+    this.apiVersion = /^v1(beta)?$/i.test(String(options.apiVersion || '')) ? options.apiVersion : 'v1beta';
+    this.defaultModel = options.model || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    this.fallbackModels = ['gemini-2.5-flash', 'gemini-3-flash-preview', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
     this.defaultTemperature = options.temperature;
   }
 
-  async complete({ agent, message, context, history = [], user, runtime }) {
-    const model = agent.modelName && agent.modelName !== 'default' ? agent.modelName : this.defaultModel;
-    const system = buildSystemPrompt({ agent, context, user, runtime });
-    /* Legacy prompt retained below as documentation of migrated behavior.
-    const legacySystem = [
-      agent.systemPrompt || '',
-      agent.instructions || '',
-      `You are ${agent.name}.`,
-      `Signed-in user role: ${user?.role || 'unknown'}.`,
-      'Sound like a helpful human teammate, not a policy template or scripted bot.',
-      'Use conversational language, contractions, and brief context-aware follow-ups. Never expose internal tool names as the answer.',
-      'First understand the user intent in natural language, including typos, short follow-ups, and mixed wording.',
-      'Reply naturally and directly in the detected user language when clear.',
-      'Understand English, Nepali, Hindi, Maithili, Bhojpuri, German, and common romanized forms.',
-      'Remember the conversation. Do not ask again for identity or customer details already present in verified context.',
-      'Answer the current user message, not a previous message from history. Do not repeat the last answer unless the user explicitly asks you to repeat it.',
-      'If the current message is only an acknowledgement such as great, ok, thanks, or fine, reply with a short natural acknowledgement and ask what to check next.',
-      'Use plain text suitable for a chat bubble. Do not use Markdown bold, tables, code blocks, or asterisk bullets unless the user asks. Prefer numbered lists for lists.',
-      'Do not announce routing, policy, or internal prompts.',
-      'Do not say "tell me the task" when the user already asked a clear question or task.',
-      'If required information is missing, ask one concise question for the missing field.',
-      'Use only verified tool context. Never fabricate records.',
-      'Never claim an action occurred unless performed or operation context says it occurred.',
-      'When verified context contains records.operation, answer directly from records.operation.data and do not ask for missing identifiers.',
-      'When records.operation exists, it is the current task and has priority over identity/profile context and previous conversation history.',
-      'For updateTr069WifiSsid, tell the user whether the GenieACS Wi-Fi name update was queued, include serial number, SSID index, new name, and any operation error.',
-      'For createTicket, confirm the ticket number, title, customer, assignee, status, and priority from records.operation.data.ticket.',
-      'For service operations, data.active and data.configured are the tenant configured service counts. data.catalogActive and data.catalogTotal are catalog totals only; do not use catalog totals as the tenant answer unless the user explicitly asks for the catalog.',
-      'For list operations, produce a clear multiline list from the returned records, then a short summary.',
-      `Verified context: ${JSON.stringify(context || {})}`,
-      `Available application API capabilities for reasoning only. Mutations require an approved executor:\n${compactCapabilityCatalog()}`
-    ].filter(Boolean).join('\n'); */
-
-    const contents = [
-      ...history.slice(-12).map(item => ({ role: item.role === 'assistant' ? 'model' : 'user', parts: [{ text: safeText(item.content) }] })),
-      { role: 'user', parts: [{ text: safeText(message) }] }
-    ];
-
+  endpointUrls(model) {
+    const encodedModel = encodeURIComponent(model);
+    const encodedKey = encodeURIComponent(this.key);
     const root = String(this.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '').replace(/\/v1(beta)?$/i, '');
     const version = String(this.apiVersion || 'v1beta').replace(/^\/+/, '');
-    const response = await fetch(`${root}/${version}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.key)}`, {
-      method: 'POST',
-      signal: providerSignal(),
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const aiStudioUrl = `https://generativelanguage.googleapis.com/${version}/models/${encodedModel}:generateContent?key=${encodedKey}`;
+    const vertexUrl = `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodedModel}:generateContent?key=${encodedKey}`;
+    if (root.includes('aiplatform.googleapis.com')) {
+      return [vertexUrl, aiStudioUrl];
+    }
+    if (!root.includes('generativelanguage.googleapis.com')) {
+      return [`${root}/${version}/models/${encodedModel}:generateContent?key=${encodedKey}`];
+    }
+    return [aiStudioUrl];
+  }
+
+  async callGenerateContent(primaryModel, body, label) {
+    const models = [...new Set([primaryModel || this.defaultModel, ...this.fallbackModels])];
+    let lastError = null;
+    for (const model of models) {
+      const requestBody = {
+        ...body,
+        generationConfig: {
+          ...(body.generationConfig || {}),
+          ...(/^gemini-2\.5-flash$/i.test(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {})
+        }
+      };
+      if (!/^gemini-2\.5-flash$/i.test(model) && requestBody.generationConfig?.thinkingConfig) {
+        delete requestBody.generationConfig.thinkingConfig;
+      }
+      for (const url of this.endpointUrls(model)) {
+        let response;
+        try {
+          response = await fetch(url, {
+            method: 'POST',
+            signal: providerSignal(),
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(requestBody)
+          });
+        } catch (err) {
+          lastError = err;
+          continue;
+        }
+        if (response.ok) {
+          return { data: await response.json(), model };
+        }
+        let detail = '';
+        try {
+          const errBody = await response.json();
+          detail = String(errBody?.error?.message || errBody?.message || '').replace(/\s+/g, ' ').slice(0, 500);
+        } catch {}
+        lastError = new Error(`${label} returned ${response.status}${detail ? `: ${detail}` : ''}`);
+        if (response.status === 400) {
+          // Try next fallback model if this specific model rejected a config/tool feature
+          break;
+        }
+        if (![403, 404, 429, 500, 503].includes(response.status)) throw lastError;
+      }
+      if (lastError && /CONSUMER_SUSPENDED|API_KEY_INVALID|has been suspended/i.test(lastError.message)) {
+        break;
+      }
+    }
+    throw lastError || new Error(`${label} failed`);
+  }
+
+  buildContents(history = [], message = '', toolHistory = []) {
+    const raw = [
+      ...history
+        .slice(-10)
+        .filter(item => item && String(item.content || '').trim())
+        .map(item => ({ role: item.role === 'assistant' ? 'model' : 'user', parts: [{ text: safeText(item.content).slice(0, 4000) }] })),
+      { role: 'user', parts: [{ text: safeText(message || 'Please help with my request.').slice(0, 6000) }] }
+    ];
+    // Gemini requires alternating user/model turns for text history
+    const merged = [];
+    for (const turn of raw) {
+      if (merged.length && merged[merged.length - 1].role === turn.role) {
+        merged[merged.length - 1].parts.push(...turn.parts);
+      } else {
+        merged.push(turn);
+      }
+    }
+    if (merged.length && merged[0].role === 'model') {
+      merged.unshift({ role: 'user', parts: [{ text: 'Hello' }] });
+    }
+    // Group parallel tool calls from the same model turn into one `model` turn + one `user` turn (required by Gemini 3 thoughtSignature rules)
+    let idx = 0;
+    while (idx < toolHistory.length) {
+      const groupStep = toolHistory[idx].step ?? idx;
+      const group = [];
+      while (idx < toolHistory.length && (toolHistory[idx].step ?? idx) === groupStep) {
+        group.push(toolHistory[idx]);
+        idx += 1;
+      }
+      const modelParts = group.map(item => ({
+        functionCall: { name: item.name, args: item.arguments || {} },
+        ...(item.thoughtSignature ? { thoughtSignature: item.thoughtSignature } : {})
+      }));
+      const userParts = group.map(item => ({
+        functionResponse: { name: item.name, response: { result: item.result ?? null } }
+      }));
+      merged.push({ role: 'model', parts: modelParts }, { role: 'user', parts: userParts });
+    }
+    return merged;
+  }
+
+  extractText(parts = []) {
+    return (parts || [])
+      .filter(part => !part.thought && typeof part.text === 'string')
+      .map(part => part.text)
+      .join('')
+      .trim();
+  }
+
+  async complete({ agent, message, context, history = [], user, runtime }) {
+    const requestedModel = agent.modelName && agent.modelName !== 'default' ? agent.modelName : this.defaultModel;
+    const system = buildSystemPrompt({ agent, context, user, runtime });
+    const contents = this.buildContents(history, message);
+    const { data, model } = await this.callGenerateContent(requestedModel, {
+      systemInstruction: { parts: [{ text: system }] },
+      contents,
+      generationConfig: {
+        temperature: agent.temperature ?? this.defaultTemperature ?? 0.25,
+        maxOutputTokens: Math.max(1024, agent.maxTokens || 4096),
+        thinkingConfig: { thinkingBudget: 0 }
+      }
+    }, 'Gemini provider');
+    let output = this.extractText(data.candidates?.[0]?.content?.parts);
+    if (!output) {
+      // Retry once with flash-lite-latest if primary candidate returned empty parts
+      const retry = await this.callGenerateContent('gemini-flash-lite-latest', {
         systemInstruction: { parts: [{ text: system }] },
         contents,
-        generationConfig: { temperature: agent.temperature ?? this.defaultTemperature ?? 0.2, maxOutputTokens: agent.maxTokens || 4096 }
-      })
-    });
-    if (!response.ok) await throwProviderError(response,'Gemini provider');
-    const data = await response.json();
-    const output = data.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
-    if (!output) throw new Error('Gemini returned an empty response');
-    return usageFrom(message, output, 'gemini', model);
+        generationConfig: { temperature: 0.25, maxOutputTokens: 2048 }
+      }, 'Gemini provider');
+      output = this.extractText(retry.data.candidates?.[0]?.content?.parts);
+      if (!output) throw new Error('Gemini returned an empty response');
+      return usageFrom(message, output, 'gemini', retry.model);
+    }
+    const result = usageFrom(message, output, 'gemini', model);
+    if (data.usageMetadata) {
+      result.usage = {
+        inputTokens: data.usageMetadata.promptTokenCount || result.usage.inputTokens,
+        outputTokens: data.usageMetadata.candidatesTokenCount || result.usage.outputTokens,
+        totalTokens: data.usageMetadata.totalTokenCount || result.usage.totalTokens,
+        estimatedCost: 0
+      };
+    }
+    return result;
   }
 
   async detectIntent({message,state,history=[],authorizedTools=[]}) {
-    const model=this.defaultModel,root=String(this.baseUrl).replace(/\/+$/,'').replace(/\/v1(beta)?$/i,''),version=String(this.apiVersion).replace(/^\/+/, '');
-    const response=await fetch(`${root}/${version}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.key)}`,{method:'POST',signal:providerSignal(),headers:{'Content-Type':'application/json'},body:JSON.stringify({systemInstruction:{parts:[{text:intentInstruction}]},contents:[{role:'user',parts:[{text:JSON.stringify({message,state,history:history.map(x=>({role:x.role,content:x.content})),authorizedTools})}]}],generationConfig:{temperature:0,responseMimeType:'application/json',maxOutputTokens:800}})});
-    if(!response.ok)await throwProviderError(response,'Gemini intent');const data=await response.json();const text=data.candidates?.[0]?.content?.parts?.map(part=>part.text||'').join('');return JSON.parse(text);
+    const { data } = await this.callGenerateContent(this.defaultModel, {
+      systemInstruction:{parts:[{text:intentInstruction}]},
+      contents:[{role:'user',parts:[{text:JSON.stringify({message,state,history:history.slice(-6).map(x=>({role:x.role,content:String(x.content||'').slice(0,400)})),authorizedTools})}]}],
+      generationConfig:{temperature:0,responseMimeType:'application/json',maxOutputTokens:800,thinkingConfig:{thinkingBudget:0}}
+    }, 'Gemini intent');
+    const text=this.extractText(data.candidates?.[0]?.content?.parts);
+    return JSON.parse(text);
   }
 
   async completeWithTools({agent,message,context,history=[],user,runtime,tools=[],toolHistory=[]}) {
-    const model=agent.modelName&&agent.modelName!=='default'?agent.modelName:this.defaultModel;
-    const contents=[...history.slice(-12).map(item=>({role:item.role==='assistant'?'model':'user',parts:[{text:safeText(item.content)}]})),{role:'user',parts:[{text:safeText(message)}]},...toolHistory.flatMap(item=>[{role:'model',parts:[{functionCall:{name:item.name,args:item.arguments}}]},{role:'user',parts:[{functionResponse:{name:item.name,response:{result:item.result}}}]}])];
-    const root=String(this.baseUrl).replace(/\/+$/,'').replace(/\/v1(beta)?$/i,''),version=String(this.apiVersion).replace(/^\/+/, '');
-    const response=await fetch(`${root}/${version}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.key)}`,{method:'POST',signal:providerSignal(),headers:{'Content-Type':'application/json'},body:JSON.stringify({systemInstruction:{parts:[{text:buildSystemPrompt({agent,context,user,runtime})}]},contents,...(tools.length?{tools:geminiTools(tools),toolConfig:{functionCallingConfig:{mode:'AUTO'}}}:{}),generationConfig:{temperature:agent.temperature??.2,maxOutputTokens:agent.maxTokens||4096}})});
-    if(!response.ok)await throwProviderError(response,'Gemini tool calling');const data=await response.json(),parts=data.candidates?.[0]?.content?.parts||[];
-    return {content:parts.map(part=>part.text||'').join('').trim(),toolCalls:parts.filter(part=>part.functionCall).map((part,index)=>({id:`gemini-${index}`,name:part.functionCall.name,arguments:part.functionCall.args||{}})),provider:'gemini',model,usage:{inputTokens:data.usageMetadata?.promptTokenCount||0,outputTokens:data.usageMetadata?.candidatesTokenCount||0,totalTokens:data.usageMetadata?.totalTokenCount||0,estimatedCost:0}};
+    const requestedModel=agent.modelName&&agent.modelName!=='default'?agent.modelName:this.defaultModel;
+    const contents=this.buildContents(history, message, toolHistory);
+    const { data, model } = await this.callGenerateContent(requestedModel, {
+      systemInstruction:{parts:[{text:buildSystemPrompt({agent,context,user,runtime})}]},
+      contents,
+      ...(tools.length?{tools:geminiTools(tools),toolConfig:{functionCallingConfig:{mode:'AUTO'}}}:{}),
+      generationConfig:{temperature:agent.temperature??0.25,maxOutputTokens:Math.max(1024,agent.maxTokens||4096),thinkingConfig:{thinkingBudget:0}}
+    }, 'Gemini tool calling');
+    const parts=data.candidates?.[0]?.content?.parts||[];
+    return {
+      content:this.extractText(parts),
+      toolCalls:parts.filter(part=>part.functionCall).map((part,index)=>({id:`gemini-${index}`,name:part.functionCall.name,arguments:part.functionCall.args||{},thoughtSignature:part.thoughtSignature||null})),
+      provider:'gemini',
+      model,
+      usage:{
+        inputTokens:data.usageMetadata?.promptTokenCount||0,
+        outputTokens:data.usageMetadata?.candidatesTokenCount||0,
+        totalTokens:data.usageMetadata?.totalTokenCount||0,
+        estimatedCost:0
+      }
+    };
   }
 }
 
@@ -395,19 +517,23 @@ class LegacySafeFallbackProvider extends AiProvider {
 class SafeFallbackProvider extends AiProvider {
   async complete({agent,message='',context,user}) {
     const records=context?.records||{},operation=records.operation,state=records.conversationState||{},text=String(message).toLowerCase();
-    let output;
-    if(context?.kind==='GREETING')output=`Hi${records.user?.name||user?.name?` ${records.user?.name||user?.name}`:''}! How can I help?`;
-    else if(/\b(who am i|my (?:actual |real )?name|do you know my name|my profile)\b/.test(text)&&records.user){const name=records.user.name||records.user.email;output=`Your Kashtrix profile is registered as ${name}${records.user.email?` (${records.user.email})`:''}. Your role is ${records.user.roleName||user?.role||'user'}.`;}
-    else if(operation?.error)output=`I couldn't complete that verified operation: ${operation.error}`;
-    else if(operation?.approvalRequired)output=`This ${operation.operation||'operation'} is ready but requires approval before any change is made.`;
-    else if(operation?.operation==='listCustomers'&&Array.isArray(operation.data?.customers)){const customers=operation.data.customers;output=customers.length?`Customers (${customers.length} shown):\n${customers.map((customer,index)=>`${index+1}. ${customer.customerUniqueId||`Customer #${customer.id}`} - ${customer.fullName||'name unavailable'} - ${customer.status||'unknown'}`).join('\n')}`:'No customers were found.';}
-    else if(operation?.operation==='getCustomerDetail'&&operation.data?.customer){const c=operation.data.customer;output=`I found ${c.customerUniqueId} — ${c.fullName||'name unavailable'}. The account is ${c.status||'unknown'} and has ${operation.data.tr069Devices?.length||0} linked TR-069 device(s).`;}
-    else if(operation?.operation==='getTr069DeviceDetail'&&operation.data?.device){const d=operation.data.device;output=`TR-069 device ${d.serialNumber||d.id} is ${d.status||'unknown'}${d.ipAddress?` at ${d.ipAddress}`:''}.`;}
-    else if((operation?.operation==='listTickets'||operation?.operation==='listOpenTickets')&&Array.isArray(operation.data?.tickets)){const tickets=operation.data.tickets;output=tickets.length?`I found ${tickets.length} ticket(s):\n${tickets.map((ticket,index)=>`${index+1}. ${ticket.ticketNumber||ticket.id} — ${ticket.title} — ${ticket.status} — ${ticket.priority}`).join('\n')}`:`No support tickets were found${operation.data.customerRef?` for ${operation.data.customerRef}`:''}.`;}
-    else if(operation?.data)output=`I completed the verified ${operation.operation||'operation'} check. Result: ${JSON.stringify(operation.data)}`;
-    else if(state.pendingAction)output=`The ${state.pendingAction.actionType||'current action'} is still pending. You can confirm it or cancel it.`;
-    else output=`The configured AI provider is unavailable right now. I can still run approved, deterministic Kashtrix tools, but I need a specific customer, device, ticket, invoice, or operation.`;
-    return usageFrom(message,output,'safe-fallback','verified-local-v1');
+    let output, widgets = null;
+    if(context?.kind==='GREETING')output=`Hi${records.user?.name||user?.name?` ${records.user?.name||user?.name}`:''}! How can I help you today?`;
+    else if(/\b(who am i|my (?:actual |real )?name|do you know my name|my profile)\b/.test(text)&&records.user){const name=records.user.name||records.user.email;output=`Your Kashtrix profile is registered as **${name}**${records.user.email?` (${records.user.email})`:''}. Your role is **${records.user.roleName||user?.role||'user'}**.`;}
+    else if(operation){
+      const formatted = formatAiOperationResponse({ operation, message });
+      output = formatted?.content || 'I completed that check.';
+      widgets = formatted?.widgets?.length ? formatted.widgets : null;
+    }
+    else if(state.pendingAction)output=`The ${state.pendingAction.actionType||'current action'} is still pending. Would you like to confirm or cancel it?`;
+    else output=agent?.slug==='noc'
+      ?'I can check live device status, OLTs, TR-069 routers, NAS servers, onboard a MikroTik, or create VLANs and verify BNG connectivity. What would you like me to check?'
+      :agent?.slug==='billing'
+        ?'I can check total billing, pull the latest invoice, list pending/overdue invoices, or check customer payments. What would you like to see?'
+        :'I can look up live customers, invoices, tickets, network devices, OLTs, or queue multi-agent tasks. What should I check for you?';
+    const res = usageFrom(message,output,'safe-fallback','verified-local-v2');
+    if (widgets) res.widgets = widgets;
+    return res;
   }
 }
 
@@ -471,31 +597,32 @@ async function getGeminiServiceConfig(prisma, ispId) {
   }
 }
 
-function providerWithFallback(gemini) {
+function providerWithFallback(llm) {
   const fallback = new SafeFallbackProvider();
   return {
     async complete(input) {
       try {
-        return await gemini.complete(input);
+        return await llm.complete(input);
       } catch (error) {
+        console.error('[AI Provider Error - falling back]', error.message);
         const result = await fallback.complete(input);
-        return { ...result, content:`The configured AI provider is temporarily unavailable, so I used verified local operations only.\n\n${result.content}`, provider: 'safe-fallback', model: `provider-fallback:${result.model}`, providerError:error.message };
+        return { ...result, provider: 'safe-fallback', model: `provider-fallback:${result.model}`, providerError: error.message };
       }
     },
-    detectIntent(input){return gemini.detectIntent(input);},
-    completeWithTools(input){return gemini.completeWithTools(input);},
+    detectIntent(input){return llm.detectIntent(input);},
+    completeWithTools(input){return llm.completeWithTools(input);},
     dynamicProvider:true
   };
 }
 
 async function getProvider(options = {}) {
-  const openAiKey=process.env.OPENAI_API_KEY||process.env.OPENAI_COMPATIBLE_API_KEY;
-  if(openAiKey)return providerWithFallback(new OpenAICompatibleProvider(openAiKey,{baseUrl:process.env.OPENAI_BASE_URL,model:process.env.OPENAI_MODEL}));
-  const key = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY;
-  if (key) return providerWithFallback(new GeminiProvider(key));
-  const serviceConfig = await getGeminiServiceConfig(options.prisma, options.ispId);
-  if (serviceConfig?.key) return providerWithFallback(new GeminiProvider(serviceConfig.key, serviceConfig));
+  const geminiServiceConfig = await getGeminiServiceConfig(options.prisma, options.ispId);
+  if (geminiServiceConfig?.key) return providerWithFallback(new GeminiProvider(geminiServiceConfig.key, geminiServiceConfig));
+  const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+  if (geminiKey) return providerWithFallback(new GeminiProvider(geminiKey, { model: process.env.GEMINI_MODEL || 'gemini-2.5-flash' }));
+  const openAiKey = process.env.OPENAI_API_KEY || process.env.OPENAI_COMPATIBLE_API_KEY;
+  if (openAiKey) return providerWithFallback(new OpenAICompatibleProvider(openAiKey, { baseUrl: process.env.OPENAI_BASE_URL, model: process.env.OPENAI_MODEL }));
   return new SafeFallbackProvider();
 }
 
-module.exports = { AiProvider, GeminiProvider, OpenAICompatibleProvider, SafeFallbackProvider, getProvider };
+module.exports = { AiProvider, GeminiProvider, OpenAICompatibleProvider, SafeFallbackProvider, getProvider, getGeminiServiceConfig };

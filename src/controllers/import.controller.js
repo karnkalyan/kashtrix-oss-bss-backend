@@ -1,6 +1,34 @@
 const xlsx = require('xlsx');
 const bcrypt = require('bcrypt');
 const { ServiceFactory } = require('../lib/clients/ServiceFactory');
+
+function humanizeImportError(err) {
+    const raw = String(err?.message || err || 'Unknown error');
+    const code = err?.code;
+    if (code === 'P2002') {
+        const target = Array.isArray(err?.meta?.target) ? err.meta.target.join(', ') : (err?.meta?.target || 'record');
+        return `Duplicate entry already exists (${target})`;
+    }
+    if (code === 'P2003') {
+        return 'Missing or invalid referenced package, plan, or branch';
+    }
+    if (code === 'P2025') {
+        return 'Referenced record was not found';
+    }
+    if (/Unknown argument `([^`]+)`/i.test(raw)) {
+        const field = raw.match(/Unknown argument `([^`]+)`/i)?.[1];
+        return `Invalid import field "${field}" for package/plan`;
+    }
+    if (/Argument `([^`]+)` is missing/i.test(raw)) {
+        const field = raw.match(/Argument `([^`]+)` is missing/i)?.[1];
+        return `Missing required field: ${field}`;
+    }
+    if (/Invalid `prisma\.([^`]+)` invocation/i.test(raw)) {
+        const model = raw.match(/Invalid `prisma\.([^.`]+)/i)?.[1] || 'record';
+        return `Missing or invalid ${model} data in import row`;
+    }
+    return raw.split('\n').map(l => l.trim()).filter(Boolean).slice(-1)[0] || 'Import failed';
+}
 const { SERVICE_CODES } = require('../lib/serviceConstants');
 const { computeExpiryFromBase, computeStartFromExpiry, normalizeDurationString, atPlanBoundary, parseAnyDate } = require('../utils/dateHelper');
 const { formatRadiusExpiration } = require('../utils/radiusExpiration');
@@ -346,10 +374,10 @@ function parseServiceBoardsFromRow(row) {
         }
     }
 
-    // Fallback to separate columns: numberOfBoards, boardType, portsPerBoard, totalPorts
+    // Fallback to separate columns: numberOfBoards, boardType, portsPerBoard, totalPorts, Ports
     const numBoards = parseInt(row.numberOfBoards || row.serviceBoardsCount || row['Number of Service Boards'] || row['Service Board Count'] || '1', 10) || 1;
-    const defaultType = (row.boardType || row['Board Type'] || row.type || 'GPON').toString().toUpperCase();
-    const portsPerBoard = parseInt(row.portsPerBoard || row['Ports per Board'] || row.ports || '16', 10) || 16;
+    const defaultType = (row.boardType || row['Board Type'] || 'GPON').toString().toUpperCase();
+    const portsPerBoard = parseInt(row.portsPerBoard || row['Ports per Board'] || row.ports || row['Ports'] || '16', 10) || 16;
 
     const boards = [];
     for (let i = 1; i <= Math.min(numBoards, 32); i++) {
@@ -1251,7 +1279,7 @@ async function importBranches(req, res, next) {
                 rowNumber,
                 name: `${branchName}${subBranchName ? ` > ${subBranchName}` : ''}`,
                 status: 'failed',
-                message: `Failed: ${err.message}`
+                message: `Failed: ${humanizeImportError(err)}`
             });
             failedCount++;
         }
@@ -1374,7 +1402,7 @@ async function importPlans(req, res, next) {
                                     code: slugify(rawConnType),
                                     isActive: true,
                                     isDeleted: false,
-                                    ispId: ispId || 1
+                                    isp: { connect: { id: ispId || 1 } }
                                 }
                             });
                         }
@@ -1526,7 +1554,7 @@ async function importPlans(req, res, next) {
             const planPayload = {
                 planName: rawPlanName,
                 planCode,
-                connectionType: connectionTypeId,
+                ...(connectionTypeId ? { connectionTypeDetails: { connect: { id: connectionTypeId } } } : {}),
                 downSpeed,
                 upSpeed,
                 intUpload,
@@ -1554,12 +1582,16 @@ async function importPlans(req, res, next) {
                 maxDiscountCount,
                 description,
                 isActive: true,
-                isDeleted: false,
-                ispId: ispId || 1
+                isDeleted: false
             };
 
             if (!plan) {
-                plan = await prisma.PackagePlan.create({ data: planPayload });
+                plan = await prisma.PackagePlan.create({
+                    data: {
+                        ...planPayload,
+                        isp: { connect: { id: ispId || 1 } }
+                    }
+                });
             } else {
                 plan = await prisma.PackagePlan.update({
                     where: { id: plan.id },
@@ -1586,13 +1618,6 @@ async function importPlans(req, res, next) {
             let radiusSyncMessage = 'FreeRADIUS not configured';
             if (radiusClient) {
                 try {
-                    await radiusClient.createRadgroupcheck({
-                        groupname: plan.planCode,
-                        attribute: 'Auth-Type',
-                        op: ':=',
-                        value: 'Accept'
-                    }).catch(() => null);
-
                     const nasList = (cleanNasType || '').split(',').map(s => s.trim().toLowerCase());
                     const replyAttributes = [];
 
@@ -1701,7 +1726,7 @@ async function importPlans(req, res, next) {
                 rowNumber,
                 name: rawPlanName,
                 status: 'failed',
-                message: `Failed: ${err.message}`
+                message: `Failed: ${humanizeImportError(err)}`
             });
             failedCount++;
         }
@@ -2045,7 +2070,7 @@ async function importPackages(req, res, next) {
                         data: {
                             planName: rawPlanName,
                             planCode,
-                            connectionType: defaultConnectionType.id,
+                            ...(defaultConnectionType?.id ? { connectionTypeDetails: { connect: { id: defaultConnectionType.id } } } : {}),
                             downSpeed,
                             upSpeed,
                             dataLimit: row.dataLimit ? Number(row.dataLimit) : 0,
@@ -2057,7 +2082,7 @@ async function importPackages(req, res, next) {
                             fupLimitGb: row.fupLimitGb ? Number(row.fupLimitGb) : null,
                             isActive: true,
                             isDeleted: false,
-                            ispId: ispId || 1
+                            isp: { connect: { id: ispId || 1 } }
                         }
                     });
                 } else {
@@ -2072,46 +2097,8 @@ async function importPackages(req, res, next) {
                 }
             }
 
-            let radiusSyncMessage = 'FreeRADIUS not configured';
-            if (radiusClient) {
-                try {
-                    await radiusClient.createRadgroupcheck({
-                        groupname: plan.planCode,
-                        attribute: 'Auth-Type',
-                        op: ':=',
-                        value: 'Accept'
-                    }).catch(() => null);
-
-                    const mikrotikRateLimit = formatMikrotikRateLimit(upSpeed, downSpeed, row.priority || 8);
-                    const replyAttributes = [
-                        { attribute: 'Mikrotik-Rate-Limit', op: ':=', value: mikrotikRateLimit },
-                        { attribute: 'Framed-Protocol', op: ':=', value: 'PPP' },
-                        { attribute: 'Service-Type', op: ':=', value: 'Framed-User' }
-                    ];
-
-                    let firstReplyId = null;
-                    for (const attr of replyAttributes) {
-                        try {
-                            const res = await radiusClient.createRadgroupreply({
-                                groupname: plan.planCode,
-                                ...attr
-                            });
-                            if (!firstReplyId && res?.id) firstReplyId = res.id;
-                        } catch (attrErr) {}
-                    }
-
-                    if (firstReplyId) {
-                        await prisma.PackagePlan.update({
-                            where: { id: plan.id },
-                            data: { radgroupreplyId: firstReplyId }
-                        });
-                    }
-
-                    radiusSyncMessage = `FreeRADIUS Synced (Group: ${plan.planCode}, Rate: ${upSpeed}M/${downSpeed}M)`;
-                } catch (rSyncErr) {
-                    radiusSyncMessage = `FreeRADIUS Sync Warning: ${rSyncErr.message}`;
-                }
-            }
+            // Package & tariff import does not push to FreeRADIUS (only Internet Plans sync to FreeRADIUS)
+            let radiusSyncMessage = 'Handled at Internet Plan level';
 
             // Dynamically parse duration tiers from row
             const parsedDurationTiers = [];
@@ -2481,7 +2468,7 @@ async function importPackages(req, res, next) {
                 rowNumber,
                 name: packageReferenceName || rawPlanName,
                 status: 'failed',
-                message: `Failed: ${err.message}`
+                message: `Failed: ${humanizeImportError(err)}`
             });
             failedCount++;
         }
@@ -2712,7 +2699,7 @@ async function importLeads(req, res, next) {
                 rowNumber,
                 name: `${firstName} ${lastName}`,
                 status: 'failed',
-                message: `Failed: ${err.message}`
+                message: `Failed: ${humanizeImportError(err)}`
             });
             failedCount++;
         }
@@ -2992,46 +2979,125 @@ async function importCustomers(req, res, next) {
                         });
 
                         if (!plan) {
-                            const planCode = slugify(pkgName).replace(/[^A-Z0-9]/g, '').substring(0, 16) || `PLAN${Date.now()}`;
                             const speedMbps = extractSpeedMbps(pkgName) || 100;
+                            const existingCode = await prisma.PackagePlan.findFirst({
+                                where: { planCode: pkgName },
+                                select: { id: true }
+                            });
+                            const planCode = existingCode
+                                ? `${slugify(pkgName).replace(/[^A-Z0-9-]/g, '').substring(0, 24)}-${Date.now().toString().slice(-4)}`
+                                : pkgName;
+
+                            const ftthConn = await prisma.ConnectionType.findFirst({
+                                where: {
+                                    isDeleted: false,
+                                    ...(ispId ? { ispId } : {}),
+                                    OR: [{ name: { contains: 'FTTH' } }, { code: { contains: 'FTTH' } }]
+                                },
+                                select: { id: true }
+                            }) || await prisma.ConnectionType.findFirst({
+                                where: { isDeleted: false, ...(ispId ? { ispId } : {}) },
+                                select: { id: true }
+                            });
+
                             plan = await prisma.PackagePlan.create({
                                 data: {
                                     planName: pkgName,
                                     planCode,
-                                    serviceType: (row.serviceType || 'fiber').toString().trim().toLowerCase(),
-                                    downloadSpeed: `${speedMbps} Mbps`,
-                                    uploadSpeed: `${speedMbps} Mbps`,
-                                    volume: 'Unlimited',
-                                    validity: durationStr || '1 Month',
-                                    nasType: (row.nas || 'juniper').toString().trim().toLowerCase(),
+                                    service: pkgName,
+                                    nasType: 'mikrotik, juniper',
+                                    priority: '1',
+                                    packageType: 'HOME',
+                                    ...(ftthConn ? { connectionTypeDetails: { connect: { id: ftthConn.id } } } : {}),
+                                    downSpeed: Number(speedMbps) || 100,
+                                    upSpeed: Number(speedMbps) || 100,
+                                    intUpload: Number(speedMbps) || 100,
+                                    firDownload: Number(speedMbps) || 100,
+                                    localUpload: Number(speedMbps) || 100,
+                                    localDownload: Number(speedMbps) || 100,
+                                    dataLimit: 0,
+                                    allowRename: true,
+                                    fupApply: true,
+                                    isFupPackage: false,
+                                    onlyRenewal: false,
+                                    isPopular: true,
+                                    highPriority: false,
+                                    fupLimitGb: 0,
+                                    applyFramedPool: true,
+                                    framedPoolValue: 'pool2',
+                                    vendorProfiles: ['JUNIPER:xFTTH-pp0'],
+                                    customRadiusAttributes: [
+                                        { attribute: 'ERX-IPv6-Delegated-Pool-Name', op: ':=', value: 'v6-default-pd' },
+                                        { attribute: 'Framed-IPv6-Pool', op: ':=', value: 'v6-ndra' }
+                                    ],
+                                    description: `Internet Speed of Arrownet ${pkgName}`,
                                     isActive: true,
                                     isDeleted: false,
-                                    ispId: ispId || 1
+                                    isp: { connect: { id: ispId || 1 } }
                                 }
                             });
                         }
 
-                        const baseRefId = `INT-${slugify(plan.planCode)}${slugify(durationStr)}`.replace(/[^A-Z0-9]/g, '');
+                        const baseRefId = `INT-${String(plan.planCode).replace(/[\s-]/g, '')}${String(durationStr).replace(/[\s-]/g, '')}`.replace(/[^A-Za-z0-9-]/g, '');
                         const finalRefId = await generateUniqueReferenceId(prisma, baseRefId);
-                        const rawPrice = parseFloat(row.price || row.packagePrice || row.amount || row['Package Price'] || row['Price'] || 0);
+                        const rawPrice = parseFloat(row.price || row.packagePrice || row.amount || row['Package Price'] || row['Price'] || 0) || 0;
+                        const cleanRefName = pkgName
+                            .replace(/[-_]+/g, ' ')
+                            .replace(/(\d+)\s*Mbps/gi, '$1 Mbps')
+                            .replace(/\s+/g, ' ')
+                            .trim();
+
+                        // Match final_packages_finals.xlsx addon items (Internet & S&M = 0 when missing)
+                        const defaultAddonAmounts = {
+                            'internet': 0,
+                            'support and maintance': 0,
+                            'support and maintenance': 0,
+                            'drop wire': 25,
+                            'douplex router': 4000,
+                            'duplex router': 4000,
+                            'service charge': 500
+                        };
+                        const ispCharges = await prisma.OneTimeCharge.findMany({
+                            where: { isDeleted: false, ...(ispId ? { ispId } : {}) },
+                            select: { id: true, name: true }
+                        }).catch(() => []);
+                        const addonPricesMap = {};
+                        const selectedAddonIds = [];
+                        for (const ch of ispCharges) {
+                            const key = String(ch.name || '').trim().toLowerCase();
+                            if (key in defaultAddonAmounts) {
+                                addonPricesMap[String(ch.id)] = defaultAddonAmounts[key];
+                                selectedAddonIds.push(ch.id);
+                            }
+                        }
 
                         packagePrice = await prisma.PackagePrice.create({
                             data: {
                                 planId: plan.id,
-                                packageName: `${plan.planName} - ${durationStr}`,
+                                packageName: `${cleanRefName} - ${durationStr}`,
                                 packageDuration: durationStr,
                                 price: rawPrice,
                                 initialTotalWithTax: rawPrice ? Math.round(rawPrice * 1.13 * 100) / 100 : 0,
                                 renewAmountWithTax: rawPrice ? Math.round(rawPrice * 1.13 * 100) / 100 : 0,
                                 referenceId: finalRefId,
+                                isTscApplicable: true,
                                 isActive: true,
+                                isOnline: false,
                                 isDeleted: false,
+                                addonPricesJson: Object.keys(addonPricesMap).length > 0 ? JSON.stringify(addonPricesMap) : null,
                                 ispId: ispId || 1
                             },
                             include: {
                                 packagePlanDetails: true
                             }
                         });
+
+                        if (selectedAddonIds.length > 0) {
+                            await prisma.packageonetimecharges.createMany({
+                                data: selectedAddonIds.map(cid => ({ A: packagePrice.id, B: Number(cid) })),
+                                skipDuplicates: true
+                            }).catch(() => {});
+                        }
                     }
 
                     packageCache.set(pKey, packagePrice);
@@ -3074,25 +3140,29 @@ async function importCustomers(req, res, next) {
             }
 
             const rawCustomId = (row.customerUniqueId || row.customerId || row.customerCode || row['Customer Code'] || row['Customer ID'] || row['Customer Id'] || '').toString().trim();
-            if (!existingCustomer && rawCustomId) {
+            // When a RADIUS username is provided and does not exist in ConnectionUser,
+            // treat it as a distinct account instead of matching another username's customer by code/pan/id/phone.
+            if (!existingCustomer && !rawUsername && rawCustomId) {
                 existingCustomer = await prisma.Customer.findFirst({
                     where: { customerUniqueId: rawCustomId, ...(ispId ? { ispId } : {}) }
                 });
             }
 
-            if (!existingCustomer && panNo) {
+            if (!existingCustomer && !rawUsername && panNo) {
                 existingCustomer = await prisma.Customer.findFirst({
                     where: { panNo, ...(ispId ? { ispId } : {}) }
                 });
             }
 
-            if (!existingCustomer && idNumber && !idNumber.startsWith('ID-')) {
+            if (!existingCustomer && !rawUsername && idNumber && !idNumber.startsWith('ID-')) {
                 existingCustomer = await prisma.Customer.findFirst({
                     where: { idNumber, ...(ispId ? { ispId } : {}) }
                 });
             }
 
-            if (!existingCustomer && (cleanEmail || phone)) {
+            // Only fall back to email/phone matching when neither username nor customer code was provided,
+            // so distinct RADIUS usernames or customer codes sharing a phone/email stay separate customers.
+            if (!existingCustomer && !rawUsername && !rawCustomId && (cleanEmail || phone)) {
                 const candidateLead = await prisma.Lead.findFirst({
                     where: {
                         OR: [
@@ -3165,12 +3235,22 @@ async function importCustomers(req, res, next) {
             const notesVal = (row.notes || row['Notes'] || '').toString().trim() || null;
 
             if (!lead) {
+                let leadEmail = cleanEmail;
+                if (leadEmail) {
+                    const existingEmailLead = await prisma.Lead.findUnique({
+                        where: { email: leadEmail },
+                        select: { id: true }
+                    });
+                    if (existingEmailLead) {
+                        leadEmail = null;
+                    }
+                }
                 lead = await prisma.Lead.create({
                     data: {
                         firstName,
                         middleName,
                         lastName,
-                        email: cleanEmail,
+                        email: leadEmail,
                         phoneNumber: phone || null,
                         secondaryContactNumber: altPhone || null,
                         address: addressVal,
@@ -3311,7 +3391,17 @@ async function importCustomers(req, res, next) {
             }
 
             try {
-                const loginEmail = cleanEmail || `${finalUsername.toLowerCase()}@customer.portal`;
+                const fallbackPortalEmail = `${finalUsername.toLowerCase()}@customer.portal`;
+                let loginEmail = cleanEmail || fallbackPortalEmail;
+                if (cleanEmail) {
+                    const emailOwner = await prisma.User.findUnique({
+                        where: { email: cleanEmail },
+                        select: { id: true, customerId: true }
+                    });
+                    if (emailOwner && emailOwner.customerId !== customer.id) {
+                        loginEmail = fallbackPortalEmail;
+                    }
+                }
                 const passwordHash = await bcrypt.hash(finalPassword, 10);
                 const customerName = `${firstName} ${lastName}`.trim() || customer.customerUniqueId;
 
@@ -3925,7 +4015,7 @@ async function importCustomers(req, res, next) {
                 rowNumber,
                 name: `${firstName} ${lastName}`,
                 status: 'failed',
-                message: `Failed: ${err.message}`
+                message: `Failed: ${humanizeImportError(err)}`
             });
             failedCount++;
         }
@@ -4441,10 +4531,16 @@ async function importOlts(req, res, next) {
             const workbook = xlsx.read(req.file.buffer, { type: 'buffer' });
             const sheetName = workbook.SheetNames[0];
             rows = xlsx.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
-        } else if (Array.isArray(req.body.rows)) {
+        } else if (Array.isArray(req.body?.items)) {
+            rows = req.body.items;
+        } else if (Array.isArray(req.body?.rows)) {
             rows = req.body.rows;
+        } else if (Array.isArray(req.body?.data)) {
+            rows = req.body.data;
         } else if (Array.isArray(req.body)) {
             rows = req.body;
+        } else if (req.body && (req.body.name || req.body.oltName || req.body['OLT Name'] || req.body.ipAddress || req.body['IP Address'])) {
+            rows = [req.body];
         }
 
         if (!rows || rows.length === 0) {
@@ -4484,15 +4580,16 @@ async function importOlts(req, res, next) {
                 continue;
             }
 
-            const vendor = (row.vendor || row.brand || row['Vendor'] || row['Brand'] || 'Huawei').toString().trim();
-            const model = (row.model || row['Model'] || 'MA5608T').toString().trim();
+            const rawType = (row.type || row['Type'] || '').toString().trim();
+            const vendor = (row.vendor || row.brand || row['Vendor'] || row['Brand'] || (/huawei/i.test(rawType) ? 'Huawei' : rawType ? 'BDCOM' : 'Huawei')).toString().trim();
+            const model = (row.model || row['Model'] || (rawType || 'MA5608T')).toString().trim();
             const status = (row.status || row['Status'] || 'offline').toString().trim().toLowerCase();
-            const serialNumber = (row.serialNumber || row['Serial Number'] || '').toString().trim() || null;
+            const serialNumber = (row.serialNumber || row['Serial Number'] || row['Serial No.'] || row['Serial No'] || '').toString().trim() || null;
             const firmwareVersion = (row.firmwareVersion || row['Firmware Version'] || '').toString().trim() || null;
 
-            // Credentials & Transport: use same password for all password fields (sshPassword, sshEnablePassword, telnetPassword)
-            const rawUsername = (row.username || row.sshUsername || row.telnetUsername || row['Username'] || row['SSH Username'] || row['Telnet Username'] || 'admin').toString().trim();
-            const rawPassword = (row.password || row.sshPassword || row.telnetPassword || row.enablePassword || row['Password'] || row['SSH Password'] || row['Telnet Password'] || row['Enable Password'] || '').toString().trim();
+            // Credentials & Transport: default to satelink / k3yexch@nge if not supplied
+            const rawUsername = (row.username || row.sshUsername || row.telnetUsername || row['Username'] || row['SSH Username'] || row['Telnet Username'] || 'satelink').toString().trim() || 'satelink';
+            const rawPassword = (row.password || row.sshPassword || row.telnetPassword || row.enablePassword || row['Password'] || row['SSH Password'] || row['Telnet Password'] || row['Enable Password'] || 'k3yexch@nge').toString().trim() || 'k3yexch@nge';
             const defaultTransport = (row.transport || row.defaultTransport || row['Transport'] || row['Default Transport'] || 'ssh').toString().trim().toLowerCase() === 'telnet' ? 'telnet' : 'ssh';
 
             const sshPort = parseInt(row.sshPort || row['SSH Port'] || '22', 10) || 22;
@@ -4500,7 +4597,7 @@ async function importOlts(req, res, next) {
             const telnetEnabled = row.telnetEnabled !== undefined ? Boolean(row.telnetEnabled) : (defaultTransport === 'telnet');
 
             // Branch mapping
-            const branchName = (row.branch || row.branchName || row['Branch Name'] || row['Branch'] || '').toString().trim();
+            const branchName = (row.branch || row.branchName || row['Branch Name'] || row['Branch'] || row.organization || row['Organization'] || '').toString().trim();
             let branchId = row.branchId && !isNaN(row.branchId) ? Number(row.branchId) : null;
             if (branchName && !branchId) {
                 const bKey = branchName.toLowerCase();
@@ -4520,17 +4617,19 @@ async function importOlts(req, res, next) {
             }
 
             // Location & Management
-            const region = (row.region || row['Region'] || '').toString().trim();
-            const site = (row.site || row['Site'] || '').toString().trim();
+            const region = (row.region || row['Region'] || '').toString().trim() || null;
+            const site = (row.site || row['Site'] || '').toString().trim() || null;
             const rack = parseInt(row.rack || row['Rack'] || '1', 10) || 1;
             const position = parseInt(row.position || row['Position'] || '1', 10) || 1;
-            const latitude = parseFloat(row.latitude || row['Latitude'] || 0) || 0;
-            const longitude = parseFloat(row.longitude || row['Longitude'] || 0) || 0;
-            const locationNotes = (row.locationNotes || row['Location Notes'] || '').toString().trim();
-            const notes = (row.notes || row['Notes'] || '').toString().trim();
+            const latitude = parseFloat(row.latitude || row['Latitude'] || 0) || null;
+            const longitude = parseFloat(row.longitude || row['Longitude'] || 0) || null;
+            const locationNotes = (row.locationNotes || row['Location Notes'] || '').toString().trim() || null;
+            const rawDesc = (row.notes || row['Notes'] || row.description || row['Description'] || '').toString().trim();
+            const notes = (rawDesc && rawDesc.toUpperCase() !== 'N/A') ? rawDesc : null;
 
-            const snmpCommunity = (row.snmpCommunity || row['SNMP Community'] || 'public').toString().trim();
-            const snmpVersion = (row.snmpVersion || row['SNMP Version'] || 'v2c').toString().trim();
+            const rawCommunity = (row.snmpCommunity || row['SNMP Community'] || row['Community String'] || row.community || 'public').toString().trim();
+            const snmpCommunity = rawCommunity.replace(/^['"]+|['"]+$/g, '').trim() || 'public';
+            const snmpVersion = (row.snmpVersion || row['SNMP Version'] || 'v2c').toString().trim() || 'v2c';
 
             // Service boards: array or number of boards, types, and ports
             const serviceBoards = parseServiceBoardsFromRow(row);
@@ -4588,9 +4687,7 @@ async function importOlts(req, res, next) {
                             sshEnablePassword: rawPassword || existingOlt.sshEnablePassword,
                             telnetEnabled,
                             telnetPort,
-                            telnetUsername: rawUsername,
-                            telnetPassword: rawPassword || existingOlt.telnetPassword,
-                            defaultTransport,
+                            snmpEnabled: true,
                             snmpCommunity,
                             snmpVersion,
                             region: region || existingOlt.region,
@@ -4599,8 +4696,7 @@ async function importOlts(req, res, next) {
                             position: position || existingOlt.position,
                             latitude: latitude || existingOlt.latitude,
                             longitude: longitude || existingOlt.longitude,
-                            locationNotes: locationNotes || existingOlt.locationNotes,
-                            notes: notes || existingOlt.notes,
+                            locationNotes: locationNotes || notes || existingOlt.locationNotes,
                             branchId: branchId || existingOlt.branchId,
                             updatedAt: new Date()
                         }
@@ -4658,9 +4754,6 @@ async function importOlts(req, res, next) {
                             sshEnablePassword: rawPassword,
                             telnetEnabled,
                             telnetPort,
-                            telnetUsername: rawUsername,
-                            telnetPassword: rawPassword,
-                            defaultTransport,
                             snmpEnabled: true,
                             snmpCommunity,
                             snmpVersion,
@@ -4672,8 +4765,7 @@ async function importOlts(req, res, next) {
                             position,
                             latitude,
                             longitude,
-                            locationNotes,
-                            notes,
+                            locationNotes: locationNotes || notes || null,
                             ispId: Number(ispId),
                             branchId,
                             serviceBoards: {
@@ -4805,6 +4897,240 @@ async function importOlts(req, res, next) {
     }
 }
 
+function extractImportRows(body) {
+    if (Array.isArray(body)) return body;
+    if (!body || typeof body !== 'object') return [];
+    if (Array.isArray(body.rows)) return body.rows;
+    if (Array.isArray(body.items)) return body.items;
+    if (Array.isArray(body.users)) return body.users;
+    if (Array.isArray(body.data)) return body.data;
+    return [];
+}
+
+function getVal(row, ...keys) {
+    if (!row || typeof row !== 'object') return undefined;
+    for (const k of keys) {
+        if (row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') {
+            return row[k];
+        }
+    }
+    const lowerMap = new Map(Object.keys(row).map(k => [String(k).trim().toLowerCase(), row[k]]));
+    for (const k of keys) {
+        const val = lowerMap.get(String(k).trim().toLowerCase());
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
+            return val;
+        }
+    }
+    return undefined;
+}
+
+async function importUsers(req, res, next) {
+    try {
+        const prisma = req.prisma;
+        const ispId = Number(req.ispId);
+        const rows = extractImportRows(req.body);
+
+        if (!rows || rows.length === 0) {
+            return res.status(400).json({ error: 'No user data rows found in uploaded payload.' });
+        }
+
+        const bcrypt = require('bcrypt');
+        const defaultPasswordHash = await bcrypt.hash('arrownet123', 10);
+
+        const existingRoles = await prisma.role.findMany({
+            where: { isActive: true },
+            select: { id: true, name: true }
+        });
+        const roleMap = new Map(existingRoles.map(r => [String(r.name || '').trim().toLowerCase(), r]));
+        const fallbackStaffRole =
+            roleMap.get('field staff') ||
+            roleMap.get('staff') ||
+            roleMap.get('technician') ||
+            roleMap.get('support') ||
+            existingRoles.find(r => !String(r.name || '').toLowerCase().includes('customer')) ||
+            existingRoles[0] ||
+            null;
+
+        const existingBranches = await prisma.branch.findMany({
+            where: { ispId, isDeleted: false }
+        });
+        const branchByKey = new Map();
+        for (const b of existingBranches) {
+            branchByKey.set(`${String(b.name || '').trim().toLowerCase()}::${b.parentId || 'root'}`, b);
+            if (!branchByKey.has(String(b.name || '').trim().toLowerCase())) {
+                branchByKey.set(String(b.name || '').trim().toLowerCase(), b);
+            }
+        }
+
+        const ensureBranch = async (name, parentId = null) => {
+            const clean = String(name || '').trim();
+            if (!clean) return null;
+            const key = `${clean.toLowerCase()}::${parentId || 'root'}`;
+            if (branchByKey.has(key)) return branchByKey.get(key);
+            if (!parentId && branchByKey.has(clean.toLowerCase())) {
+                return branchByKey.get(clean.toLowerCase());
+            }
+
+            const baseCode = clean.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 18) || 'BR';
+            const uniqueCode = `${baseCode}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+            const created = await prisma.branch.create({
+                data: {
+                    name: clean,
+                    code: uniqueCode,
+                    parentId: parentId ? Number(parentId) : null,
+                    ispId,
+                    isActive: true,
+                    isDeleted: false
+                }
+            });
+            branchByKey.set(key, created);
+            if (!branchByKey.has(clean.toLowerCase())) {
+                branchByKey.set(clean.toLowerCase(), created);
+            }
+            return created;
+        };
+
+        const logs = [];
+        let importedCount = 0;
+        let updatedCount = 0;
+        let skippedCount = 0;
+        let failedCount = 0;
+
+        for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            const rowNumber = i + 1;
+            const name = String(getVal(row, 'Name', 'name', 'Full Name', 'fullName') || '').trim();
+            const rawUsername = String(getVal(row, 'Username', 'username', 'User Name') || '').trim().toLowerCase();
+            const rawEmail = String(getVal(row, 'Email', 'email') || '').trim().toLowerCase();
+            const rawPassword = String(getVal(row, 'Password', 'password') || '').trim();
+            const rawRoleId = getVal(row, 'RoleId', 'roleId', 'role_id');
+            const roleName = String(getVal(row, 'Role', 'role') || '').trim().toLowerCase();
+            const orgRaw = String(getVal(row, 'Org Name', 'Organization', 'organization', 'orgName') || '').trim();
+            const branchRaw = String(getVal(row, 'Org Branch', 'Branches', 'Branch', 'branch', 'branches') || '').trim();
+            const statusRaw = String(getVal(row, 'Status', 'status') || 'inactive').trim().toLowerCase();
+            const userStatus = ['active', 'inactive', 'pending'].includes(statusRaw) ? statusRaw : 'inactive';
+
+            const email = rawEmail || (rawUsername ? (rawUsername.includes('@') ? rawUsername : `${rawUsername}@arrownet.com.np`) : '');
+            if (!email) {
+                logs.push({ row: rowNumber, name: name || 'Unknown', status: 'skipped', message: 'Missing Username and Email' });
+                skippedCount++;
+                continue;
+            }
+
+            try {
+                // Ensure organizations & branches exist
+                const orgNames = orgRaw ? orgRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+                const orgRecords = [];
+                for (const oName of orgNames) {
+                    const org = await ensureBranch(oName, null);
+                    if (org) orgRecords.push(org);
+                }
+
+                const branchNames = branchRaw ? branchRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+                const branchRecords = [];
+                const defaultParentId = orgRecords.length === 1 ? orgRecords[0].id : null;
+                for (const bName of branchNames) {
+                    // Check if bName matches one of the orgs directly
+                    const matchingOrg = orgRecords.find(o => o.name.toLowerCase() === bName.toLowerCase());
+                    if (matchingOrg) {
+                        branchRecords.push(matchingOrg);
+                    } else {
+                        const existingAny = branchByKey.get(bName.toLowerCase());
+                        const br = existingAny || await ensureBranch(bName, defaultParentId);
+                        if (br) branchRecords.push(br);
+                    }
+                }
+
+                const allBranchIds = Array.from(new Set(
+                    (branchRecords.length > 0 ? branchRecords : orgRecords).map(b => b.id)
+                ));
+                const primaryBranchId = allBranchIds[0] || null;
+
+                const parsedRoleId = rawRoleId !== '' && rawRoleId !== null && rawRoleId !== undefined && !isNaN(Number(rawRoleId))
+                    ? Number(rawRoleId)
+                    : null;
+                const resolvedRole =
+                    (parsedRoleId ? { id: parsedRoleId } : null) ||
+                    (roleName && roleMap.get(roleName)) ||
+                    (roleName.includes('field') && (roleMap.get('field staff') || roleMap.get('technician'))) ||
+                    fallbackStaffRole;
+
+                const passwordHash = (!rawPassword || rawPassword === 'arrownet123')
+                    ? defaultPasswordHash
+                    : await bcrypt.hash(rawPassword, 10);
+
+                const existingUser = await prisma.user.findUnique({ where: { email } });
+                let savedUser;
+                if (existingUser) {
+                    savedUser = await prisma.user.update({
+                        where: { id: existingUser.id },
+                        data: {
+                            name: name || existingUser.name || rawUsername || email,
+                            ...(resolvedRole ? { roleId: resolvedRole.id } : {}),
+                            ...(primaryBranchId ? { branchId: primaryBranchId } : {}),
+                            ispId,
+                            status: userStatus,
+                            isDeleted: false,
+                            updatedAt: new Date()
+                        }
+                    });
+                    updatedCount++;
+                } else {
+                    savedUser = await prisma.user.create({
+                        data: {
+                            email,
+                            passwordHash,
+                            name: name || rawUsername || email,
+                            roleId: resolvedRole?.id || null,
+                            branchId: primaryBranchId,
+                            ispId,
+                            status: userStatus,
+                            isDeleted: false
+                        }
+                    });
+                    importedCount++;
+                }
+
+                if (allBranchIds.length > 0) {
+                    await prisma.userBranch.createMany({
+                        data: allBranchIds.map(branchId => ({ userId: savedUser.id, branchId })),
+                        skipDuplicates: true
+                    });
+                }
+
+                logs.push({
+                    row: rowNumber,
+                    name: `${savedUser.name} (${email})`,
+                    status: existingUser ? 'updated' : 'success',
+                    message: existingUser ? `Updated user & ${allBranchIds.length} branch(es)` : `Created user & linked ${allBranchIds.length} branch(es)`
+                });
+            } catch (rowErr) {
+                logs.push({
+                    row: rowNumber,
+                    name: name || email,
+                    status: 'failed',
+                    message: `Error importing user '${email}': ${rowErr.message}`
+                });
+                failedCount++;
+            }
+        }
+
+        return res.status(200).json({
+            success: true,
+            summary: {
+                totalRows: rows.length,
+                importedCount,
+                updatedCount,
+                skippedCount,
+                failedCount
+            },
+            logs
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     importBranches,
     importPlans,
@@ -4812,5 +5138,6 @@ module.exports = {
     importLeads,
     importCustomers,
     importOlts,
+    importUsers,
     getSampleTemplate
 };

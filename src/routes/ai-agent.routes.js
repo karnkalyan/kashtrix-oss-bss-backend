@@ -18,8 +18,13 @@ module.exports = prisma => {
   router.get('/', canRead, controller.listAgents);
   router.post('/', canManage, controller.createAgent);
   router.get('/analytics', canRead, controller.getAnalytics);
+  router.get('/workforce-live', canRead, controller.getWorkforceLive);
+  router.post('/workforce-live/cycle', canRead, controller.triggerWorkforceCycle);
+  router.get('/hr-org', canRead, controller.getHrOrgChart);
+  router.post('/hire', canRead, controller.hireWorkspaceAgent);
   router.get('/tool-catalog', canRead, controller.listToolCatalog);
   router.get('/tasks', canRead, controller.listTasks);
+  router.post('/tasks/batch', controller.createBatchTasks);
   router.patch('/tasks/:taskId', checkPermission('tasks_update'), controller.updateTaskStatus);
   router.get('/approvals', canRead, controller.listApprovals);
   router.get('/activity', canRead, controller.listActivity);

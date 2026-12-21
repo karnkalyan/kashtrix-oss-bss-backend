@@ -182,6 +182,9 @@ module.exports = (prisma) => {
   router.post('/calls/record/stop', checkPermission('asterisk_manage'), (req, res) =>
     controller.stopRecording(req, res));
 
+  router.get('/calls/my-extension', checkPermission('asterisk_read'), noCache, (req, res) =>
+    controller.getMyExtensionCallStatus(req, res));
+
   router.get('/calls/active', checkPermission('asterisk_read'), noCache, (req, res) =>
     controller.getActiveCalls(req, res));
 
@@ -256,6 +259,43 @@ module.exports = (prisma) => {
 
   router.post('/ami/command', checkPermission('asterisk_manage'), (req, res) =>
     controller.executeAmiCommand(req, res));
+
+  router.get('/connection', checkPermission('asterisk_read'), noCache, (req, res) =>
+    controller.getConnectionSetup(req, res));
+
+  router.put('/connection', checkPermission('asterisk_manage'), (req, res) =>
+    controller.updateConnectionSetup(req, res));
+
+  router.get('/calls/dashboard', checkPermission('asterisk_read'), noCache, (req, res) =>
+    controller.getCallDashboard(req, res));
+
+  /* ========== BIDIRECTIONAL SIP SOFTPHONE CLIENT ========== */
+  router.get('/sip-client/status', checkPermission('asterisk_read'), noCache, (req, res) =>
+    controller.getSipClientStatus(req, res));
+
+  router.post('/sip-client/register', checkPermission('asterisk_read'), (req, res) =>
+    controller.registerSipClient(req, res));
+
+  router.post('/sip-client/call', checkPermission('asterisk_read'), (req, res) =>
+    controller.sipMakeCall(req, res));
+
+  router.post('/sip-client/answer', checkPermission('asterisk_read'), (req, res) =>
+    controller.sipAnswerCall(req, res));
+
+  router.post('/sip-client/hangup', checkPermission('asterisk_read'), (req, res) =>
+    controller.sipHangupCall(req, res));
+
+  router.post('/sip-client/dtmf', checkPermission('asterisk_read'), (req, res) =>
+    controller.sipSendDtmf(req, res));
+
+  router.post('/sip-client/mute', checkPermission('asterisk_read'), (req, res) =>
+    controller.sipSetMute(req, res));
+
+  router.post('/sip-client/hold', checkPermission('asterisk_read'), (req, res) =>
+    controller.sipSetHold(req, res));
+
+  router.post('/sip-client/transfer', checkPermission('asterisk_read'), (req, res) =>
+    controller.sipTransferCall(req, res));
 
   return router;
 };

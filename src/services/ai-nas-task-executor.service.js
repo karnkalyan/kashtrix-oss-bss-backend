@@ -19,11 +19,26 @@ const hasTaskCredentialKey = () => Boolean(taskKey());
 
 function extractTaskCredentials(text, input = {}) {
   const source = String(text || '');
-  const usernameMatch = source.match(/\busername\s*(?:is|=|:)?\s*([^\s,;&]+)/i) || source.match(/\buser\s*(?:is|=|:)?\s*([^\s,;&]+)/i) || source.match(/\blogin\s*(?:is|=|:)?\s*([^\s,;&]+)/i);
+  const usernameMatch =
+    source.match(/\b(?:ssh\s+)?username\s*(?:is|=|:|hai)?\s*["'`]?([^\s,;&"'`]+)["'`]?/i) ||
+    source.match(/\b(?:ssh\s+)?user\s*(?:is|=|:)\s*["'`]?([^\s,;&"'`]+)["'`]?/i) ||
+    source.match(/\blogin\s*(?:is|=|:)?\s*["'`]?([^\s,;&"'`]+)["'`]?/i) ||
+    source.match(/["'`]?([^\s,;&"'`]+)["'`]?\s+(?:ye\s+hai|is|ho)\s+(?:ssh\s+)?username\b/i);
   const username = clean(input.username || usernameMatch?.[1], 160);
-  const password = clean(input.password || input.passwd || input.pwd || source.match(/\b(?:password|passwd|pwd)\s*(?:is|=|:)?\s*([^\s,;]+)/i)?.[1], 500);
+
+  const passwordMatch =
+    source.match(/\b(?:ssh\s+)?(?:password|passwd|pwd)\s*(?:is|=|:|hai)?\s*["'`]?([^\s,;'"`]+)["'`]?/i) ||
+    source.match(/["'`]?([^\s,;'"`]+)["'`]?\s+(?:ye\s+hai|yeh\s+hai|is|ho)\s+(?:the\s+)?(?:ssh\s+)?(?:password|passwd|pwd)\b/i);
+  const rawPwd = input.password || input.passwd || input.pwd || passwordMatch?.[1] || '';
+  const password = /^\[?(?:removed|masked|hidden|redacted)\]?$/i.test(String(rawPwd).trim()) ? '' : clean(rawPwd, 500);
+  const safeUsername = /^\[?(?:removed|masked|hidden|redacted)\]?$/i.test(String(username).trim()) ? '' : username;
+
   const sharedSecret = clean(input.sharedSecret || input.secret || source.match(/\b(?:shared\s+secret|nas\s+secret|secret(?:\s+key)?)\s*(?:is|=|:)?\s*["'`]?([^\s,;"'`]+)/i)?.[1], 500);
-  const credentials = { ...(username&&password?{username,password}:{}),...(sharedSecret?{sharedSecret}:{}) };
+  const credentials = {
+    ...(safeUsername ? { username: safeUsername } : {}),
+    ...(password ? { password } : {}),
+    ...(sharedSecret ? { sharedSecret } : {})
+  };
   return Object.keys(credentials).length ? credentials : null;
 }
 

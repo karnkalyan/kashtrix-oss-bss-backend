@@ -6,7 +6,7 @@ const { EventEmitter } = require('events');
  * Persistent, robust Asterisk Manager Interface (AMI) TCP client.
  * Features:
  *  - Persistent TCP socket with automatic reconnect & exponential backoff
- *  - Login with Actions: Login, Username, Secret, Events: on
+ *  - Login with Actions: Login, Username, Secret, Events: on + explicit EventMask: on
  *  - Unique ActionID correlation with Map<ActionID, { resolve, reject, multiEvent, events, timer }>
  *  - Ping heartbeat & idle connection keepalive
  *  - Full \r\n\r\n delimiter RFC-compliant AMI block parser
@@ -101,7 +101,7 @@ class AsteriskAmiClient extends EventEmitter {
       try {
         this.#socket.removeAllListeners();
         this.#socket.destroy();
-      } catch (e) {}
+      } catch (e) { }
       this.#socket = null;
     }
 
@@ -166,9 +166,8 @@ class AsteriskAmiClient extends EventEmitter {
         try {
           await this.sendAction({ Action: 'Ping' }, 4000);
         } catch (err) {
-          // Socket may have stalled
           if (this.#socket) {
-            try { this.#socket.destroy(); } catch (e) {}
+            try { this.#socket.destroy(); } catch (e) { }
           }
         }
       }
@@ -196,7 +195,7 @@ class AsteriskAmiClient extends EventEmitter {
           this.#socket.write('Action: Logoff\r\n\r\n');
         }
         this.#socket.destroy();
-      } catch (e) {}
+      } catch (e) { }
       this.#socket = null;
     }
     this.#isConnected = false;
@@ -224,14 +223,11 @@ class AsteriskAmiClient extends EventEmitter {
       const followsIdx = lowerBuf.indexOf('response: follows');
 
       if (followsIdx !== -1 && followsIdx < 100) {
-        // Must wait until --END COMMAND-- is present
         const endCmdIdx = this.#buffer.indexOf('--END COMMAND--');
         if (endCmdIdx === -1) {
-          // Incomplete command output; wait for next TCP chunk
           break;
         }
 
-        // Find boundary after --END COMMAND--
         let delimLen = 4;
         let boundary = this.#buffer.indexOf('\r\n\r\n', endCmdIdx);
         if (boundary === -1) {
@@ -268,7 +264,7 @@ class AsteriskAmiClient extends EventEmitter {
       }
 
       if (boundary === -1) {
-        break; // Incomplete block, wait for more data
+        break;
       }
 
       const block = this.#buffer.slice(0, boundary).trim();
@@ -281,7 +277,6 @@ class AsteriskAmiClient extends EventEmitter {
   }
 
   #processBlock(block) {
-    // Check Asterisk banner: Asterisk Call Manager/x.x.x
     if (block.startsWith('Asterisk Call Manager')) {
       const banner = block.split(/\r?\n/)[0];
       this.emit('banner', banner);
@@ -316,7 +311,6 @@ class AsteriskAmiClient extends EventEmitter {
           isCommandFollows = true;
         }
       } else if (parsed.ActionID) {
-        // Line without colon after header - command output line
         commandOutputLines.push(line);
       }
     }
@@ -331,15 +325,18 @@ class AsteriskAmiClient extends EventEmitter {
 
     const actionId = parsed.ActionID;
 
+    // Ignore internal EventMask confirmation response
+    if (actionId === '__events_on__') {
+      return;
+    }
+
     // Check if this block resolves a pending action
     if (actionId && this.#pendingActions.has(actionId)) {
       const pending = this.#pendingActions.get(actionId);
 
-      // Handle multi-event actions (like Status, CoreShowChannels, QueueStatus, ListCommands, etc.)
       if (pending.multiEvent) {
         if (parsed.Event) {
           pending.events.push(parsed);
-          // Check if completion event received
           const eventName = parsed.Event.toLowerCase();
           if (
             eventName === pending.completeEvent.toLowerCase() ||
@@ -372,7 +369,6 @@ class AsteriskAmiClient extends EventEmitter {
         return;
       }
 
-      // Single response action
       clearTimeout(pending.timer);
       this.#pendingActions.delete(actionId);
 
@@ -392,6 +388,7 @@ class AsteriskAmiClient extends EventEmitter {
       ) {
         this.#isAuthenticated = true;
         this.#reconnectDelay = 2000;
+        this.#enableEvents();
         this.#startPing();
         this.emit('authenticated', parsed);
         if (this.#connectPromiseResolver) {
@@ -436,6 +433,17 @@ class AsteriskAmiClient extends EventEmitter {
         this.#connectPromiseResolver = null;
       }
     }
+  }
+
+  #enableEvents() {
+    if (!this.#socket || !this.#isConnected) return;
+    try {
+      this.#socket.write(
+        `Action: Events\r\n` +
+        `EventMask: on\r\n` +
+        `ActionID: __events_on__\r\n\r\n`
+      );
+    } catch (_) { }
   }
 
   #rejectAllPending(error) {
@@ -506,7 +514,6 @@ class AsteriskAmiClient extends EventEmitter {
         if (this.#pendingActions.has(actionId)) {
           const pending = this.#pendingActions.get(actionId);
           this.#pendingActions.delete(actionId);
-          // If we received some events before timeout, resolve with what we have
           if (pending && pending.events.length > 0) {
             resolve({
               success: true,
@@ -554,7 +561,7 @@ class AsteriskAmiClient extends EventEmitter {
    * Execute CLI command via AMI Action: Command
    */
   async executeCommand(command, timeoutMs = 8000) {
-    return (this.#commandQueue = this.#commandQueue.catch(() => {}).then(async () => {
+    return (this.#commandQueue = this.#commandQueue.catch(() => { }).then(async () => {
       try {
         const res = await this.sendAction({ Action: 'Command', Command: command }, timeoutMs);
         const out = typeof res.output === 'string' ? res.output : (res.Message || '');
@@ -573,4 +580,4 @@ class AsteriskAmiClient extends EventEmitter {
   }
 }
 
-module.exports = AsteriskAmiClient;
+module.exports = AsteriskAmiClient;

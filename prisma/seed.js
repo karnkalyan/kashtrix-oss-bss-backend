@@ -11,7 +11,9 @@ async function main() {
   for (const service of [
     { name: 'TShul Billing', code: 'TSHUL', description: 'TShul accounting and invoicing integration', category: 'BILLING', iconUrl: '/icons/tshul.svg' },
     { name: 'Nepurix Accounting', code: 'NEPURIX', description: 'Nepurix accounting and invoicing integration', category: 'BILLING', iconUrl: '/icons/nepurix.svg' },
-    { name: 'eSewa', code: 'ESEWA', description: 'eSewa token payment and ePay v2 gateway', category: 'PAYMENT', iconUrl: '/icons/esewa.svg' }
+    { name: 'eSewa', code: 'ESEWA', description: 'eSewa token payment and ePay v2 gateway', category: 'PAYMENT', iconUrl: '/icons/esewa.svg' },
+    { name: 'Khalti', code: 'KHALTI', description: 'Khalti ePayment v2 digital payment gateway', category: 'PAYMENT', iconUrl: '/icons/khalti.svg' },
+    { name: 'External Payment', code: 'EXTERNAL_PAYMENT', description: 'External payment gateway & automated recharge push API', category: 'PAYMENT', iconUrl: '/icons/externalpayment.svg' }
   ]) {
     await prisma.service.upsert({
       where: { code: service.code },
@@ -96,13 +98,6 @@ async function main() {
     { name: 'customer_create', menuName: 'customers' },
     { name: 'customer_update', menuName: 'customers' },
     { name: 'customer_delete', menuName: 'customers' },
-
-    // Ticket Management
-    { name: 'tickets_read', menuName: 'tickets' },
-    { name: 'tickets_create', menuName: 'tickets' },
-    { name: 'tickets_update', menuName: 'tickets' },
-    { name: 'tickets_delete', menuName: 'tickets' },
-    { name: 'tickets_read_self', menuName: 'tickets' },
 
 
     // Existing ISP Management
@@ -291,9 +286,9 @@ async function main() {
   const createdRoles = {};
   for (const roleData of rolesData) {
     // Map by the full permission name string
-    const rolePermissions = roleData.permissions
-      .map((pData) => createdPermissions[pData.name]?.id ? { id: createdPermissions[pData.name].id } : null)
-      .filter(Boolean);
+    const rolePermissions = roleData.permissions.map(
+      (pData) => ({ id: createdPermissions[pData.name].id }) // Use pData.name to get the ID
+    );
     const role = await prisma.role.create({
       data: {
         name: roleData.name,

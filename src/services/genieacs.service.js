@@ -1,29 +1,5 @@
 const axios = require('axios');
 const { SERVICE_CODES } = require('../lib/serviceConstants');
-const { flattenParameters } = require('./tr069-wan-adapter.service');
-
-const DIAGNOSTIC_DEFINITIONS = {
-    'TR-181': {
-        ping: { root: 'Device.IP.Diagnostics.IPPing', host: 'Host', count: 'NumberOfRepetitions', timeout: 'Timeout', interface: 'Interface' },
-        traceroute: { root: 'Device.IP.Diagnostics.TraceRoute', host: 'Host', count: 'NumberOfTries', timeout: 'Timeout', interface: 'Interface' },
-        dns: {
-            root: 'Device.DNS.Diagnostics.NSLookupDiagnostics',
-            host: 'HostName',
-            count: 'NumberOfRepetitions',
-            timeout: 'Timeout'
-        }
-    },
-    'TR-098': {
-        ping: { root: 'InternetGatewayDevice.IPPingDiagnostics', host: 'Host', count: 'NumberOfRepetitions', timeout: 'Timeout', interface: 'Interface' },
-        traceroute: { root: 'InternetGatewayDevice.TraceRouteDiagnostics', host: 'Host', count: 'NumberOfTries', timeout: 'Timeout', interface: 'Interface' },
-        dns: {
-            root: 'InternetGatewayDevice.NSLookupDiagnostics',
-            host: 'HostName',
-            count: 'NumberOfRepetitions',
-            timeout: 'Timeout'
-        }
-    }
-};
 
 class GenieACSClient {
     constructor(config) {
@@ -35,7 +11,6 @@ class GenieACSClient {
         this.baseURL = config.baseUrl;
         this.username = config.username;
         this.password = config.password;
-        this.diagnosticRefreshAt = new Map();
 
         // Create axios instance
         const axiosConfig = {
@@ -286,7 +261,7 @@ class GenieACSClient {
      */
     async getDeviceBySerial(serialNumber, options = {}) {
         try {
-            const { projection, full = false, requestTimeoutMs } = options;
+            const { projection } = options;
 
             // Default projection if none provided
             const defaultProjection = `
@@ -307,32 +282,52 @@ class GenieACSClient {
             VirtualParameters
         `;
 
-            const query = {
-                "_deviceId._SerialNumber": serialNumber
-            };
+            const cleanProj = (projection || defaultProjection).replace(/\s+/g, '');
+            const rawSerial = String(serialNumber || '').trim();
+            if (!rawSerial || ['null', 'undefined', 'n/a'].includes(rawSerial.toLowerCase())) {
+                throw new Error(`Device with serial ${serialNumber} not found`);
+            }
+            const upperSerial = rawSerial.toUpperCase();
+            const lowerSerial = rawSerial.toLowerCase();
+            const escaped = rawSerial.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-            const params = {
-                query: JSON.stringify(query),
-                limit: 1
-            };
-            if (!full) {
-                params.projection = String(projection || defaultProjection).replace(/\s+/g, '');
+            // Candidates to try in priority order: exact, uppercase, lowercase, case-insensitive regex
+            const candidates = [
+                { "_deviceId._SerialNumber": rawSerial },
+                ...(upperSerial !== rawSerial ? [{ "_deviceId._SerialNumber": upperSerial }] : []),
+                ...(lowerSerial !== rawSerial ? [{ "_deviceId._SerialNumber": lowerSerial }] : []),
+                { "_deviceId._SerialNumber": { "$regex": `^${escaped}$`, "$options": "i" } },
+                { "_id": rawSerial },
+                ...(upperSerial !== rawSerial ? [{ "_id": upperSerial }] : []),
+                ...(lowerSerial !== rawSerial ? [{ "_id": lowerSerial }] : []),
+                { "_id": { "$regex": `^.*${escaped}.*$`, "$options": "i" } }
+            ];
+
+            let device = null;
+            for (const query of candidates) {
+                try {
+                    const response = await this.client.get('/devices', {
+                        params: {
+                            query: JSON.stringify(query),
+                            limit: 1,
+                            projection: cleanProj
+                        }
+                    });
+                    if (response.data && Array.isArray(response.data) && response.data.length > 0) {
+                        device = response.data[0];
+                        break;
+                    }
+                } catch (err) {
+                    // Try next candidate
+                }
             }
 
-            const requestConfig = { params };
-            if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
-                requestConfig.timeout = requestTimeoutMs;
-            }
-            const response = await this.client.get('/devices', requestConfig);
-
-            if (!response.data || response.data.length === 0) {
+            if (!device) {
                 throw new Error(`Device with serial ${serialNumber} not found`);
             }
 
-            const device = response.data[0];
-
             // If this is a simple request (no projection parameter or specific flag), return essential info
-            if (!projection && !full) {
+            if (!projection) {
                 return {
                     id: device._id,
                     serial: device._deviceId?._SerialNumber,
@@ -424,17 +419,9 @@ class GenieACSClient {
     /**
      * Create task on device
      */
-    async createTask(serialNumber, task, options = {}) {
+    async createTask(serialNumber, task) {
         try {
-            const requestTimeoutMs = Number(options.requestTimeoutMs);
-            const connectionRequestTimeoutMs = Number(options.connectionRequestTimeoutMs);
-            const hasRequestTimeout = Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0;
-            const connectionRequestTimeout = Number.isFinite(connectionRequestTimeoutMs) && connectionRequestTimeoutMs > 0
-                ? Math.floor(connectionRequestTimeoutMs)
-                : 3000;
-            const device = await this.getDeviceBySerial(serialNumber, {
-                ...(hasRequestTimeout ? { requestTimeoutMs } : {})
-            });
+            const device = await this.getDeviceBySerial(serialNumber);
 
             // DEBUG: Check what device data is actually returning
             // console.log("DEBUG: Found Device Object:", device);
@@ -445,18 +432,29 @@ class GenieACSClient {
 
             // IMPORTANT: Ensure deviceId is URL encoded
             const deviceId = encodeURIComponent(device.id);
+            console.log("Task", task);
+
+            console.log("Device ID", deviceId);
             // Try the standard tasks endpoint
-            const response = await this.client.post(
-                `/devices/${deviceId}/tasks?timeout=${connectionRequestTimeout}&connection_request=true`,
-                task,
-                hasRequestTimeout ? { timeout: requestTimeoutMs } : undefined
-            );
-            return {
-                status: response.status === 202 ? "queued" : "completed",
-                taskId: response.data?._id || null,
-                message: response.status === 202 ? "Task queued successfully" : "Task completed successfully",
-                timestamp: new Date().toISOString()
-            };
+            const response = await this.client.post(`/devices/${deviceId}/tasks?timeout=3000&connection_request=true`, task);
+
+            console.log("Response Status", response.status);
+            console.log("Response Status Text", response.statusText);
+            if (response.status !== 202) {
+                return {
+                    status: "success",
+                    taskId: response.data._id,
+                    message: "Task created successfully",
+                    timestamp: new Date().toISOString()
+                };
+            } else {
+                return {
+                    status: "error",
+                    taskId: response.data._id,
+                    message: "Task faulted",
+                    timestamp: new Date().toISOString()
+                };
+            }
 
 
             // return {
@@ -499,12 +497,12 @@ class GenieACSClient {
     }
 
     // Task methods
-    async refreshObject(serialNumber, objectName, options = {}) {
+    async refreshObject(serialNumber, objectName) {
         const task = {
             name: "refreshObject",
             objectName: objectName
         };
-        return this.createTask(serialNumber, task, options);
+        return this.createTask(serialNumber, task);
     }
 
     // Create a new WANConnectionDevice (dynamic)
@@ -744,7 +742,28 @@ class GenieACSClient {
 
     async createwanip(serialNumber, vlanId, deviceInstance, staticConfig) {
 
-        const { dnsServers, addressingType, externalIp, subnet, gateway, serviceType, isNat, isDNS } = staticConfig;
+        const {
+            dnsServers,
+            addressingType,
+            externalIp,
+            subnet,
+            gateway,
+            serviceType,
+            isNat,
+            isDNS,
+            vlanEnabled,
+            ipMode,
+        } = staticConfig;
+
+        const toBool = (v, def = false) => {
+            if (v === undefined || v === null || v === '') return def;
+            if (typeof v === 'boolean') return v;
+            return String(v).toLowerCase() === 'true' || String(v) === '1';
+        };
+        const natBool = toBool(isNat, true);
+        const dnsBool = toBool(isDNS, true);
+        const isVlanOn = vlanEnabled !== undefined ? toBool(vlanEnabled, false) : Boolean(vlanId && Number(vlanId) > 0);
+        const effectiveVlan = isVlanOn && vlanId ? Number(vlanId) : 0;
 
         const addIPTask = {
             name: "addObject",
@@ -754,30 +773,45 @@ class GenieACSClient {
         const ipResult = await this.createTask(serialNumber, addIPTask);
 
         if (ipResult.status !== 'success') {
-            taskResponse.success = false;
-            taskResponse.errors.push({
-                step: 'addWanIPConnection',
-                message: ipResult.message
-            });
+            throw new Error(`Step addWanIPConnection failed: ${ipResult.message}`);
+        }
+
+        const pVals = [
+            [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.ConnectionType`, "IP_Routed", "xsd:string"],
+            [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.AddressingType`, addressingType || "DHCP", "xsd:string"],
+            [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DNSEnabled`, dnsBool, "xsd:boolean"],
+            [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.NATEnabled`, natBool, "xsd:boolean"],
+        ];
+
+        if (dnsServers && String(dnsServers).trim()) {
+            pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DNSServers`, String(dnsServers).trim(), "xsd:string"]);
+        }
+
+        if (addressingType === 'Static') {
+            pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.ExternalIPAddress`, externalIp || "", "xsd:string"]);
+            pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.SubnetMask`, subnet || "", "xsd:string"]);
+            pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DefaultGateway`, gateway || "", "xsd:string"]);
         }
 
         const basicParam = {
             name: "setParameterValues",
-            parameterValues: [
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.ConnectionType`, "IP_Routed", "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DNSServers`, dnsServers, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.AddressingType`, addressingType, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.ExternalIPAddress`, externalIp, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.SubnetMask`, subnet, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DefaultGateway`, gateway, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DNSEnabled`, isDNS, "xsd:boolean"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.NATEnabled`, isNat, "xsd:boolean"],
-            ]
+            parameterValues: pVals
         };
 
-        const mandatoryResult = await this.createTask(serialNumber, basicParam);
+        await this.createTask(serialNumber, basicParam);
 
-        const vlanPayload = `${deviceInstance}|${vlanId}|0|${serviceType}|ip`;
+        // Set X_CT-COM_IPMode (1=IPv4, 2=IPv6, 3=IPv4/IPv6) if specified
+        const parsedIpMode = ipMode !== undefined && ipMode !== null && ipMode !== '' ? parseInt(ipMode, 10) : NaN;
+        if ([1, 2, 3].includes(parsedIpMode)) {
+            await this.createTask(serialNumber, {
+                name: "setParameterValues",
+                parameterValues: [
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.X_CT-COM_IPMode`, parsedIpMode, "xsd:unsignedInt"],
+                ]
+            }).catch((err) => console.warn('[GENIEACS] X_CT-COM_IPMode set skipped:', err?.message));
+        }
+
+        const vlanPayload = `${deviceInstance}|${effectiveVlan}|0|${serviceType || 'INTERNET'}|ip`;
         const vlanParams = {
             name: "setParameterValues",
             parameterValues: [
@@ -785,7 +819,17 @@ class GenieACSClient {
             ]
         };
 
-        const vlanResults = await this.createTask(serialNumber, vlanParams);
+        await this.createTask(serialNumber, vlanParams);
+
+        if (!isVlanOn) {
+            await this.createTask(serialNumber, {
+                name: "setParameterValues",
+                parameterValues: [
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.X_CT-COM_WANEponLinkConfig.Mode`, 1, "xsd:unsignedInt"],
+                ]
+            }).catch(() => {});
+        }
+
         const enableWAN = {
             name: "setParameterValues",
             parameterValues: [
@@ -795,41 +839,63 @@ class GenieACSClient {
 
         const enableWanResult = await this.createTask(serialNumber, enableWAN);
 
-        if (ipResult.status !== 'success') {
-            return 'failed to create New WAN IP Connection'
-        } else {
-            return `Successfully Create WAN IP Connection for Vlan - ${vlanId}`
+        if (enableWanResult.status !== 'success') {
+            return 'Failed to enable New WAN IP Connection';
         }
-
+        return isVlanOn
+            ? `Successfully Created WAN IP Connection for VLAN ${effectiveVlan}`
+            : `Successfully Created WAN IP Connection (Untagged / No VLAN)`;
     }
 
 
 
     async createwanPPP(serialNumber, vlanId, deviceInstance, staticConfig) {
-        const { username, password, serviceType, isNat } = staticConfig;
+        const { username, password, serviceType, isNat, vlanEnabled, ipMode } = staticConfig;
+
+        const toBool = (v, def = false) => {
+            if (v === undefined || v === null || v === '') return def;
+            if (typeof v === 'boolean') return v;
+            return String(v).toLowerCase() === 'true' || String(v) === '1';
+        };
+        const natBool = toBool(isNat, true);
+        const isVlanOn = vlanEnabled !== undefined ? toBool(vlanEnabled, false) : Boolean(vlanId && Number(vlanId) > 0);
+        const effectiveVlan = isVlanOn && vlanId ? Number(vlanId) : 0;
 
         // 1. Add the PPP Object
         const addPPPTask = {
             name: "addObject",
             objectName: `InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection`
         };
-        const ipResult = await this.createTask(serialNumber, addPPPTask);
+        const pppResult = await this.createTask(serialNumber, addPPPTask);
+        if (pppResult.status !== 'success') {
+            throw new Error(`Step addWanPPPConnection failed: ${pppResult.message}`);
+        }
 
-        // 2. Set PPP Specific Params (Removed WANIPConnection.ConnectionType)
+        // 2. Set PPP Specific Params
         const basicParam = {
             name: "setParameterValues",
             parameterValues: [
                 [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.ConnectionType`, "IP_Routed", "xsd:string"],
                 [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.Username`, username, "xsd:string"],
                 [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.Password`, password, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.NATEnabled`, isNat, "xsd:boolean"],
-                // Note: ConnectionType for PPP is usually managed by the PPP stack automatically or set to 'PPPoE_Bridged'
+                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.NATEnabled`, natBool, "xsd:boolean"],
             ]
         };
         await this.createTask(serialNumber, basicParam);
 
-        // 3. Set Virtual Parameter (FIXED: removed single quotes from ppp)
-        const vlanPayload = `${deviceInstance}|${vlanId}|0|${serviceType}|ppp`;
+        // 2b. Set X_CT-COM_IPMode (1=IPv4, 2=IPv6, 3=IPv4/IPv6) if specified
+        const parsedIpMode = ipMode !== undefined && ipMode !== null && ipMode !== '' ? parseInt(ipMode, 10) : NaN;
+        if ([1, 2, 3].includes(parsedIpMode)) {
+            await this.createTask(serialNumber, {
+                name: "setParameterValues",
+                parameterValues: [
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.X_CT-COM_IPMode`, parsedIpMode, "xsd:unsignedInt"],
+                ]
+            }).catch((err) => console.warn('[GENIEACS] X_CT-COM_IPMode set skipped:', err?.message));
+        }
+
+        // 3. Set Virtual Parameter for VLAN / Service List
+        const vlanPayload = `${deviceInstance}|${effectiveVlan}|0|${serviceType || 'INTERNET'}|ppp`;
         const vlanParams = {
             name: "setParameterValues",
             parameterValues: [
@@ -838,21 +904,32 @@ class GenieACSClient {
         };
         await this.createTask(serialNumber, vlanParams);
 
-        // 4. Enable(This will now work because the VP succeeded)
+        if (!isVlanOn) {
+            await this.createTask(serialNumber, {
+                name: "setParameterValues",
+                parameterValues: [
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.X_CT-COM_WANEponLinkConfig.Mode`, 1, "xsd:unsignedInt"],
+                ]
+            }).catch(() => {});
+        }
+
+        // 4. Enable
         const enableWAN = {
             name: "setParameterValues",
             parameterValues: [
                 [
                     "InternetGatewayDevice.WANDevice.1.WANConnectionDevice." + deviceInstance + ".WANPPPConnection.1.Enable",
-                    'true',
+                    true,
                     "xsd:boolean"
                 ]
             ]
         };
         const enableWanResult = await this.createTask(serialNumber, enableWAN);
 
-
-        return (enableWanResult.status === 'success') ? `Successfully created wan ppp profile of vlan ${vlanId}` : "Failed";
+        if (enableWanResult.status !== 'success') return "Failed";
+        return isVlanOn
+            ? `Successfully created WAN PPP profile for VLAN ${effectiveVlan}`
+            : `Successfully created WAN PPP profile (Untagged / No VLAN)`;
     }
 
 
@@ -863,9 +940,19 @@ class GenieACSClient {
         };
 
         try {
-            // Update VLAN ID using virtual parameter Wan_provision
+            const toBool = (v, def = false) => {
+                if (v === undefined || v === null || v === '') return def;
+                if (typeof v === 'boolean') return v;
+                return String(v).toLowerCase() === 'true' || String(v) === '1';
+            };
+            const isVlanOn = staticConfig?.vlanEnabled !== undefined
+                ? toBool(staticConfig.vlanEnabled, false)
+                : Boolean(vlanId && Number(vlanId) > 0);
+            const effectiveVlan = isVlanOn && vlanId ? Number(vlanId) : 0;
+
+            // Update VLAN / ServiceList using virtual parameter Wan_provision
             // format: ${wanId}|${vlanId}|0|${serviceType}|${type}
-            const vlanPayload = `${wanId}|${vlanId}|0|${serviceType}|${type}`;
+            const vlanPayload = `${wanId}|${effectiveVlan}|0|${serviceType || 'INTERNET'}|${type}`;
             const vlanParams = {
                 name: "setParameterValues",
                 parameterValues: [
@@ -877,26 +964,42 @@ class GenieACSClient {
                 taskResponse.errors.push({ step: 'vlan_provision', message: vlanResult.message });
             }
 
-            // Update specific connection parameters
-            let basicParam;
-            if (type === 'ppp') {
-                const { username, password, isNat } = staticConfig;
-                basicParam = {
+            if (!isVlanOn) {
+                await this.createTask(serialNumber, {
                     name: "setParameterValues",
                     parameterValues: [
-                        [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.Username`, username, "xsd:string"],
-                        [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.Password`, password, "xsd:string"],
-                        [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.NATEnabled`, isNat, "xsd:boolean"],
+                        [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.X_CT-COM_WANEponLinkConfig.Mode`, 1, "xsd:unsignedInt"],
                     ]
+                }).catch(() => {});
+            }
+
+            // Update specific connection parameters
+            let basicParam;
+            const connObjName = type === 'ppp' ? 'WANPPPConnection' : 'WANIPConnection';
+            if (type === 'ppp') {
+                const { username, password, isNat } = staticConfig;
+                const pVals = [
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.Username`, username, "xsd:string"],
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.NATEnabled`, toBool(isNat, true), "xsd:boolean"],
+                ];
+                if (password !== undefined && password !== null && String(password) !== '') {
+                    pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.Password`, String(password), "xsd:string"]);
+                }
+                basicParam = {
+                    name: "setParameterValues",
+                    parameterValues: pVals
                 };
             } else {
                 const { dnsServers, addressingType, externalIp, subnet, gateway, isNat, isDNS } = staticConfig;
                 const pVals = [
-                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.DNSServers`, dnsServers || "", "xsd:string"],
                     [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.AddressingType`, addressingType || "DHCP", "xsd:string"],
-                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.DNSEnabled`, isDNS, "xsd:boolean"],
-                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.NATEnabled`, isNat, "xsd:boolean"],
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.DNSEnabled`, toBool(isDNS, true), "xsd:boolean"],
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.NATEnabled`, toBool(isNat, true), "xsd:boolean"],
                 ];
+
+                if (dnsServers !== undefined && String(dnsServers).trim() !== '') {
+                    pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.DNSServers`, String(dnsServers).trim(), "xsd:string"]);
+                }
 
                 if (addressingType === 'Static') {
                     pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.ExternalIPAddress`, externalIp || "", "xsd:string"]);
@@ -915,6 +1018,21 @@ class GenieACSClient {
                 taskResponse.success = false;
                 taskResponse.errors.push({ step: 'config_update', message: configResult.message });
                 throw new Error(`Failed to configure connection parameters: ${configResult.message}`);
+            }
+
+            // Update X_CT-COM_IPMode (1=IPv4, 2=IPv6, 3=IPv4/IPv6) if provided
+            const parsedIpMode = staticConfig?.ipMode !== undefined && staticConfig?.ipMode !== null && staticConfig?.ipMode !== ''
+                ? parseInt(staticConfig.ipMode, 10)
+                : NaN;
+            if ([1, 2, 3].includes(parsedIpMode)) {
+                await this.createTask(serialNumber, {
+                    name: "setParameterValues",
+                    parameterValues: [
+                        [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.${connObjName}.1.X_CT-COM_IPMode`, parsedIpMode, "xsd:unsignedInt"],
+                    ]
+                }).catch((err) => {
+                    taskResponse.errors.push({ step: 'ip_mode', message: err?.message });
+                });
             }
 
             taskResponse.message = "Successfully updated WAN Connection";
@@ -947,25 +1065,37 @@ class GenieACSClient {
 
 
     async enableDisableWifiSSID(serialNumber, ssidIndex, operation) {
-
+        const boolVal = operation === true || operation === 'true' || operation === 1 || operation === '1';
         const task = {
             name: "setParameterValues",
             parameterValues: [
-                [`InternetGatewayDevice.LANDevice.1.WLANConfiguration.${ssidIndex}.Enable`, operation, "xsd:string"]
+                [`InternetGatewayDevice.LANDevice.1.WLANConfiguration.${ssidIndex}.Enable`, boolVal, "xsd:boolean"]
             ]
         };
         const response = await this.createTask(serialNumber, task);
 
+        if (response.status !== 'success') {
+            return `Failed to proceed operations`;
+        } else {
+            return `Operation has been successful`;
+        }
+    }
 
-        // console.log("SSID Response", response);
-
+    async setSSIDBroadcast(serialNumber, ssidIndex, enabled) {
+        const boolVal = enabled === true || enabled === 'true' || enabled === 1 || enabled === '1';
+        const task = {
+            name: "setParameterValues",
+            parameterValues: [
+                [`InternetGatewayDevice.LANDevice.1.WLANConfiguration.${ssidIndex}.SSIDAdvertisementEnabled`, boolVal, "xsd:boolean"]
+            ]
+        };
+        const response = await this.createTask(serialNumber, task);
 
         if (response.status !== 'success') {
-            return `Failed to proceed operations`
+            return `Failed to proceed broadcast operations`;
         } else {
-            return `Operation has been successful`
+            return `Broadcast operation has been successful`;
         }
-
     }
 
     async configureWiFi(serialNumber, ssid, password) {
@@ -1026,175 +1156,28 @@ class GenieACSClient {
         return this.createTask(serialNumber, task);
     }
 
-    async getDeviceParameterSnapshot(serialNumber, { refresh = false } = {}) {
-        let device = await this.getDeviceBySerial(serialNumber, { full: true });
-        const refreshTasks = [];
-
-        if (refresh) {
-            const roots = [
-                device?.InternetGatewayDevice ? 'InternetGatewayDevice' : null,
-                device?.Device ? 'Device' : null,
-                device?.VirtualParameters ? 'VirtualParameters' : null
-            ].filter(Boolean);
-
-            for (const objectName of roots) {
-                try {
-                    const task = await this.refreshObject(serialNumber, objectName);
-                    refreshTasks.push({ objectName, ...task });
-                } catch (error) {
-                    refreshTasks.push({ objectName, status: 'failed', message: error.message });
-                }
+    async deleteDevice(serialNumber) {
+        try {
+            const device = await this.getDeviceBySerial(serialNumber, { projection: '_id' });
+            const deviceId = device?.id || device?._id;
+            if (deviceId) {
+                await this.client.delete(`/devices/${encodeURIComponent(deviceId)}`);
+                return { success: true, message: `Device ${deviceId} deleted from GenieACS` };
             }
-            device = await this.getDeviceBySerial(serialNumber, { full: true });
+            return { success: false, message: 'Device not found in GenieACS' };
+        } catch (error) {
+            console.warn(`[GenieACS] Failed to delete device ${serialNumber}: ${error.message}`);
+            return { success: false, message: error.message };
         }
-
-        return { device, refreshTasks };
-    }
-
-    async runDiagnostic(serialNumber, { type, target, repetitions = 4, timeout = 5000, interfacePath = '' }) {
-        const device = await this.getDeviceBySerial(serialNumber, {
-            projection: '_id,Device.IP.Diagnostics,Device.DNS.Diagnostics,InternetGatewayDevice.IPPingDiagnostics,InternetGatewayDevice.TraceRouteDiagnostics,InternetGatewayDevice.NSLookupDiagnostics'
-        });
-        const tr181 = Boolean(device?.Device);
-        const dataModel = tr181 ? 'TR-181' : 'TR-098';
-        const definition = DIAGNOSTIC_DEFINITIONS[dataModel][type];
-        if (!definition) throw new Error(`Unsupported diagnostic type: ${type}`);
-        const parameterValues = [
-            [`${definition.root}.${definition.host}`, target, 'xsd:string']
-        ];
-        if (definition.interface && interfacePath) {
-            parameterValues.push([`${definition.root}.${definition.interface}`, interfacePath, 'xsd:string']);
-        }
-        if (definition.count) {
-            parameterValues.push([`${definition.root}.${definition.count}`, String(repetitions), 'xsd:unsignedInt']);
-        }
-        if (definition.timeout) {
-            parameterValues.push([`${definition.root}.${definition.timeout}`, String(timeout), 'xsd:unsignedInt']);
-        }
-        parameterValues.push([`${definition.root}.DiagnosticsState`, 'Requested', 'xsd:string']);
-        const task = await this.createTask(serialNumber, { name: 'setParameterValues', parameterValues });
-        return { ...task, diagnostic: type, target, dataModel, resultPath: definition.root, resultStatus: 'pending' };
-    }
-
-    async getDiagnosticResult(serialNumber, { type, dataModel, refresh = false, taskId = '' }) {
-        const normalizedType = String(type || '').toLowerCase();
-        const normalizedModel = String(dataModel || '').toUpperCase() === 'TR-181' ? 'TR-181' : 'TR-098';
-        const definition = DIAGNOSTIC_DEFINITIONS[normalizedModel]?.[normalizedType];
-        if (!definition) throw new Error(`Unsupported diagnostic type: ${type}`);
-
-        let queuedTask = null;
-        if (taskId) {
-            queuedTask = await this.getTask(taskId).catch(() => null);
-        }
-
-        let refreshError = null;
-        let refreshTask = null;
-        const refreshKey = `${serialNumber}:${normalizedModel}:${normalizedType}`;
-        const lastRefreshAt = this.diagnosticRefreshAt?.get(refreshKey) || 0;
-        const refreshDue = Date.now() - lastRefreshAt >= 60000;
-        if (refresh && !queuedTask && refreshDue) {
-            try {
-                if (!this.diagnosticRefreshAt) this.diagnosticRefreshAt = new Map();
-                this.diagnosticRefreshAt.set(refreshKey, Date.now());
-                refreshTask = await this.refreshObject(serialNumber, definition.root);
-            } catch (error) {
-                refreshError = error.message;
-            }
-        }
-
-        const device = await this.getDeviceBySerial(serialNumber, {
-            projection: `_id,${definition.root}`
-        });
-        const flattened = flattenParameters(device);
-        const prefix = `${definition.root}.`;
-        const parameters = Object.fromEntries(
-            Object.entries(flattened)
-                .filter(([path]) => path.startsWith(prefix))
-                .map(([path, value]) => [path.slice(prefix.length), value])
-        );
-        const diagnosticsState = String(parameters.DiagnosticsState || 'Unknown');
-        const lowerState = diagnosticsState.toLowerCase();
-        const diagnosticStatus = lowerState === 'complete'
-            ? 'completed'
-            : lowerState.startsWith('error')
-                ? 'failed'
-                : ['requested', 'none', 'unknown', ''].includes(lowerState)
-                    ? 'pending'
-                    : 'pending';
-        const status = queuedTask ? 'queued' : diagnosticStatus;
-
-        const groupedResults = new Map();
-        for (const [path, value] of Object.entries(parameters)) {
-            const match = path.match(/^(?:Result|Results|RouteHops?|Hop)\.(\d+)\.(.+)$/i);
-            if (!match) continue;
-            const [, index, field] = match;
-            if (!groupedResults.has(index)) groupedResults.set(index, { index: Number(index) });
-            groupedResults.get(index)[field] = value;
-        }
-
-        const valueFor = (...names) => {
-            for (const name of names) {
-                if (Object.prototype.hasOwnProperty.call(parameters, name)) return parameters[name];
-                const key = Object.keys(parameters).find(path => path.endsWith(`.${name}`));
-                if (key) return parameters[key];
-            }
-            return null;
-        };
-
-        const responseTimeFor = (detailedName, coarseName) => {
-            const detailed = Number(valueFor(detailedName));
-            if (Number.isFinite(detailed) && detailed > 0) return Number((detailed / 1000).toFixed(3));
-            return valueFor(coarseName);
-        };
-
-        return {
-            diagnostic: normalizedType,
-            dataModel: normalizedModel,
-            resultPath: definition.root,
-            status,
-            taskStatus: queuedTask ? 'queued' : 'consumed',
-            message: queuedTask
-                ? 'GenieACS has queued the task, but the CPE has not consumed it yet.'
-                : diagnosticStatus === 'pending'
-                    ? 'The CPE consumed the task and the diagnostic is still running or awaiting refreshed results.'
-                    : null,
-            queuedAt: queuedTask?.timestamp || null,
-            diagnosticsState,
-            target: valueFor(definition.host),
-            summary: {
-                successCount: valueFor('SuccessCount'),
-                failureCount: valueFor('FailureCount'),
-                resultCount: valueFor('ResultNumberOfEntries', 'RouteHopsNumberOfEntries'),
-                minimumResponseTime: responseTimeFor('MinimumResponseTimeDetailed', 'MinimumResponseTime'),
-                averageResponseTime: responseTimeFor('AverageResponseTimeDetailed', 'AverageResponseTime'),
-                maximumResponseTime: responseTimeFor('MaximumResponseTimeDetailed', 'MaximumResponseTime'),
-                responseTime: valueFor('ResponseTime'),
-                dnsServer: valueFor('DNSServer')
-            },
-            results: [...groupedResults.values()].sort((a, b) => a.index - b.index),
-            parameters,
-            refreshTask,
-            refreshError,
-            retrievedAt: new Date().toISOString()
-        };
-    }
-
-    async getTask(taskId) {
-        if (!/^[a-f0-9]{24}$/i.test(String(taskId || ''))) return null;
-        const response = await this.client.get('/tasks', {
-            params: { query: JSON.stringify({ _id: String(taskId) }) }
-        });
-        return Array.isArray(response.data) ? response.data[0] || null : null;
     }
 
     async getDeviceTasks(serialNumber, limit = 20) {
         try {
             const device = await this.getDeviceBySerial(serialNumber);
-            const response = await this.client.get('/tasks', {
-                params: {
-                    query: JSON.stringify({ device: device.id }),
-                    limit
-                }
+            const deviceId = device.id;
+
+            const response = await this.client.get(`/ devices / ${deviceId} / tasks`, {
+                params: { limit: limit }
             });
 
             return {
@@ -1263,128 +1246,6 @@ class GenieACSClient {
             };
         } catch (error) {
             throw new Error(`Failed to get connected clients: ${error.message}`);
-        }
-    }
-    
-    // ==================== GENIEACS ADMIN CRUD METHODS ====================
-    async getProvisions() {
-        try {
-            const response = await this.client.get('/provisions');
-            return response.data || [];
-        } catch (error) {
-            if (error.response?.status === 404) return [];
-            throw new Error(`Failed to get provisions: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
-        }
-    }
-
-    async uploadProvision(name, scriptText) {
-        try {
-            const response = await this.client.put(`/provisions/${encodeURIComponent(name)}`, scriptText, {
-                headers: { 'Content-Type': 'text/plain' }
-            });
-            return response.data;
-        } catch (error) {
-            throw new Error(`Failed to save provision: ${error.response?.data || error.message}`);
-        }
-    }
-
-    async deleteProvision(name) {
-        try {
-            const response = await this.client.delete(`/provisions/${encodeURIComponent(name)}`);
-            return response.data;
-        } catch (error) {
-            throw new Error(`Failed to delete provision: ${error.response?.data || error.message}`);
-        }
-    }
-
-    async getVirtualParameters() {
-        try {
-            const response = await this.client.get('/virtual_parameters');
-            return response.data || [];
-        } catch (error) {
-            if (error.response?.status === 404) return [];
-            throw new Error(`Failed to get virtual parameters: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
-        }
-    }
-
-    async uploadVirtualParameter(name, scriptText) {
-        try {
-            const response = await this.client.put(`/virtual_parameters/${encodeURIComponent(name)}`, scriptText, {
-                headers: { 'Content-Type': 'text/plain' }
-            });
-            return response.data;
-        } catch (error) {
-            throw new Error(`Failed to save virtual parameter: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
-        }
-    }
-
-    async deleteVirtualParameter(name) {
-        try {
-            const response = await this.client.delete(`/virtual_parameters/${encodeURIComponent(name)}`);
-            return response.data;
-        } catch (error) {
-            throw new Error(`Failed to delete virtual parameter: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
-        }
-    }
-
-    async getPresets() {
-        try {
-            const response = await this.client.get('/presets');
-            return response.data || [];
-        } catch (error) {
-            if (error.response?.status === 404) return [];
-            throw new Error(`Failed to get presets: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
-        }
-    }
-
-    async uploadPreset(name, presetJson) {
-        try {
-            const response = await this.client.put(`/presets/${encodeURIComponent(name)}`, presetJson);
-            return response.data;
-        } catch (error) {
-            throw new Error(`Failed to save preset: ${error.response?.data || error.message}`);
-        }
-    }
-
-    async deletePreset(name) {
-        try {
-            const response = await this.client.delete(`/presets/${encodeURIComponent(name)}`);
-            return response.data;
-        } catch (error) {
-            throw new Error(`Failed to delete preset: ${error.response?.data || error.message}`);
-        }
-    }
-
-    async getFiles() {
-        try {
-            const response = await this.client.get('/files');
-            return response.data || [];
-        } catch (error) {
-            if (error.response?.status === 404) return [];
-            throw new Error(`Failed to get files: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
-        }
-    }
-
-    async uploadFile(name, fileData, metadata = {}) {
-        try {
-            const response = await this.client.put(`/files/${encodeURIComponent(name)}`, fileData, {
-                headers: {
-                    'Content-Type': metadata.contentType || 'application/octet-stream',
-                    'ch-options': JSON.stringify(metadata)
-                }
-            });
-            return response.data;
-        } catch (error) {
-            throw new Error(`Failed to upload file: ${error.response?.data || error.message}`);
-        }
-    }
-
-    async deleteFile(name) {
-        try {
-            const response = await this.client.delete(`/files/${encodeURIComponent(name)}`);
-            return response.data;
-        } catch (error) {
-            throw new Error(`Failed to delete file: ${error.response?.data || error.message}`);
         }
     }
 }

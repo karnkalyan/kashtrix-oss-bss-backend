@@ -27,37 +27,81 @@ function formatEponMacAddress(value) {
 
 async function listInventoryItems(req, res, next) {
     try {
-        const { type, status, branchId, userId, customerId, serialNumber, search } = req.query;
+        const { type, status, statusFilter, branchId, userId, customerId, serialNumber, search, forProvisioning, itemGroup, page, limit } = req.query;
         const ispId = req.ispId;
         const normalizedType = normalizeInventoryType(type);
 
-        const { getBranchFilter } = require('../utils/branchHelper');
+        const { getBranchFilter, getAllSubBranchIds, getResellerBranchContext } = require('../utils/branchHelper');
         const branchFilter = await getBranchFilter(req);
+
+        const targetCheckBranchId = (branchId && branchId !== 'all' && !isNaN(Number(branchId)))
+            ? Number(branchId)
+            : (req.branchId || req.selectedBranchId || req.user?.branchId || null);
+        const resellerCtx = await getResellerBranchContext(req.prisma, targetCheckBranchId);
 
         const where = {
             ispId,
             ...(normalizedType && { type: normalizedType }),
-            ...(userId && { userId: Number(userId) }),
+            ...(itemGroup && itemGroup !== 'ALL' && { itemGroup: String(itemGroup).trim() }),
+            ...(userId && !forProvisioning && { userId: Number(userId) }),
             ...(customerId && { customerId: Number(customerId) }),
             ...(serialNumber && { serialNumber: { contains: serialNumber } })
         };
 
-        if (branchFilter?.branchId) {
-            where.branchId = branchFilter.branchId;
+        if (forProvisioning === 'true') {
+            where.customerId = null;
+            if (resellerCtx.isReseller) {
+                // Reseller branches/orgs manage and assign from their own reseller inventory pool (never HQ/non-reseller stock)
+                where.status = { in: ['ASSIGNED_TO_BRANCH', 'ASSIGNED_TO_USER', 'ASSIGNED_TO_ROLE', 'IN_STOCK', 'RETURNED'] };
+            } else if (branchFilter) {
+                // Non-reseller branch-scoped users can ONLY provision devices assigned to their user
+                where.status = 'ASSIGNED_TO_USER';
+                where.userId = Number(req.user?.id);
+            } else {
+                // Admin & Global roles provisioning for non-reseller branches can access HQ/non-reseller stock
+                where.status = { in: ['ASSIGNED_TO_BRANCH', 'ASSIGNED_TO_USER', 'ASSIGNED_TO_ROLE', 'IN_STOCK', 'RETURNED'] };
+            }
         }
 
-        if (branchId && branchId !== 'all') {
-            const requestedBranchId = Number(branchId);
-            if (!isNaN(requestedBranchId)) {
-                const allowedBranchIds = branchFilter?.branchId?.in;
+        if (resellerCtx.isReseller && resellerCtx.resellerRootBranchId) {
+            const resellerSubIds = await getAllSubBranchIds(req.prisma, resellerCtx.resellerRootBranchId);
+            where.branchId = { in: resellerSubIds };
+        } else {
+            if (branchFilter?.branchId) {
+                where.branchId = branchFilter.branchId;
+            }
 
-                if (Array.isArray(allowedBranchIds) && !allowedBranchIds.includes(requestedBranchId)) {
-                    return res.status(403).json({ error: 'Access denied for selected branch' });
+            if (branchId && branchId !== 'all') {
+                const requestedBranchId = Number(branchId);
+                if (!isNaN(requestedBranchId)) {
+                    const allowedBranchIds = branchFilter?.branchId?.in;
+
+                    if (Array.isArray(allowedBranchIds) && !allowedBranchIds.includes(requestedBranchId)) {
+                        return res.status(403).json({ error: 'Access denied for selected branch' });
+                    }
+
+                    const allSubBranchIds = await getAllSubBranchIds(req.prisma, requestedBranchId);
+                    if (!(forProvisioning === 'true' && !branchFilter)) {
+                        where.branchId = { in: allSubBranchIds };
+                    }
                 }
+            }
 
-                const { getAllSubBranchIds } = require('../utils/branchHelper');
-                const allSubBranchIds = await getAllSubBranchIds(req.prisma, requestedBranchId);
-                where.branchId = { in: allSubBranchIds };
+            // Exclude reseller-owned inventory items from non-reseller provisioning/main views
+            if (forProvisioning === 'true' || !branchFilter) {
+                const resellerBranches = await req.prisma.Branch.findMany({
+                    where: { ispId, isReseller: true, isDeleted: false },
+                    select: { id: true }
+                }).catch(() => []);
+                const resellerIdsSet = new Set();
+                for (const rb of resellerBranches) {
+                    const subIds = await getAllSubBranchIds(req.prisma, rb.id);
+                    subIds.forEach(sid => resellerIdsSet.add(sid));
+                }
+                const excludedResellerIds = Array.from(resellerIdsSet);
+                if (excludedResellerIds.length > 0 && !where.branchId) {
+                    where.AND = [...(where.AND || []), { OR: [{ branchId: null }, { branchId: { notIn: excludedResellerIds } }] }];
+                }
             }
         }
 
@@ -111,13 +155,69 @@ async function listInventoryItems(req, res, next) {
             ];
         }
 
+        const baseWhereWithoutStatusFilter = { ...where };
+        if (statusFilter && statusFilter !== 'all') {
+            if (statusFilter === 'customer_assigned') {
+                where.AND = [
+                    ...(where.AND || []),
+                    { OR: [{ customerId: { not: null } }, { status: 'ASSIGNED_TO_CUSTOMER' }] }
+                ];
+            } else if (statusFilter === 'user_assigned') {
+                where.AND = [
+                    ...(where.AND || []),
+                    { OR: [{ userId: { not: null } }, { status: { in: ['ASSIGNED_TO_USER', 'ASSIGNED_TO_ROLE'] } }] }
+                ];
+            } else if (statusFilter === 'unassigned') {
+                where.AND = [
+                    ...(where.AND || []),
+                    { customerId: null, userId: null, assignedRoleId: null, status: { in: ['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'RETURNED', 'REFURBISHED'] } }
+                ];
+            } else if (['FAULTY', 'DAMAGED', 'REFURBISHED'].includes(statusFilter)) {
+                where.AND = [
+                    ...(where.AND || []),
+                    { status: statusFilter }
+                ];
+            }
+        }
 
         const includeLogsFlag = req.query.includeLogs === 'true';
+        const hasPagination = page !== undefined || limit !== undefined;
+        const parsedPage = Math.max(1, parseInt(page, 10) || 1);
+        const parsedLimit = Math.min(200, Math.max(1, parseInt(limit, 10) || 25));
 
-        const items = await req.prisma.InventoryItem.findMany({
-            where,
-            orderBy: { updatedAt: 'desc' }
-        });
+        let items = [];
+        let total = 0;
+        let statusGroups = [];
+        let breakdownGroups = [];
+
+        if (hasPagination) {
+            [items, total, statusGroups, breakdownGroups] = await Promise.all([
+                req.prisma.InventoryItem.findMany({
+                    where,
+                    orderBy: { updatedAt: 'desc' },
+                    skip: (parsedPage - 1) * parsedLimit,
+                    take: parsedLimit
+                }),
+                req.prisma.InventoryItem.count({ where }),
+                req.prisma.InventoryItem.groupBy({
+                    by: ['status'],
+                    where: baseWhereWithoutStatusFilter,
+                    _count: { _all: true }
+                }).catch(() => []),
+                req.prisma.InventoryItem.groupBy({
+                    by: ['itemGroup', 'type', 'status', 'branchId'],
+                    where: baseWhereWithoutStatusFilter,
+                    _sum: { qty: true },
+                    _count: { _all: true }
+                }).catch(() => [])
+            ]);
+        } else {
+            items = await req.prisma.InventoryItem.findMany({
+                where,
+                orderBy: { updatedAt: 'desc' },
+                ...(forProvisioning === 'true' ? { take: 1000 } : {})
+            });
+        }
 
         const branchIds = [...new Set(items.map(item => item.branchId).filter(Boolean))];
         const userIds = [...new Set(items.map(item => item.userId).filter(Boolean))];
@@ -178,6 +278,107 @@ async function listInventoryItems(req, res, next) {
             return res.json({ success: true, data: enrichedItems });
         }
 
+        if (hasPagination) {
+            const countByStatus = new Map(statusGroups.map(g => [g.status, Number(g._count?._all || 0)]));
+            const totalAll = Array.from(countByStatus.values()).reduce((s, c) => s + c, 0);
+            const inStockCount = countByStatus.get('IN_STOCK') || 0;
+            const branchAssignedCount = countByStatus.get('ASSIGNED_TO_BRANCH') || 0;
+            const userAssignedCount = (countByStatus.get('ASSIGNED_TO_USER') || 0) + (countByStatus.get('ASSIGNED_TO_ROLE') || 0);
+            const customerAssignedCount = (countByStatus.get('ASSIGNED_TO_CUSTOMER') || 0) + (countByStatus.get('INSTALLED_AT_CUSTOMER') || 0);
+            const faultyCount = countByStatus.get('FAULTY') || 0;
+            const returnedCount = countByStatus.get('RETURNED') || 0;
+
+            const bdBranchIds = [...new Set(breakdownGroups.map(g => g.branchId).filter(Boolean))];
+            const bdBranches = bdBranchIds.length
+                ? await req.prisma.Branch.findMany({ where: { id: { in: bdBranchIds } }, select: { id: true, name: true } }).catch(() => [])
+                : [];
+            const bdBranchMap = new Map(bdBranches.map(b => [b.id, b.name]));
+
+            const typeMap = new Map();
+            const groupCountMap = new Map();
+            for (const row of breakdownGroups) {
+                const rawGroup = row.itemGroup ? String(row.itemGroup).trim() : '';
+                const rawType = String(row.type || 'OTHER').toUpperCase().trim();
+                const displayLabel = rawGroup || rawType;
+                const mapKey = `${rawGroup ? 'G' : 'T'}:${displayLabel.toLowerCase()}`;
+                const qty = Number(row._sum?.qty ?? row._count?._all ?? 0);
+                const rowCount = Number(row._count?._all ?? 0);
+
+                if (rawGroup) {
+                    const gKey = rawGroup.toLowerCase();
+                    const prev = groupCountMap.get(gKey) || { name: rawGroup, count: 0 };
+                    prev.count += rowCount;
+                    groupCountMap.set(gKey, prev);
+                }
+
+                if (!typeMap.has(mapKey)) {
+                    typeMap.set(mapKey, {
+                        type: displayLabel,
+                        filterKind: rawGroup ? 'itemGroup' : 'type',
+                        filterValue: displayLabel,
+                        total: 0,
+                        inStock: 0,
+                        branch: 0,
+                        customer: 0,
+                        technician: 0,
+                        faulty: 0,
+                        branchMap: new Map()
+                    });
+                }
+                const tb = typeMap.get(mapKey);
+                tb.total += qty;
+                const bId = row.branchId || null;
+                const bName = bId ? (bdBranchMap.get(bId) || `Branch #${bId}`) : 'Main Office / HQ';
+                const bKey = String(bId || bName);
+                if (!tb.branchMap.has(bKey)) {
+                    tb.branchMap.set(bKey, { branchId: bId, branchName: bName, total: 0, inStock: 0, branch: 0, customer: 0, technician: 0, faulty: 0 });
+                }
+                const be = tb.branchMap.get(bKey);
+                be.total += qty;
+                const st = row.status;
+                if (st === 'IN_STOCK' || st === 'RETURNED') { tb.inStock += qty; be.inStock += qty; }
+                else if (st === 'ASSIGNED_TO_BRANCH') { tb.branch += qty; be.branch += qty; }
+                else if (st === 'ASSIGNED_TO_CUSTOMER' || st === 'INSTALLED_AT_CUSTOMER') { tb.customer += qty; be.customer += qty; }
+                else if (st === 'ASSIGNED_TO_USER' || st === 'ASSIGNED_TO_ROLE') { tb.technician += qty; be.technician += qty; }
+                else if (st === 'FAULTY') { tb.faulty += qty; be.faulty += qty; }
+                else { tb.inStock += qty; be.inStock += qty; }
+            }
+            const breakdown = Array.from(typeMap.values()).map(tb => ({
+                type: tb.type,
+                filterKind: tb.filterKind,
+                filterValue: tb.filterValue,
+                total: tb.total,
+                inStock: tb.inStock,
+                branch: tb.branch,
+                customer: tb.customer,
+                technician: tb.technician,
+                faulty: tb.faulty,
+                branchBreakdown: Array.from(tb.branchMap.values()).sort((x, y) => y.total - x.total)
+            })).sort((a, b) => b.total - a.total);
+            const itemGroups = Array.from(groupCountMap.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+            return res.json({
+                items: enrichedItems,
+                pagination: {
+                    total,
+                    page: parsedPage,
+                    limit: parsedLimit,
+                    totalPages: Math.max(1, Math.ceil(total / parsedLimit))
+                },
+                stats: {
+                    total: totalAll,
+                    inStock: inStockCount,
+                    installed: customerAssignedCount,
+                    faulty: faultyCount,
+                    customerAssigned: customerAssignedCount,
+                    userAssigned: userAssignedCount,
+                    unassigned: inStockCount + branchAssignedCount + returnedCount
+                },
+                breakdown,
+                itemGroups
+            });
+        }
+
         res.json(enrichedItems);
     } catch (err) {
         next(err);
@@ -201,7 +402,10 @@ async function listMyAssignedInventory(req, res, next) {
  */
 async function addInventoryItem(req, res, next) {
     try {
-        const { type, name, serialNumber, model, ponSerialNumber, ponVendorIdIncluded, macAddress, branchId, qty, vendorId } = req.body;
+        const {
+            type, name, serialNumber, model, ponSerialNumber, ponVendorIdIncluded, macAddress, branchId, qty, vendorId,
+            itemGroup, itemCode, accountingItemId, accountingItemKey, accountingProvider, unit, unitSymbol, salesRate, purchaseRate
+        } = req.body;
         const normalizedType = normalizeInventoryType(type) || 'ONT';
         const ispId = req.ispId;
 
@@ -216,9 +420,24 @@ async function addInventoryItem(req, res, next) {
             }
         }
 
-        const targetBranchId = (branchId !== undefined && branchId !== null && branchId !== 'none')
+        const { getBranchFilter } = require('../utils/branchHelper');
+        const branchFilter = await getBranchFilter(req);
+        const requestedBranchId = (branchId !== undefined && branchId !== null && branchId !== 'none' && branchId !== '')
             ? Number(branchId)
-            : (branchId === 'none' || branchId === null ? null : (req.selectedBranchId || null));
+            : null;
+        let targetBranchId = requestedBranchId;
+        if (branchFilter?.branchId) {
+            const allowedIds = Array.isArray(branchFilter.branchId.in) ? branchFilter.branchId.in : [];
+            if (requestedBranchId && allowedIds.includes(requestedBranchId)) {
+                targetBranchId = requestedBranchId;
+            } else {
+                targetBranchId = req.selectedBranchId || req.branchId || req.user?.branchId || allowedIds[0] || null;
+            }
+        } else if (branchId === 'none' || branchId === null) {
+            targetBranchId = null;
+        } else if (!targetBranchId) {
+            targetBranchId = req.selectedBranchId || null;
+        }
         const initialStatus = targetBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
         const itemQty = qty ? Number(qty) : 1;
 
@@ -238,6 +457,15 @@ async function addInventoryItem(req, res, next) {
                     status: initialStatus,
                     qty: itemQty,
                     availableQty: itemQty,
+                    ...(itemGroup ? { itemGroup: String(itemGroup) } : {}),
+                    ...(itemCode ? { itemCode: String(itemCode) } : {}),
+                    ...(accountingItemId ? { accountingItemId: String(accountingItemId) } : {}),
+                    ...(accountingItemKey ? { accountingItemKey: String(accountingItemKey) } : {}),
+                    ...(accountingProvider ? { accountingProvider: String(accountingProvider) } : {}),
+                    ...(unit ? { unit: String(unit) } : {}),
+                    ...(unitSymbol ? { unitSymbol: String(unitSymbol) } : {}),
+                    ...(salesRate !== undefined && salesRate !== null && salesRate !== '' ? { salesRate: Number(salesRate) } : {}),
+                    ...(purchaseRate !== undefined && purchaseRate !== null && purchaseRate !== '' ? { purchaseRate: Number(purchaseRate) } : {}),
                     updatedAt: new Date()
                 }
             });
@@ -278,6 +506,9 @@ async function updateInventoryItem(req, res, next) {
 
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
+        }
+        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+            return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
         const data = {
@@ -348,6 +579,9 @@ async function deleteInventoryItem(req, res, next) {
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
         }
+        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+            return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
+        }
 
         const linkedCustomerDevices = item.serialNumber || item.macAddress
             ? await req.prisma.CustomerDevice.findMany({
@@ -411,6 +645,9 @@ async function transferItem(req, res, next) {
 
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
+        }
+        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+            return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
         const reqQty = qty ? Number(qty) : 1;
@@ -517,7 +754,7 @@ async function transferItem(req, res, next) {
 async function returnItem(req, res, next) {
     try {
         const { itemId } = req.params;
-        const { status, note, toBranchId } = req.body; // status: RETURNED or FAULTY
+        const { status, note, toBranchId } = req.body || {}; // status: IN_STOCK, ASSIGNED_TO_BRANCH, or FAULTY
 
         const item = await req.prisma.InventoryItem.findUnique({
             where: { id: Number(itemId) }
@@ -526,23 +763,32 @@ async function returnItem(req, res, next) {
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
         }
+        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+            return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
+        }
 
         const fromStatus = item.status;
-        const targetStatus = status || 'IN_STOCK'; // Default back to stock if not specified as faulty
+        const resolvedBranchId = toBranchId ? Number(toBranchId) : item.branchId;
+        const targetStatus = status
+            ? (status === 'IN_STOCK' && resolvedBranchId ? 'ASSIGNED_TO_BRANCH' : status)
+            : (resolvedBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK');
+        const deviceMatchOr = [{ inventoryItemId: Number(item.id) }];
+        if (item.serialNumber) deviceMatchOr.push({ serialNumber: item.serialNumber });
+        if (item.macAddress) deviceMatchOr.push({ macAddress: item.macAddress });
+
         const assignedDevice = item.customerId
             ? await req.prisma.CustomerDevice.findFirst({
-                where: { customerId: item.customerId, serialNumber: item.serialNumber },
+                where: { customerId: item.customerId, OR: deviceMatchOr },
                 select: { serialNumber: true, ponSerial: true }
             })
             : null;
         
-        // If returning from customer, we might want to also remove the CustomerDevice entry or mark it
+        // Remove the linked CustomerDevice entry cleanly
         if (item.customerId) {
-            // Find the CustomerDevice entry and delete it or mark it as returned
             await req.prisma.CustomerDevice.deleteMany({
                 where: { 
                     customerId: item.customerId,
-                    serialNumber: item.serialNumber
+                    OR: deviceMatchOr
                 }
             });
         }
@@ -699,8 +945,10 @@ async function bulkTransferItems(req, res, next) {
             return res.status(404).json({ error: 'One or more items not found or access denied' });
         }
 
+        const resolvedStatus = status || (toCustomerId ? 'ASSIGNED_TO_CUSTOMER' : (toUserId ? 'ASSIGNED_TO_USER' : (toBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK')));
+
         const updateData = {
-            status,
+            status: resolvedStatus,
             branchId: toBranchId ? Number(toBranchId) : null,
             userId: toUserId ? Number(toUserId) : null,
             customerId: toCustomerId ? Number(toCustomerId) : null,
@@ -719,16 +967,39 @@ async function bulkTransferItems(req, res, next) {
                 data: {
                     inventoryItemId: item.id,
                     fromStatus: item.status,
-                    toStatus: status,
+                    toStatus: resolvedStatus,
                     toEntityId,
                     entityType,
                     actionByUserId: req.user.id,
-                    note: note || 'Bulk Transfer'
+                    note: note || `Bulk Assignment to ${entityType.toLowerCase()}`
                 }
             })
         ]));
 
-        res.json({ message: 'Items transferred successfully', count: items.length });
+        if (toCustomerId) {
+            for (const item of items) {
+                try {
+                    await req.prisma.CustomerDevice.create({
+                        data: {
+                            customerId: Number(toCustomerId),
+                            deviceType: item.type || 'ONT',
+                            brand: item.name || 'Unknown',
+                            model: item.model || 'Unknown',
+                            serialNumber: item.serialNumber || '',
+                            macAddress: item.macAddress || '',
+                            ponSerial: item.ponSerialNumber || item.serialNumber || '',
+                            ponVendorIdIncluded: item.ponVendorIdIncluded !== false,
+                            provisioningStatus: 'PENDING',
+                            updatedAt: new Date()
+                        }
+                    });
+                } catch (devErr) {
+                    console.warn(`[BULK TRANSFER] Note creating customer device for item ${item.id}:`, devErr.message);
+                }
+            }
+        }
+
+        res.json({ message: 'Items assigned and transferred successfully', count: items.length });
     } catch (err) {
         next(err);
     }
@@ -737,16 +1008,31 @@ async function bulkTransferItems(req, res, next) {
 async function assignInventoryItem(req, res, next) {
     try {
         const { itemId } = req.params;
-        const { customerId, userId, assignedRoleId, note, qty } = req.body;
+        const { customerId, userId, branchId, assignedRoleId, note, qty } = req.body;
 
-        if (customerId && !req.customerProvisioningAssignment) {
-            return res.status(400).json({
-                error: 'Inventory assignment is for internal staff only. Assign customer hardware from the customer provisioning workflow.'
+        let targetUserId = userId ? Number(userId) : null;
+        let targetBranchId = branchId ? Number(branchId) : null;
+
+        if (!targetUserId && targetBranchId) {
+            // Find branch admin of this branch
+            const branchAdmin = await req.prisma.user.findFirst({
+                where: {
+                    ispId: req.ispId,
+                    isDeleted: false,
+                    OR: [
+                        { branchId: targetBranchId },
+                        { userBranches: { some: { branchId: targetBranchId } } }
+                    ],
+                    role: { name: { contains: 'Branch Admin' } }
+                }
             });
+            if (branchAdmin) {
+                targetUserId = branchAdmin.id;
+            }
         }
 
-        if (!customerId && !userId && !assignedRoleId) {
-            return res.status(400).json({ error: 'Customer ID, User ID, or Role ID is required' });
+        if (!customerId && !targetUserId && !assignedRoleId && !targetBranchId) {
+            return res.status(400).json({ error: 'Customer ID, User ID, Branch ID, or Role ID is required' });
         }
 
         const item = await req.prisma.InventoryItem.findUnique({
@@ -755,6 +1041,9 @@ async function assignInventoryItem(req, res, next) {
 
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
+        }
+        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+            return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
         const reqQty = qty ? Number(qty) : 1;
@@ -769,7 +1058,8 @@ async function assignInventoryItem(req, res, next) {
         const fromStatus = item.status;
         let toStatus;
         if (customerId) toStatus = 'ASSIGNED_TO_CUSTOMER';
-        else if (userId) toStatus = 'ASSIGNED_TO_USER';
+        else if (targetUserId) toStatus = 'ASSIGNED_TO_USER';
+        else if (targetBranchId) toStatus = 'ASSIGNED_TO_BRANCH';
         else if (assignedRoleId) toStatus = 'ASSIGNED_TO_ROLE';
 
         if (customerId) {
@@ -823,7 +1113,7 @@ async function assignInventoryItem(req, res, next) {
                     inventoryItemId: item.id,
                     fromStatus,
                     toStatus: fromStatus,
-                    toEntityId: item.branchId,
+                    toEntityId: targetBranchId || item.branchId,
                     entityType: 'BRANCH',
                     actionByUserId: req.user.id,
                     note: `Split off ${reqQty} unit(s) for assignment. Remaining available: ${newParentAvailable}`
@@ -831,7 +1121,6 @@ async function assignInventoryItem(req, res, next) {
             });
 
             // 3. Create new child item representing assigned portion
-            // We append a timestamp to the serial number if it exists to maintain uniqueness
             const childSerialNumber = item.serialNumber ? `${item.serialNumber}-part-${Date.now()}` : null;
             updated = await req.prisma.InventoryItem.create({
                 data: {
@@ -843,12 +1132,12 @@ async function assignInventoryItem(req, res, next) {
                     model: item.model,
                     condition: item.condition,
                     ispId: item.ispId,
-                    branchId: item.branchId,
+                    branchId: targetBranchId || item.branchId,
                     status: toStatus,
                     qty: reqQty,
                     availableQty: reqQty,
                     customerId: customerId ? Number(customerId) : null,
-                    userId: userId ? Number(userId) : null,
+                    userId: targetUserId,
                     assignedRoleId: assignedRoleId ? Number(assignedRoleId) : null,
                     updatedAt: new Date()
                 }
@@ -859,8 +1148,9 @@ async function assignInventoryItem(req, res, next) {
                 where: { id: Number(itemId) },
                 data: {
                     status: toStatus,
+                    branchId: targetBranchId !== null ? targetBranchId : item.branchId,
                     customerId: customerId ? Number(customerId) : null,
-                    userId: userId ? Number(userId) : null,
+                    userId: targetUserId,
                     assignedRoleId: assignedRoleId ? Number(assignedRoleId) : null,
                     updatedAt: new Date()
                 }
@@ -872,10 +1162,10 @@ async function assignInventoryItem(req, res, next) {
                 inventoryItemId: updated.id,
                 fromStatus,
                 toStatus,
-                entityType: customerId ? 'CUSTOMER' : (userId ? 'USER' : 'ROLE'),
-                toEntityId: customerId ? Number(customerId) : (userId ? Number(userId) : Number(assignedRoleId)),
+                entityType: customerId ? 'CUSTOMER' : (targetUserId ? 'USER' : (targetBranchId ? 'BRANCH' : 'ROLE')),
+                toEntityId: customerId ? Number(customerId) : (targetUserId ? Number(targetUserId) : (targetBranchId ? Number(targetBranchId) : Number(assignedRoleId))),
                 actionByUserId: req.user.id,
-                note: note || `Assigned ${reqQty} unit(s) to ${customerId ? 'customer' : (userId ? 'user' : 'role')}`
+                note: note || `Assigned ${reqQty} unit(s) to ${customerId ? 'customer' : (targetUserId ? 'user' : (targetBranchId ? 'branch' : 'role'))}`
             }
         });
 
@@ -889,7 +1179,7 @@ async function assignInventoryItem(req, res, next) {
                     model: item.model || 'Unknown',
                     serialNumber: updated.serialNumber || '',
                     macAddress: updated.macAddress || '',
-                    ponSerial: updated.ponSerialNumber || '',
+                    ponSerial: updated.ponSerialNumber || updated.serialNumber || '',
                     ponVendorIdIncluded: updated.ponVendorIdIncluded,
                     provisioningStatus: 'PENDING',
                     updatedAt: new Date()
@@ -903,8 +1193,254 @@ async function assignInventoryItem(req, res, next) {
     }
 }
 
+function mapAccountingGroupToInventoryType(itemGroup, itemName) {
+    const raw = `${itemGroup || ''} ${itemName || ''}`.trim();
+    if (/drop\s*wire/i.test(raw)) return 'DROPWIRE';
+    if (/\bont\b|\bonu\b/i.test(raw)) return 'ONT';
+    if (/\bolt\b/i.test(raw)) return 'OLT';
+    if (/router/i.test(raw)) return 'ROUTE';
+    if (/switch/i.test(raw)) return 'SWITCH';
+    if (/\bstb\b|set\s*top\s*box/i.test(raw)) return 'STB';
+    return 'OTHER';
+}
+
+async function listInventoryItemGroups(req, res, next) {
+    try {
+        const rows = await req.prisma.inventoryItem.findMany({
+            where: { ispId: req.ispId, itemGroup: { not: null } },
+            select: { itemGroup: true },
+            distinct: ['itemGroup'],
+            orderBy: { itemGroup: 'asc' }
+        });
+        const groups = rows.map(r => r.itemGroup).filter(Boolean);
+        res.json({ itemGroups: groups });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function syncItemsFromAccounting(req, res, next) {
+    try {
+        const { ServiceFactory } = require('../lib/clients/ServiceFactory');
+        const billingClients = await ServiceFactory.getActiveBillingClients(req.ispId, req.prisma);
+        if (!Array.isArray(billingClients) || billingClients.length === 0) {
+            return res.status(400).json({ error: 'No active accounting integration (Tshul / Nepurix) is enabled for this ISP.' });
+        }
+
+        let totalSynced = 0;
+        let createdCount = 0;
+        let updatedCount = 0;
+        const providers = [];
+        const syncedGroups = new Set();
+
+        for (const { code, client } of billingClients) {
+            if (!client?.item?.list) continue;
+            const rawResp = await client.item.list();
+            const items = Array.isArray(rawResp)
+                ? rawResp
+                : (Array.isArray(rawResp?.Data) ? rawResp.Data : (Array.isArray(rawResp?.data) ? rawResp.data : []));
+            if (!items.length) continue;
+            providers.push(code);
+
+            for (const src of items) {
+                const extId = src.Id ?? src.id;
+                const extKey = src.ItemKey ?? src.itemKey ?? src.ReferenceId ?? src.referenceId ?? null;
+                const itemName = String(src.Name ?? src.name ?? '').trim();
+                if (!itemName) continue;
+                const itemGroup = src.ItemGroup ?? src.itemGroup ?? null;
+                const itemCode = src.Code ?? src.code ?? null;
+                const unit = src.Unit ?? src.unit ?? src.SalesUnit ?? src.PurchaseUnit ?? null;
+                const unitSymbol = src.Symbol ?? src.symbol ?? src.UnitSymbol ?? src.unitSymbol ?? src.SalesUnitSymbol ?? src.PurchaseUnitSymbol ?? null;
+                const rawQty = src.Quantity ?? src.StockQty ?? src.AvailableQty ?? src.CurrentStock ?? src.ClosingQty ?? src.Qty;
+                const parsedQty = rawQty !== undefined && rawQty !== null && !isNaN(Number(rawQty)) ? Math.max(0, Math.round(Number(rawQty))) : null;
+                const isTaxable = src.IsTaxable !== undefined ? Boolean(src.IsTaxable) : true;
+                const isTscApplied = Boolean(src.IsTSCApplied ?? src.IsExcisable ?? false);
+                const salesRate = src.SalesRate !== undefined && src.SalesRate !== null ? Number(src.SalesRate) : null;
+                const purchaseRate = src.PurchaseRate !== undefined && src.PurchaseRate !== null ? Number(src.PurchaseRate) : null;
+                const mappedType = mapAccountingGroupToInventoryType(itemGroup, itemName);
+                if (itemGroup) syncedGroups.add(String(itemGroup));
+
+                const orConds = [];
+                if (extId !== undefined && extId !== null) {
+                    orConds.push({ accountingItemId: String(extId), accountingProvider: code });
+                }
+                if (extKey) orConds.push({ accountingItemKey: String(extKey) });
+                if (itemCode) orConds.push({ itemCode: String(itemCode), accountingProvider: code });
+
+                const existing = orConds.length > 0
+                    ? await req.prisma.inventoryItem.findFirst({
+                        where: { ispId: req.ispId, customerId: null, status: { not: 'ASSIGNED_TO_CUSTOMER' }, OR: orConds }
+                    })
+                    : null;
+
+                const anyExisting = existing || (orConds.length > 0
+                    ? await req.prisma.inventoryItem.findFirst({
+                        where: { ispId: req.ispId, OR: orConds },
+                        select: { id: true }
+                    })
+                    : null);
+
+                const metadataPayload = {
+                    name: itemName,
+                    type: existing ? (existing.accountingItemId ? mappedType : existing.type) : mappedType,
+                    ...(parsedQty !== null ? { qty: Math.max(1, parsedQty), availableQty: parsedQty } : {}),
+                    accountingItemId: extId !== undefined && extId !== null ? String(extId) : null,
+                    accountingItemKey: extKey ? String(extKey) : null,
+                    accountingProvider: code,
+                    itemGroup: itemGroup ? String(itemGroup) : null,
+                    itemCode: itemCode ? String(itemCode) : null,
+                    unit: unit ? String(unit) : null,
+                    unitSymbol: unitSymbol ? String(unitSymbol) : null,
+                    isTaxable,
+                    isTscApplied,
+                    salesRate,
+                    purchaseRate,
+                    updatedAt: new Date()
+                };
+
+                if (existing) {
+                    // Only update unassigned stock/catalog rows; never overwrite customer-assigned device records
+                    await req.prisma.inventoryItem.update({
+                        where: { id: existing.id },
+                        data: metadataPayload
+                    });
+                    updatedCount++;
+                } else if (!anyExisting) {
+                    await req.prisma.inventoryItem.create({
+                        data: {
+                            ...metadataPayload,
+                            type: mappedType,
+                            status: 'IN_STOCK',
+                            condition: 'Good',
+                            ispId: req.ispId,
+                            qty: 1,
+                            availableQty: 1
+                        }
+                    });
+                    createdCount++;
+                }
+                totalSynced++;
+            }
+        }
+
+        res.json({
+            success: true,
+            providers,
+            syncedCount: totalSynced,
+            createdCount,
+            updatedCount,
+            itemGroups: Array.from(syncedGroups).sort()
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function revalidateAccountingItems(req, res, next) {
+    try {
+        const { ServiceFactory } = require('../lib/clients/ServiceFactory');
+        const billingClients = await ServiceFactory.getActiveBillingClients(req.ispId, req.prisma);
+
+        const localItems = await req.prisma.inventoryItem.findMany({
+            where: { ispId: req.ispId }
+        });
+
+        // Gather used item names / codes from local paid orders and accounting sales invoices
+        const usedKeys = new Set();
+        const localPaidOrderDetails = await req.prisma.orderDetail.findMany({
+            where: {
+                order: { customer: { ispId: req.ispId }, isDeleted: false, isActive: true }
+            },
+            select: { itemName: true, referenceId: true }
+        }).catch(() => []);
+        for (const d of localPaidOrderDetails) {
+            if (d.itemName) usedKeys.add(String(d.itemName).trim().toLowerCase());
+            if (d.referenceId) usedKeys.add(String(d.referenceId).trim().toUpperCase());
+        }
+
+        const accountingItemMap = new Map();
+        for (const { code, client } of (billingClients || [])) {
+            try {
+                if (client?.item?.list) {
+                    const rawResp = await client.item.list();
+                    const extItems = Array.isArray(rawResp)
+                        ? rawResp
+                        : (Array.isArray(rawResp?.Data) ? rawResp.Data : (Array.isArray(rawResp?.data) ? rawResp.data : []));
+                    for (const it of extItems) {
+                        const kId = it.Id ?? it.id;
+                        const kCode = String(it.Code ?? it.code ?? '').trim().toUpperCase();
+                        const kName = String(it.Name ?? it.name ?? '').trim().toLowerCase();
+                        if (kId !== undefined) accountingItemMap.set(`id:${code}:${kId}`, it);
+                        if (kCode) accountingItemMap.set(`code:${kCode}`, it);
+                        if (kName) accountingItemMap.set(`name:${kName}`, it);
+                    }
+                }
+                if (client?.sales?.list) {
+                    const rawSales = await client.sales.list().catch(() => []);
+                    const salesList = Array.isArray(rawSales)
+                        ? rawSales
+                        : (Array.isArray(rawSales?.Data) ? rawSales.Data : (Array.isArray(rawSales?.data) ? rawSales.data : []));
+                    for (const inv of salesList) {
+                        const details = inv.Detail || inv.detail || inv.Details || inv.details || [];
+                        if (Array.isArray(details)) {
+                            for (const line of details) {
+                                const n = line.Item || line.item || line.ItemName || line.itemName;
+                                const ref = line.ItemReferenceId || line.itemReferenceId || line.Code || line.code;
+                                if (n) usedKeys.add(String(n).trim().toLowerCase());
+                                if (ref) usedKeys.add(String(ref).trim().toUpperCase());
+                            }
+                        }
+                    }
+                }
+            } catch (err) {
+                console.warn(`[Revalidate] Provider ${code} check warning:`, err.message);
+            }
+        }
+
+        let revalidatedCount = 0;
+        let usedCount = 0;
+        for (const item of localItems) {
+            const nameKey = String(item.name || '').trim().toLowerCase();
+            const codeKey = String(item.itemCode || '').trim().toUpperCase();
+            const extMatch =
+                (item.accountingItemId && item.accountingProvider && accountingItemMap.get(`id:${item.accountingProvider}:${item.accountingItemId}`)) ||
+                (codeKey && accountingItemMap.get(`code:${codeKey}`)) ||
+                (nameKey && accountingItemMap.get(`name:${nameKey}`));
+
+            const isUsed = Boolean(
+                item.customerId ||
+                item.status === 'ASSIGNED_TO_CUSTOMER' ||
+                (nameKey && usedKeys.has(nameKey)) ||
+                (codeKey && usedKeys.has(codeKey)) ||
+                Boolean(extMatch?.IsUsed ?? extMatch?.isUsed)
+            );
+            const note = isUsed
+                ? (item.customerId ? 'Assigned to customer & synced' : 'Used in accounting / invoice')
+                : (extMatch ? 'Verified in accounting catalog' : null);
+
+            await req.prisma.inventoryItem.update({
+                where: { id: item.id },
+                data: {
+                    isUsedInAccounting: isUsed,
+                    accountingUsedNote: note,
+                    updatedAt: new Date()
+                }
+            });
+            revalidatedCount++;
+            if (isUsed) usedCount++;
+        }
+
+        res.json({ success: true, revalidatedCount, usedCount });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     listInventoryItems,
+    listInventoryItemGroups,
+    syncItemsFromAccounting,
+    revalidateAccountingItems,
     addInventoryItem,
     updateInventoryItem,
     deleteInventoryItem,

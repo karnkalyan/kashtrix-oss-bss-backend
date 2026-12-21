@@ -1,62 +1,47 @@
 const AsteriskService = require('../services/asterisk.service');
-const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
-const AsteriskAiAgentService = require('../services/asterisk-ai-agent.service');
-const AsteriskAiAgentProvisioningService = require('../services/asterisk-ai-agent-provisioning.service');
-const { logAudit } = require('../utils/auditLogger');
-
-function hasManagePermission(req) {
-  if (!req.user) return false;
-  const role = req.user.role?.toLowerCase() || '';
-  if (['administrator', 'super admin', 'super_admin', 'admin'].includes(role)) {
-    return true;
-  }
-  return Array.isArray(req.user.permissions) && req.user.permissions.includes('asterisk_manage');
-}
-
-function redactAgent(agent, hasManage) {
-  if (!agent) return agent;
-  if (hasManage) return agent;
-  return {
-    ...agent,
-    prompt: '[REDACTED]',
-    audioSocketHost: '[REDACTED]',
-    audioSocketPort: 0
-  };
-}
+const AsteriskListenerService = require('../services/asterisk-listener.service');
 
 class AsteriskController {
   constructor(prisma) {
     this.prisma = prisma;
-    console.log('✅ AsteriskController initialized with Upgraded VoIP Management');
+    console.log('✅ AsteriskController initialized with persistent AMI and capability detection');
   }
 
   #handleServiceError(error, operation = 'operation') {
     console.error(`[AsteriskController] ${operation} error:`, error);
     return {
       success: false,
-      code: error.code || 'UPSTREAM_ERROR',
-      error: error.message || String(error),
-      message: `Failed to ${operation.replace(/_/g, ' ')}`,
+      error: error.message,
+      message: `Failed to ${operation.replace('_', ' ')}`,
       timestamp: new Date().toISOString()
     };
   }
 
-  async getCapabilities(req, res) {
-    try {
-      const ispId = req.ispId;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const capabilities = await service.getCapabilities();
-      res.json({ success: true, data: capabilities });
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'get_capabilities'));
-    }
+  #logAudit(userId, ispId, action, details) {
+    if (!this.prisma.serviceLog) return;
+    this.prisma.serviceLog.create({
+      data: {
+        ispId,
+        serviceCode: 'ASTERISK',
+        operation: action,
+        status: 'success',
+        data: {
+          userId,
+          ...details
+        }
+      }
+    }).catch((error) => {
+      console.error('[AsteriskController] Audit log error:', error.message);
+    });
   }
 
+  /* ========== STATUS & SYSTEM ========== */
   async getDashboardStatus(req, res) {
     try {
       const ispId = req.ispId;
-      const status = await AsteriskService.getServiceStatus(ispId, this.prisma);
-      res.json({ success: true, data: status });
+      const force = req.query.force === 'true' || req.query.refresh === 'true';
+      const status = await AsteriskService.getServiceStatus(ispId, this.prisma, force);
+      res.json({ success: true, ...status, data: status });
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'get_status'));
     }
@@ -66,8 +51,8 @@ class AsteriskController {
     try {
       const ispId = req.ispId;
       const service = await AsteriskService.create(ispId, this.prisma);
-      const info = await service.getSystemInfo();
-      res.json({ success: true, data: info });
+      const data = await service.getSystemInfo();
+      res.json({ success: true, data });
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'get_system_info'));
     }
@@ -77,6 +62,7 @@ class AsteriskController {
     try {
       const ispId = req.ispId;
       const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.syncSystemStatus();
       res.json(result);
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'sync_system_status'));
@@ -92,197 +78,642 @@ class AsteriskController {
     } catch (error) {
       res.status(500).json({
         success: false,
-        error: error.message || String(error),
+        error: error.message,
         message: 'Connection test failed'
       });
     }
   }
 
-  // ==================== PROVISIONING CONFIG ====================
-  async getProvisioningConfig(req, res) {
+  async healthCheck(req, res) {
     try {
       const ispId = req.ispId;
-      const config = await this.prisma.asteriskProvisioningConfig.findUnique({
-        where: { ispId }
+      const status = await AsteriskService.getServiceStatus(ispId, this.prisma);
+      res.json({
+        success: true,
+        configured: status.configured,
+        amiConnected: status.amiConnected,
+        ariConnected: status.ariConnected,
+        listenerActive: status.listenerActive,
+        version: status.version,
+        controlEngine: status.controlEngine,
+        capabilitiesCount: status.capabilities ? Object.keys(status.capabilities).length : 0,
+        lastUpdated: status.lastUpdated
       });
-      if (!config) {
-        return res.json({
-          success: true,
-          data: {
-            configured: false,
-            enabled: false,
-            mode: 'disabled',
-            host: '10.3.2.16',
-            port: 22,
-            configDirectory: '/etc/asterisk',
-            customDialplanFile: '/etc/asterisk/extensions_custom.conf',
-            capabilities: [],
-            lastCheck: null,
-            lastError: null
-          }
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'health_check'));
+    }
+  }
+
+  async getCapabilities(req, res) {
+    try {
+      const ispId = req.ispId;
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const caps = await service.getCapabilities();
+      res.json({ success: true, capabilities: caps, data: caps });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_capabilities'));
+    }
+  }
+
+  /* ========== CALL CONTROL ========== */
+  async makeCall(req, res) {
+    try {
+      const ispId = req.ispId;
+      const userId = req.user?.id;
+      const assignedExtension = String(req.user?.yeastarExt || req.user?.extId || req.extId || '').trim();
+
+      const { extension, caller, callee, number, destination, autoanswer } = req.body;
+      const extVal = String(extension || caller || assignedExtension).trim();
+      const destVal = String(callee || number || destination || '').trim();
+
+      if (assignedExtension && extVal && extVal !== assignedExtension) {
+        return res.status(403).json({
+          success: false,
+          error: `You can only make calls from your assigned VoIP extension (${assignedExtension}).`
         });
       }
 
-      // Redact passwords & keys
-      const redacted = {
-        configured: true,
-        enabled: config.enabled,
-        mode: config.provisioningMode || config.mode || 'local',
-        host: config.provisioningHost || config.host || '10.3.2.16',
-        port: config.provisioningPort || config.port || 22,
-        configDirectory: config.asteriskConfigDirectory || '/etc/asterisk',
-        customDialplanFile: config.customDialplanFile || '/etc/asterisk/extensions_custom.conf',
-        capabilities: [
-          'read_config',
-          'write_managed_config',
-          'dialplan_reload',
-          'service_status',
-          'service_start',
-          'service_stop',
-          'service_restart',
-          'systemd_status',
-          'socket_health'
-        ],
-        lastCheck: config.lastTestedAt,
-        lastError: config.lastError
+      if (!extVal || !destVal) {
+        return res.status(400).json({
+          success: false,
+          error: 'Caller extension and destination number are required',
+          message: 'Missing required parameters'
+        });
+      }
+
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.makeCall(extVal, destVal, { autoanswer });
+
+      if (result.success && userId) {
+        this.#logAudit(userId, ispId, 'call_make', {
+          extension: extVal,
+          destination: destVal,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'make_call'));
+    }
+  }
+
+  async hangupCall(req, res) {
+    try {
+      const ispId = req.ispId;
+      const userId = req.user?.id;
+      const { channelid, channelId, channel } = req.body;
+      const targetChannel = channelid || channelId || channel;
+
+      if (!targetChannel) {
+        return res.status(400).json({
+          success: false,
+          error: 'Channel ID is required'
+        });
+      }
+
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.hangupCall(targetChannel);
+
+      if (result.success && userId) {
+        this.#logAudit(userId, ispId, 'call_hangup', {
+          channel: targetChannel,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'hangup_call'));
+    }
+  }
+
+  async transferCall(req, res) {
+    try {
+      const ispId = req.ispId;
+      const userId = req.user?.id;
+      const { channelid, channelId, channel, target, extension } = req.body;
+      const targetChannel = channelid || channelId || channel;
+      const targetExtension = target || extension;
+
+      if (!targetChannel || !targetExtension) {
+        return res.status(400).json({
+          success: false,
+          error: 'Channel and target extension are required'
+        });
+      }
+
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.transferCall(targetChannel, targetExtension);
+
+      if (result.success && userId) {
+        this.#logAudit(userId, ispId, 'call_transfer', {
+          channel: targetChannel,
+          targetExtension,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'transfer_call'));
+    }
+  }
+
+  async attendedTransfer(req, res) {
+    try {
+      const ispId = req.ispId;
+      const { channelid, channelId, channel, target, extension } = req.body;
+      const targetChannel = channelid || channelId || channel;
+      const targetExtension = target || extension;
+
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.attendedTransfer(targetChannel, targetExtension);
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'attended_transfer'));
+    }
+  }
+
+  async parkCall(req, res) {
+    try {
+      const ispId = req.ispId;
+      const userId = req.user?.id;
+      const { channelid, channelId, channel } = req.body;
+      const targetChannel = channelid || channelId || channel;
+
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.parkCall(targetChannel);
+
+      if (result.success && userId) {
+        this.#logAudit(userId, ispId, 'call_park', { channel: targetChannel });
+      }
+
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'park_call'));
+    }
+  }
+
+  async unparkCall(req, res) {
+    try {
+      const ispId = req.ispId;
+      const userId = req.user?.id;
+      const { slot, extension } = req.body;
+
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.unparkCall(slot, extension);
+
+      if (result.success && userId) {
+        this.#logAudit(userId, ispId, 'call_unpark', { slot, extension });
+      }
+
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'unpark_call'));
+    }
+  }
+
+  async getCallParkStatus(req, res) {
+    try {
+      const ispId = req.ispId;
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.getCallParkStatus();
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_call_park_status'));
+    }
+  }
+
+  /* ========== CALL MONITORING / SPY ========== */
+  async monitorCall(req, res) {
+    try {
+      const ispId = req.ispId;
+      const userId = req.user?.id;
+      const { supervisor, monitor, target, extension, type = 'listen' } = req.body;
+      const supervisorExt = supervisor || monitor;
+      const targetExt = target || extension;
+
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.monitorCall(supervisorExt, targetExt, type);
+
+      if (result.success && userId) {
+        this.#logAudit(userId, ispId, `call_${type}`, {
+          supervisor: supervisorExt,
+          target: targetExt
+        });
+      }
+
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'monitor_call'));
+    }
+  }
+
+  async whisperCall(req, res) {
+    req.body.type = 'whisper';
+    return this.monitorCall(req, res);
+  }
+
+  async bargeCall(req, res) {
+    req.body.type = 'barge';
+    return this.monitorCall(req, res);
+  }
+
+  /* ========== RECORDING ========== */
+  async startRecording(req, res) {
+    try {
+      const ispId = req.ispId;
+      const userId = req.user?.id;
+      const { channelid, channelId, channel, filename } = req.body;
+      const targetChannel = channelid || channelId || channel;
+
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.startRecording(targetChannel, filename);
+
+      if (result.success && userId) {
+        this.#logAudit(userId, ispId, 'record_start', { channel: targetChannel });
+      }
+
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'start_recording'));
+    }
+  }
+
+  async stopRecording(req, res) {
+    try {
+      const ispId = req.ispId;
+      const userId = req.user?.id;
+      const { channelid, channelId, channel } = req.body;
+      const targetChannel = channelid || channelId || channel;
+
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.stopRecording(targetChannel);
+
+      if (result.success && userId) {
+        this.#logAudit(userId, ispId, 'record_stop', { channel: targetChannel });
+      }
+
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'stop_recording'));
+    }
+  }
+
+  /* ========== ACTIVE CALLS ========== */
+  async getActiveCalls(req, res) {
+    try {
+      const ispId = req.ispId;
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const result = await service.getActiveCalls();
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_active_calls'));
+    }
+  }
+
+  async getActiveCallsFromDB(req, res) {
+    try {
+      const ispId = req.ispId;
+      const activeCalls = await this.prisma.asteriskActiveCall.findMany({
+        where: { ispId, isActive: true },
+        orderBy: { startTime: 'desc' }
+      });
+      res.json({
+        success: true,
+        data: activeCalls,
+        total: activeCalls.length
+      });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_active_calls_from_db'));
+    }
+  }
+
+  async getMyExtensionCallStatus(req, res) {
+    try {
+      res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      const ispId = req.ispId;
+      const assignedExtension = String(
+        req.query?.extension ||
+        req.user?.yeastarExt ||
+        req.user?.extId ||
+        req.extId ||
+        ''
+      ).trim();
+      const showAll = String(req.query?.all || '').toLowerCase() === 'true';
+
+      // Ignore any stale DB rows older than 30 minutes
+      const thirtyMinutesAgo = new Date(Date.now() - 30 * 60 * 1000);
+      const dbActiveCalls = await this.prisma.asteriskActiveCall.findMany({
+        where: {
+          ispId,
+          isActive: true,
+          updatedAt: { gte: thirtyMinutesAgo }
+        },
+        orderBy: { updatedAt: 'desc' }
+      }).catch(() => []);
+
+      let calls = dbActiveCalls;
+      if (calls.length === 0) {
+        try {
+          const service = await Promise.race([
+            AsteriskService.create(ispId, this.prisma),
+            new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+          ]);
+          if (service) {
+            const activeRes = await Promise.race([
+              service.getActiveCalls(),
+              new Promise((resolve) => setTimeout(() => resolve({ data: [] }), 1500))
+            ]);
+            calls = activeRes?.data || [];
+          }
+        } catch (_) {
+          calls = [];
+        }
+      }
+
+      // Filter calls relevant to this extension unless supervisor/all-calls visibility applies
+      const extEscaped = assignedExtension.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const chanExtRegex = assignedExtension ? new RegExp(`(?:^|/|-)${extEscaped}(?:-|@|$)`) : null;
+
+      let matchingCalls = showAll
+        ? calls
+        : (assignedExtension
+            ? calls.filter(c =>
+                String(c.caller || '') === assignedExtension ||
+                String(c.called || '') === assignedExtension ||
+                String(c.extension || '') === assignedExtension ||
+                (chanExtRegex && chanExtRegex.test(String(c.channelid || '')))
+              )
+            : []);
+
+      // Deduplicate raw Queued trunk legs when an active agent leg for the same caller already exists
+      if (showAll && matchingCalls.length > 1) {
+        const callersWithAgentLeg = new Set(
+          matchingCalls
+            .filter(c =>
+              String(c.status || '').toLowerCase() !== 'queued' &&
+              AsteriskListenerService.isNumericExtension(c.extension || c.called) &&
+              AsteriskListenerService.isValidCallerNumber(c.caller)
+            )
+            .map(c => String(c.caller).trim())
+        );
+        matchingCalls = matchingCalls.filter(c => {
+          if (String(c.status || '').toLowerCase() === 'queued') {
+            const cCaller = String(c.caller || '').trim();
+            if (cCaller && callersWithAgentLeg.has(cCaller)) return false;
+          }
+          return true;
+        });
+      }
+
+      // Build member structures compatible with InquiryDialog
+      const numbercalls = matchingCalls.map(c => {
+        const callerStr = String(c.caller || '').trim();
+        const calledStr = String(c.called || '').trim();
+        const extFromChannel = AsteriskListenerService.extractExtensionFromChannel(String(c.channelid || ''));
+        const callExt =
+          (AsteriskListenerService.isNumericExtension(c.extension) && String(c.extension).trim()) ||
+          (AsteriskListenerService.isNumericExtension(extFromChannel) && extFromChannel) ||
+          (AsteriskListenerService.isNumericExtension(calledStr) && calledStr) ||
+          assignedExtension ||
+          calledStr ||
+          '-';
+        const dirStr = String(c.direction || '').toLowerCase();
+        const statusUpper = String(c.status || '').toLowerCase() === 'up' ? 'ANSWER' : 'RING';
+
+        // Treat as inbound whenever direction is 'inbound' OR called matches callExt while caller differs
+        const isInbound =
+          dirStr === 'inbound' ||
+          (calledStr === callExt && callerStr !== callExt);
+
+        const isOutbound = !isInbound && callerStr === callExt && calledStr && calledStr !== '-';
+
+        // Resolve remote party number cleanly
+        const remoteParty = isInbound
+          ? (callerStr && callerStr !== callExt && callerStr !== '-' ? callerStr : 'Unknown')
+          : (calledStr && calledStr !== '-' ? calledStr : 'Unknown');
+
+        const members = [
+          {
+            ext: {
+              number: callExt,
+              channelid: c.channelid || '',
+              memberstatus: statusUpper
+            }
+          }
+        ];
+
+        if (isOutbound) {
+          members.push({
+            outbound: {
+              from: callExt,
+              to: remoteParty,
+              trunkname: c.trunkname || 'Asterisk',
+              channelid: c.channelid || '',
+              memberstatus: statusUpper,
+              callpath: callExt
+            }
+          });
+        } else {
+          members.push({
+            inbound: {
+              from: remoteParty,
+              to: callExt,
+              trunkname: c.trunkname || 'Asterisk',
+              channelid: c.channelid || '',
+              memberstatus: statusUpper,
+              callpath: String(c.status || '').toLowerCase() === 'queued' && calledStr !== '-' ? `Queue:${calledStr}` : callExt
+            }
+          });
+        }
+
+        return {
+          callid: c.callid,
+          members,
+          note: ''
+        };
+      });
+
+      const calllist = numbercalls.length > 0 ? [
+        {
+          number: assignedExtension || numbercalls[0]?.members?.[0]?.ext?.number || 'queue',
+          numbercalls
+        }
+      ] : [];
+
+      res.json({
+        success: true,
+        assignedExtension,
+        showAll,
+        data: {
+          status: 'Success',
+          calllist
+        },
+        total: numbercalls.length
+      });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_my_extension_status'));
+    }
+  }
+
+  async acceptInboundCall(req, res) {
+    try {
+      const ispId = req.ispId;
+      const userId = req.user?.id;
+      const { channelid, channelId, channelids, extnumber, extension } = req.body;
+      const targetChannel = channelid || channelId || (Array.isArray(channelids) && channelids[0]);
+      const targetExtension = String(extnumber || extension || req.user?.yeastarExt || req.user?.extId || req.extId || '').trim();
+
+      if (!targetChannel) {
+        return res.status(400).json({
+          success: false,
+          error: 'Channel ID is required'
+        });
+      }
+
+      if (!targetExtension) {
+        return res.status(400).json({
+          success: false,
+          error: 'Target extension is required. Assign an extension to your user profile or specify one.'
+        });
+      }
+
+      const service = await AsteriskService.create(ispId, this.prisma);
+      let result = null;
+
+      if (targetExtension) {
+        result = await service.transferCall(targetChannel, targetExtension).catch(err => ({ success: false, error: err.message }));
+      }
+
+      if (result && result.success && userId) {
+        this.#logAudit(userId, ispId, 'call_accept_inbound', {
+          channel: targetChannel,
+          targetExtension,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      res.json(result || { success: true, message: 'Inbound channel bridged' });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'accept_inbound_call'));
+    }
+  }
+
+  async saveActiveCallNote(req, res) {
+    try {
+      const ispId = req.ispId;
+      const { callid, note } = req.body;
+      if (!callid) {
+        return res.status(400).json({ success: false, error: 'Call ID is required' });
+      }
+
+      try {
+        await this.prisma.asteriskActiveCall.updateMany({
+          where: { ispId, callid },
+          data: { updatedAt: new Date() }
+        });
+      } catch (e) { }
+
+      res.json({ success: true, message: 'Note saved successfully' });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'save_call_note'));
+    }
+  }
+
+  async getCallDashboard(req, res) {
+    try {
+      const ispId = req.ispId;
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const activeRes = await service.getActiveCalls();
+      const activeCalls = activeRes.data || [];
+
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+
+      const logsToday = await this.prisma.asteriskCallLog.findMany({
+        where: { ispId, startTime: { gte: todayStart } }
+      });
+
+      const extensions = await this.prisma.asteriskExtension.findMany({
+        where: { ispId, isDeleted: false }
+      });
+
+      const todayStats = {
+        total: logsToday.length,
+        inbound: logsToday.filter(l => l.direction === 'inbound').length,
+        outbound: logsToday.filter(l => l.direction === 'outbound').length,
+        internal: logsToday.filter(l => l.direction === 'internal').length,
+        answered: logsToday.filter(l => l.status === 'Completed' || l.status === 'Answered').length,
+        missed: logsToday.filter(l => l.status === 'NO ANSWER' || l.status === 'FAILED').length,
+        totalDuration: logsToday.reduce((acc, l) => acc + (l.duration || 0), 0)
       };
 
-      res.json({ success: true, data: redacted });
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'get_provisioning_config'));
-    }
-  }
-
-  async updateProvisioningConfig(req, res) {
-    try {
-      const ispId = req.ispId;
-      const data = req.body;
-
-      const existing = await this.prisma.asteriskProvisioningConfig.findUnique({
-        where: { ispId }
-      });
-
-      // Preserve secrets if redacted is sent
-      if (existing) {
-        if (data.sshPassword === '[REDACTED]') data.sshPassword = existing.sshPassword;
-        if (data.sshPrivateKey === '[REDACTED]') data.sshPrivateKey = existing.sshPrivateKey;
-        if (data.credentialReference === '[REDACTED]') data.credentialReference = existing.credentialReference;
-        if (data.ariPassword === '[REDACTED]') data.ariPassword = existing.ariPassword;
-        if (data.amiPassword === '[REDACTED]') data.amiPassword = existing.amiPassword;
-      }
-
-      const config = await this.prisma.asteriskProvisioningConfig.upsert({
-        where: { ispId },
-        update: {
-          enabled: data.enabled !== false,
-          pbxHost: data.pbxHost,
-          sipPort: data.sipPort ? parseInt(data.sipPort, 10) : undefined,
-          ariEnabled: data.ariEnabled !== false,
-          ariHost: data.ariHost,
-          ariPort: data.ariPort ? parseInt(data.ariPort, 10) : undefined,
-          ariAppName: data.ariAppName,
-          ariUsername: data.ariUsername,
-          ariPassword: data.ariPassword,
-          amiEnabled: data.amiEnabled !== false,
-          amiHost: data.amiHost,
-          amiPort: data.amiPort ? parseInt(data.amiPort, 10) : undefined,
-          amiUsername: data.amiUsername,
-          amiPassword: data.amiPassword,
-          provisioningEnabled: data.provisioningEnabled !== false,
-          provisioningMode: data.provisioningMode || data.mode || 'local',
-          provisioningHost: data.provisioningHost || data.host,
-          provisioningPort: data.provisioningPort ? parseInt(data.provisioningPort, 10) : undefined,
-          provisioningUsername: data.provisioningUsername || data.username,
-          sshPrivateKey: data.sshPrivateKey,
-          asteriskConfigDirectory: data.asteriskConfigDirectory,
-          asteriskCliPath: data.asteriskCliPath,
-          asteriskSystemdService: data.asteriskSystemdService,
-          customDialplanFile: data.customDialplanFile,
-          audioSocketBindHost: data.audioSocketBindHost,
-          cdrSourceType: data.cdrSourceType,
-          cdrConnectionSettings: data.cdrConnectionSettings,
-          // Compatibility mappings
-          mode: data.provisioningMode || data.mode || 'local',
-          host: data.provisioningHost || data.host,
-          port: data.provisioningPort ? parseInt(data.provisioningPort, 10) : undefined,
-          username: data.provisioningUsername || data.username,
-          sshHost: data.provisioningHost || data.host,
-          sshPort: data.provisioningPort ? parseInt(data.provisioningPort, 10) : undefined,
-          sshUsername: data.provisioningUsername || data.username,
-          sshPassword: data.sshPassword || data.credentialReference,
-          localConfigDir: data.localConfigDir
-        },
-        create: {
-          ispId,
-          enabled: data.enabled !== false,
-          pbxHost: data.pbxHost,
-          sipPort: data.sipPort ? parseInt(data.sipPort, 10) : undefined,
-          ariEnabled: data.ariEnabled !== false,
-          ariHost: data.ariHost,
-          ariPort: data.ariPort ? parseInt(data.ariPort, 10) : undefined,
-          ariAppName: data.ariAppName,
-          ariUsername: data.ariUsername,
-          ariPassword: data.ariPassword,
-          amiEnabled: data.amiEnabled !== false,
-          amiHost: data.amiHost,
-          amiPort: data.amiPort ? parseInt(data.amiPort, 10) : undefined,
-          amiUsername: data.amiUsername,
-          amiPassword: data.amiPassword,
-          provisioningEnabled: data.provisioningEnabled !== false,
-          provisioningMode: data.provisioningMode || data.mode || 'local',
-          provisioningHost: data.provisioningHost || data.host,
-          provisioningPort: data.provisioningPort ? parseInt(data.provisioningPort, 10) : undefined,
-          provisioningUsername: data.provisioningUsername || data.username,
-          sshPrivateKey: data.sshPrivateKey,
-          asteriskConfigDirectory: data.asteriskConfigDirectory,
-          asteriskCliPath: data.asteriskCliPath,
-          asteriskSystemdService: data.asteriskSystemdService,
-          customDialplanFile: data.customDialplanFile,
-          audioSocketBindHost: data.audioSocketBindHost,
-          cdrSourceType: data.cdrSourceType,
-          cdrConnectionSettings: data.cdrConnectionSettings,
-          // Compatibility mappings
-          mode: data.provisioningMode || data.mode || 'local',
-          host: data.provisioningHost || data.host,
-          port: data.provisioningPort ? parseInt(data.provisioningPort, 10) : undefined,
-          username: data.provisioningUsername || data.username,
-          sshHost: data.provisioningHost || data.host,
-          sshPort: data.provisioningPort ? parseInt(data.provisioningPort, 10) : undefined,
-          sshUsername: data.provisioningUsername || data.username,
-          sshPassword: data.sshPassword || data.credentialReference,
-          localConfigDir: data.localConfigDir
+      res.json({
+        success: true,
+        data: {
+          timestamp: new Date().toISOString(),
+          extensions: {
+            total: extensions.length,
+            active: extensions.filter(e => e.status === 'Registered').length
+          },
+          activeCalls: {
+            total: activeCalls.length,
+            calls: activeCalls
+          },
+          todayStats
         }
       });
-
-      await logAudit(this.prisma, req.user?.id, 'UPDATE_PROVISIONING_CONFIG', { mode: config.provisioningMode }, req);
-      res.json({ success: true, data: config });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'update_provisioning_config'));
+      res.status(500).json(this.#handleServiceError(error, 'get_call_dashboard'));
     }
   }
 
-  async testProvisioningConfig(req, res) {
+  async getCallLogs(req, res) {
     try {
       const ispId = req.ispId;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      if (!prov.isConfigured()) {
-        return res.status(503).json({
-          success: false,
-          code: 'PROVISIONING_NOT_CONFIGURED',
-          message: 'AI-agent provisioning is not configured for this ISP'
-        });
+      const { page = 1, limit = 20, status, direction, search } = req.query;
+      const pageNum = parseInt(page, 10) || 1;
+      const limitNum = parseInt(limit, 10) || 20;
+
+      const where = { ispId };
+      if (status && status !== 'all') where.status = status;
+      if (direction && direction !== 'all') where.direction = direction;
+      if (search) {
+        where.OR = [
+          { caller: { contains: search } },
+          { called: { contains: search } },
+          { callid: { contains: search } }
+        ];
       }
-      const validate = await prov.validateConfig();
-      if (!validate.success) {
-        return res.status(400).json({ success: false, error: validate.message });
-      }
-      res.json({ success: true, message: 'Provisioning configuration tested successfully' });
+
+      const [logs, total] = await Promise.all([
+        this.prisma.asteriskCallLog.findMany({
+          where,
+          orderBy: { startTime: 'desc' },
+          skip: (pageNum - 1) * limitNum,
+          take: limitNum
+        }),
+        this.prisma.asteriskCallLog.count({ where })
+      ]);
+
+      res.json({
+        success: true,
+        data: logs,
+        pagination: {
+          total,
+          page: pageNum,
+          limit: limitNum,
+          totalPages: Math.ceil(total / limitNum) || 1
+        }
+      });
     } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'test_provisioning'));
+      res.status(500).json(this.#handleServiceError(error, 'get_call_logs'));
     }
   }
 
-  // ==================== EXTENSIONS ====================
+  /* ========== EXTENSIONS ========== */
   async listExtensions(req, res) {
     try {
       const ispId = req.ispId;
@@ -290,25 +721,7 @@ class AsteriskController {
       const result = await service.listExtensions();
       res.json(result);
     } catch (error) {
-      res.json({
-        success: true,
-        connected: false,
-        data: [],
-        total: 0,
-        message: 'Asterisk service not configured or connected'
-      });
-    }
-  }
-
-  async getExtensionDetails(req, res) {
-    try {
-      const ispId = req.ispId;
-      const { extension } = req.params;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const details = await service.getExtension(extension);
-      res.json({ success: true, data: details });
-    } catch (error) {
-      res.status(404).json(this.#handleServiceError(error, 'get_extension_details'));
+      res.status(500).json(this.#handleServiceError(error, 'list_extensions'));
     }
   }
 
@@ -334,336 +747,67 @@ class AsteriskController {
     }
   }
 
-  async createExtension(req, res) {
+  async getExtensionDetails(req, res) {
     try {
       const ispId = req.ispId;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      const result = await prov.createExtension(req.body);
-      
-      await logAudit(this.prisma, req.user?.id, 'CREATE_EXTENSION', { extensionNumber: req.body.extensionNumber }, req);
-      res.status(201).json(result);
-    } catch (error) {
-      if (error.code === 'PROVISIONING_NOT_CONFIGURED') {
-        return res.status(503).json({ success: false, code: error.code, message: error.message });
-      }
-      res.status(400).json(this.#handleServiceError(error, 'create_extension'));
-    }
-  }
+      const { number } = req.params;
+      const ext = await this.prisma.asteriskExtension.findFirst({
+        where: { ispId, extensionNumber: number, isDeleted: false }
+      });
 
-  async updateExtension(req, res) {
-    try {
-      const ispId = req.ispId;
-      const { extension } = req.params;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      const result = await prov.updateExtension(extension, req.body);
-
-      await logAudit(this.prisma, req.user?.id, 'UPDATE_EXTENSION', { extensionNumber: extension, updates: req.body }, req);
-      res.json(result);
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'update_extension'));
-    }
-  }
-
-  async deleteExtension(req, res) {
-    try {
-      const ispId = req.ispId;
-      const { extension } = req.params;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      const result = await prov.deleteExtension(extension);
-
-      await logAudit(this.prisma, req.user?.id, 'DELETE_EXTENSION', { extensionNumber: extension }, req);
-      res.json(result);
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'delete_extension'));
-    }
-  }
-
-  async toggleExtensionStatus(req, res) {
-    try {
-      const ispId = req.ispId;
-      const { extension } = req.params;
-      const { isActive } = req.body;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      
-      let result;
-      if (isActive) {
-        result = await prov.enableExtension(extension);
-      } else {
-        result = await prov.disableExtension(extension);
+      if (!ext) {
+        return res.status(404).json({ success: false, error: 'Extension not found' });
       }
 
-      await logAudit(this.prisma, req.user?.id, 'TOGGLE_EXTENSION_STATUS', { extensionNumber: extension, isActive }, req);
-      res.json(result);
+      res.json({ success: true, data: ext });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'toggle_extension_status'));
+      res.status(500).json(this.#handleServiceError(error, 'get_extension_details'));
     }
   }
 
-  async regenerateSecret(req, res) {
+  async getExtensionStatus(req, res) {
     try {
       const ispId = req.ispId;
-      const { extension } = req.params;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      const result = await prov.regenerateSecret(extension);
+      const { number } = req.params;
+      const dbActiveCalls = await this.prisma.asteriskActiveCall.findMany({
+        where: { ispId, isActive: true },
+        orderBy: { startTime: 'desc' }
+      }).catch(() => []);
 
-      await logAudit(this.prisma, req.user?.id, 'REGENERATE_EXTENSION_SECRET', { extensionNumber: extension }, req);
-      res.json(result);
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'regenerate_secret'));
-    }
-  }
-
-  async getSoftphoneConfig(req, res) {
-    try {
-      const ispId = req.ispId;
-      const { extension } = req.params;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const config = await service.getSoftphoneConfig(extension);
-      res.json({ success: true, data: config });
-    } catch (error) {
-      res.status(404).json(this.#handleServiceError(error, 'get_softphone_config'));
-    }
-  }
-
-  // ==================== AI AGENTS ====================
-  async listAiAgents(req, res) {
-    try {
-      const ispId = req.ispId;
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      const agents = await agentService.listAgents();
-
-      const hasManage = hasManagePermission(req);
-      const updatedAgents = await Promise.all(agents.map(async (agent) => {
-        const portStatus = await agentService.checkPortStatus(agent.audioSocketHost, agent.audioSocketPort);
-        const redacted = redactAgent(agent, hasManage);
-        return { ...redacted, runtimeStatus: portStatus };
-      }));
-
-      res.json({ success: true, data: updatedAgents });
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'list_ai_agents'));
-    }
-  }
-
-  async getAiAgent(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      const agent = await agentService.getAgent(id);
-      if (!agent) {
-        return res.status(404).json({ success: false, error: 'AI Agent not found' });
+      let calls = dbActiveCalls;
+      if (calls.length === 0) {
+        try {
+          const service = await Promise.race([
+            AsteriskService.create(ispId, this.prisma),
+            new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+          ]);
+          if (service) {
+            const activeRes = await Promise.race([
+              service.getActiveCalls(),
+              new Promise((resolve) => setTimeout(() => resolve({ data: [] }), 1500))
+            ]);
+            calls = activeRes?.data || [];
+          }
+        } catch (_) {
+          calls = [];
+        }
       }
-      res.json({ success: true, data: redactAgent(agent, hasManagePermission(req)) });
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'get_ai_agent'));
-    }
-  }
+      const match = calls.filter(c => c.caller === number || c.called === number || c.extension === number);
 
-  async createAiAgent(req, res) {
-    try {
-      const ispId = req.ispId;
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      const agent = await agentService.createAgent(req.body);
-
-      await logAudit(this.prisma, req.user?.id, 'CREATE_AI_AGENT', { extension: req.body.extension }, req);
-      res.status(201).json({ success: true, data: agent });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'create_ai_agent'));
-    }
-  }
-
-  async updateAiAgent(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      const agent = await agentService.updateAgent(id, req.body);
-
-      await logAudit(this.prisma, req.user?.id, 'UPDATE_AI_AGENT', { id, updates: req.body }, req);
-      res.json({ success: true, data: agent });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'update_ai_agent'));
-    }
-  }
-
-  async cloneAiAgent(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const { newExtension } = req.body;
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      const cloned = await agentService.cloneAgent(id, newExtension);
-
-      await logAudit(this.prisma, req.user?.id, 'CLONE_AI_AGENT', { sourceId: id, newExtension }, req);
-      res.status(201).json({ success: true, data: cloned });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'clone_ai_agent'));
-    }
-  }
-
-  async toggleAiAgentStatus(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const { enabled } = req.body;
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      const agent = await agentService.updateAgent(id, { enabled });
-
-      await logAudit(this.prisma, req.user?.id, 'TOGGLE_AI_AGENT_STATUS', { id, enabled }, req);
-      res.json({ success: true, data: agent });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'toggle_ai_agent_status'));
-    }
-  }
-
-  async deleteAiAgent(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      const result = await agentService.deleteAgent(id);
-
-      await logAudit(this.prisma, req.user?.id, 'DELETE_AI_AGENT', { id }, req);
-      res.json(result);
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'delete_ai_agent'));
-    }
-  }
-
-  async restartAiAgent(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      await agentService.restartService(id);
-
-      // Wait briefly for state transition
-      await new Promise(resolve => setTimeout(resolve, 500));
-
-      const health = await agentService.getAgentHealth(id);
-
-      await logAudit(this.prisma, req.user?.id, 'RESTART_AI_AGENT', { id }, req);
       res.json({
         success: true,
         data: {
-          agentId: id,
-          operation: 'restart',
-          serviceStatus: health.serviceStatus,
-          socketStatus: health.socketStatus,
-          dialplanStatus: health.dialplanStatus,
-          runtimeStatus: health.runtimeStatus
+          number,
+          inCall: match.length > 0,
+          activeCalls: match
         }
       });
     } catch (error) {
-      if (error.code === 'PROVISIONING_NOT_CONFIGURED' || error.message?.includes('not configured')) {
-        return res.status(400).json({ success: false, connected: false, code: error.code || 'SERVICE_DISCONNECTED', message: 'Asterisk provisioning is not configured. Please configure in Service Integrations.' });
-      }
-      res.status(400).json(this.#handleServiceError(error, 'restart_ai_agent'));
+      res.status(500).json(this.#handleServiceError(error, 'get_extension_status'));
     }
   }
 
-  async startAiAgent(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      await agentService.startService(id);
-
-      // Wait briefly for state transition
-      await new Promise(resolve => setTimeout(resolve, 500));
-
-      const health = await agentService.getAgentHealth(id);
-
-      await logAudit(this.prisma, req.user?.id, 'START_AI_AGENT', { id }, req);
-      res.json({
-        success: true,
-        data: {
-          agentId: id,
-          operation: 'start',
-          serviceStatus: health.serviceStatus,
-          socketStatus: health.socketStatus,
-          dialplanStatus: health.dialplanStatus,
-          runtimeStatus: health.runtimeStatus
-        }
-      });
-    } catch (error) {
-      if (error.code === 'PROVISIONING_NOT_CONFIGURED' || error.message?.includes('not configured')) {
-        return res.status(400).json({ success: false, connected: false, code: error.code || 'SERVICE_DISCONNECTED', message: 'Asterisk provisioning is not configured. Please configure in Service Integrations.' });
-      }
-      res.status(400).json(this.#handleServiceError(error, 'start_ai_agent'));
-    }
-  }
-
-  async stopAiAgent(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      await agentService.stopService(id);
-
-      // Wait briefly for state transition
-      await new Promise(resolve => setTimeout(resolve, 500));
-
-      const health = await agentService.getAgentHealth(id);
-
-      await logAudit(this.prisma, req.user?.id, 'STOP_AI_AGENT', { id }, req);
-      res.json({
-        success: true,
-        data: {
-          agentId: id,
-          operation: 'stop',
-          serviceStatus: health.serviceStatus,
-          socketStatus: health.socketStatus,
-          dialplanStatus: health.dialplanStatus,
-          runtimeStatus: health.runtimeStatus
-        }
-      });
-    } catch (error) {
-      if (error.code === 'PROVISIONING_NOT_CONFIGURED' || error.message?.includes('not configured')) {
-        return res.status(400).json({ success: false, connected: false, code: error.code || 'SERVICE_DISCONNECTED', message: 'Asterisk provisioning is not configured. Please configure in Service Integrations.' });
-      }
-      res.status(400).json(this.#handleServiceError(error, 'stop_ai_agent'));
-    }
-  }
-
-  async testAiAgentHealth(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      const health = await agentService.getAgentHealth(id);
-      res.json({ success: true, data: health });
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'test_ai_agent'));
-    }
-  }
-
-  async callAiAgent(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const agentService = new AsteriskAiAgentService(ispId, this.prisma);
-      const agent = await agentService.getAgent(id);
-      if (!agent) {
-        return res.status(404).json({ success: false, error: 'Agent not found' });
-      }
-
-      const body = req.body || {};
-      const sourceExtension = body.sourceExtension || '1001';
-
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const result = await service.makeCall(sourceExtension, agent.extension);
-      if (!result.success) {
-        return res.status(400).json(result);
-      }
-      res.json(result);
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'call_ai_agent'));
-    }
-  }
-
-  // ==================== TRUNKS ====================
+  /* ========== TRUNKS ========== */
   async listTrunks(req, res) {
     try {
       const ispId = req.ispId;
@@ -671,29 +815,7 @@ class AsteriskController {
       const result = await service.listTrunks();
       res.json(result);
     } catch (error) {
-      res.json({
-        success: true,
-        connected: false,
-        data: [],
-        total: 0,
-        message: 'Asterisk service not configured or connected'
-      });
-    }
-  }
-
-  async getTrunk(req, res) {
-    try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const trunk = await this.prisma.asteriskTrunk.findFirst({
-        where: { id, ispId }
-      });
-      if (!trunk) {
-        return res.status(404).json({ success: false, error: 'Trunk not found' });
-      }
-      res.json({ success: true, data: trunk });
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'get_trunk'));
+      res.status(500).json(this.#handleServiceError(error, 'list_trunks'));
     }
   }
 
@@ -719,83 +841,526 @@ class AsteriskController {
     }
   }
 
-  async createTrunk(req, res) {
+  async getTrunkDetails(req, res) {
     try {
       const ispId = req.ispId;
-      const { trunkname, host, port, username, password } = req.body;
-      if (!trunkname || !host) {
-        return res.status(400).json({ success: false, error: 'Trunk name and Host are required' });
-      }
-
-      const trunkId = `${ispId}_${trunkname}`;
-      const existing = await this.prisma.asteriskTrunk.findUnique({
-        where: { trunkId }
+      const { id } = req.params;
+      const trunk = await this.prisma.asteriskTrunk.findFirst({
+        where: { ispId, trunkId: id, isDeleted: false }
       });
-      if (existing) {
-        return res.status(409).json({ success: false, error: 'Trunk name already exists' });
+
+      if (!trunk) {
+        return res.status(404).json({ success: false, error: 'Trunk not found' });
       }
 
-      const trunk = await this.prisma.asteriskTrunk.create({
+      res.json({ success: true, data: trunk });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_trunk_details'));
+    }
+  }
+
+  /* ========== LISTENER MANAGEMENT ========== */
+  async startListener(req, res) {
+    try {
+      const ispId = req.ispId;
+      const result = await AsteriskService.startListener(ispId, this.prisma);
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'start_listener'));
+    }
+  }
+
+  async stopListener(req, res) {
+    try {
+      const ispId = req.ispId;
+      const result = AsteriskService.stopListener(ispId);
+      res.json(result);
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'stop_listener'));
+    }
+  }
+
+  async getListeners(req, res) {
+    try {
+      const listeners = AsteriskService.getListeners();
+      res.json({ success: true, data: listeners });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_listeners'));
+    }
+  }
+
+  async getListenerEvents(req, res) {
+    try {
+      const ispId = req.ispId;
+      const events = AsteriskService.getListenerEvents(ispId);
+      res.json({ success: true, data: events });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_listener_events'));
+    }
+  }
+
+  /* ========== BIDIRECTIONAL SIP SOFTPHONE CLIENT ========== */
+  async getSipClientStatus(req, res) {
+    try {
+      const { getSipClientManager } = require('../services/sip-client.service');
+      const mgr = getSipClientManager();
+      mgr.prisma = this.prisma;
+      const client = mgr.getClient(req.ispId);
+      if (!client.registered && !client.extension) {
+        await mgr.initializeFromDb(this.prisma).catch(() => { });
+      }
+      res.json({ success: true, data: client.getPublicState() });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'sip_status'));
+    }
+  }
+
+  async registerSipClient(req, res) {
+    try {
+      const { getSipClientManager } = require('../services/sip-client.service');
+      const mgr = getSipClientManager();
+      mgr.prisma = this.prisma;
+      const client = mgr.getClient(req.ispId);
+      const extNumber = String(req.body.extension || req.user?.yeastarExt || client.extension || '1002').trim();
+      const cfg = await AsteriskService.getConfig(req.ispId, this.prisma);
+      const ispSvc = await this.prisma.iSPService.findFirst({
+        where: { ispId: req.ispId, service: { code: 'ASTERISK' } },
+        include: { credentials: { where: { isActive: true, isDeleted: false } } }
+      }).catch(() => null);
+      const storedSecret = ispSvc?.credentials?.find(c => c.key === `sip_ext_${extNumber}_secret`)?.value;
+      const secret = req.body.secret || storedSecret;
+      if (!cfg?.pbxHost || !secret) {
+        return res.status(400).json({ success: false, error: `PBX host or SIP secret missing for extension ${extNumber}` });
+      }
+      const state = await client.start({
+        pbxHost: req.body.pbxHost || cfg.pbxHost,
+        sipPort: Number(req.body.sipPort || cfg.sipPort || 5060),
+        extension: extNumber,
+        secret,
+        displayName: req.body.displayName || req.user?.name || `Ext ${extNumber}`
+      });
+      res.json({ success: true, data: state });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'sip_register'));
+    }
+  }
+
+  async sipMakeCall(req, res) {
+    try {
+      const { getSipClientManager } = require('../services/sip-client.service');
+      const mgr = getSipClientManager();
+      mgr.prisma = this.prisma;
+      const client = mgr.getClient(req.ispId);
+      if (!client.registered) {
+        await mgr.initializeFromDb(this.prisma);
+        await new Promise(r => setTimeout(r, 400));
+      }
+      const state = await client.makeCall(req.body.destination || req.body.number || req.body.to);
+      res.json({ success: true, data: state });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async sipAnswerCall(req, res) {
+    try {
+      const { getSipClientManager } = require('../services/sip-client.service');
+      const client = getSipClientManager().getClient(req.ispId);
+      const state = await client.answerCall();
+      res.json({ success: true, data: state });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async sipHangupCall(req, res) {
+    try {
+      const { getSipClientManager } = require('../services/sip-client.service');
+      const client = getSipClientManager().getClient(req.ispId);
+      const state = client.hangupCall();
+      res.json({ success: true, data: state });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async sipSendDtmf(req, res) {
+    try {
+      const { getSipClientManager } = require('../services/sip-client.service');
+      const client = getSipClientManager().getClient(req.ispId);
+      const result = client.sendDtmf(req.body.digit);
+      res.json({ success: true, data: result });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async sipSetMute(req, res) {
+    try {
+      const { getSipClientManager } = require('../services/sip-client.service');
+      const client = getSipClientManager().getClient(req.ispId);
+      const state = client.setMute(Boolean(req.body.muted));
+      res.json({ success: true, data: state });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async sipSetHold(req, res) {
+    try {
+      const { getSipClientManager } = require('../services/sip-client.service');
+      const client = getSipClientManager().getClient(req.ispId);
+      const state = client.setHold(Boolean(req.body.held));
+      res.json({ success: true, data: state });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async sipTransferCall(req, res) {
+    try {
+      const { getSipClientManager } = require('../services/sip-client.service');
+      const client = getSipClientManager().getClient(req.ispId);
+      const target = String(req.body?.target || req.body?.extension || '').trim();
+      const result = client.transferCall(target);
+      res.json({ success: true, data: result });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  /* ========== PROVISIONING CONFIG ========== */
+  async getProvisioningConfig(req, res) {
+    try {
+      const ispId = req.ispId;
+      const row = await this.prisma.asteriskProvisioningConfig.findUnique({ where: { ispId } });
+      const data = {
+        mode: row?.provisioningMode || 'local_file',
+        enabled: row ? Boolean(row.provisioningEnabled && row.enabled) : false,
+        host: row?.provisioningHost || row?.pbxHost || '10.3.2.16',
+        port: row?.provisioningPort || 22,
+        username: row?.provisioningUsername || 'kashtrix-api',
+        credentialReference: row?.sshPrivateKey ? '[REDACTED]' : '',
+        pjsipConfigPath: row?.asteriskConfigDirectory ? `${row.asteriskConfigDirectory}/pjsip.conf` : '/etc/asterisk/pjsip.conf',
+        dialplanConfigPath: row?.customDialplanFile || '/etc/asterisk/extensions.conf',
+        managedDialplanContext: 'internal',
+        localConfigDir: './scratch/asterisk'
+      };
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_provisioning_config'));
+    }
+  }
+
+  async updateProvisioningConfig(req, res) {
+    try {
+      const ispId = req.ispId;
+      const body = req.body || {};
+      const configDir = body.pjsipConfigPath ? require('path').posix.dirname(String(body.pjsipConfigPath)) : '/etc/asterisk';
+      const data = {
+        provisioningMode: String(body.mode || body.provisioningMode || 'local'),
+        provisioningEnabled: body.enabled !== undefined ? Boolean(body.enabled) : true,
+        provisioningHost: body.host ? String(body.host).trim() : undefined,
+        provisioningPort: body.port ? Number(body.port) : 22,
+        provisioningUsername: body.username ? String(body.username).trim() : undefined,
+        asteriskConfigDirectory: configDir,
+        customDialplanFile: body.dialplanConfigPath ? String(body.dialplanConfigPath).trim() : undefined
+      };
+      if (body.credentialReference && body.credentialReference !== '[REDACTED]') {
+        data.sshPrivateKey = String(body.credentialReference);
+      }
+      const saved = await this.prisma.asteriskProvisioningConfig.upsert({
+        where: { ispId },
+        update: data,
+        create: { ispId, enabled: true, ...data }
+      });
+      res.json({ success: true, data: saved });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'update_provisioning_config'));
+    }
+  }
+
+  async testProvisioningConfig(req, res) {
+    try {
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const caps = await prov.getCapabilities();
+      res.json({ success: true, data: caps, message: caps.configured ? 'Provisioning layer ready' : 'Provisioning disabled' });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'test_provisioning_config'));
+    }
+  }
+
+  /* ========== EXTENSIONS CRUD & SOFTPHONE ========== */
+  async createExtension(req, res) {
+    try {
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const result = await prov.createExtension(req.body || {});
+      res.json({ success: true, data: result });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async updateExtension(req, res) {
+    try {
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const result = await prov.updateExtension(req.params.extension, req.body || {});
+      res.json({ success: true, data: result });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async deleteExtension(req, res) {
+    try {
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const result = await prov.deleteExtension(req.params.extension);
+      res.json({ success: true, data: result });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async toggleExtensionStatus(req, res) {
+    try {
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const enabled = req.body?.enabled !== false && req.body?.isActive !== false;
+      const result = enabled
+        ? await prov.enableExtension(req.params.extension)
+        : await prov.disableExtension(req.params.extension);
+      res.json({ success: true, data: result });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async regenerateSecret(req, res) {
+    try {
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const result = await prov.regenerateSecret(req.params.extension);
+      res.json({ success: true, data: result });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async getSoftphoneConfig(req, res) {
+    try {
+      const service = await AsteriskService.create(req.ispId, this.prisma);
+      const data = await service.getSoftphoneConfig(req.params.extension);
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_softphone_config'));
+    }
+  }
+
+  /* ========== AI VOICE AGENTS ========== */
+  #getAiAgentService(ispId) {
+    const AsteriskAiAgentService = require('../services/asterisk-ai-agent.service');
+    return new AsteriskAiAgentService(ispId, this.prisma);
+  }
+
+  async listAiAgents(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const data = await svc.listAgents();
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'list_ai_agents'));
+    }
+  }
+
+  async getAiAgent(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const data = await svc.getAgent(Number(req.params.id));
+      if (!data) return res.status(404).json({ success: false, error: 'AI agent not found' });
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_ai_agent'));
+    }
+  }
+
+  async createAiAgent(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const data = await svc.createAgent(req.body || {});
+      res.status(201).json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async updateAiAgent(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const data = await svc.updateAgent(Number(req.params.id), req.body || {});
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async cloneAiAgent(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const data = await svc.cloneAgent(Number(req.params.id), req.body?.extension || req.body?.newExtension);
+      res.status(201).json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async toggleAiAgentStatus(req, res) {
+    try {
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskAiAgent.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'AI agent not found' });
+      const enabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : !existing.enabled;
+      const updated = await this.prisma.asteriskAiAgent.update({ where: { id }, data: { enabled } });
+      res.json({ success: true, data: updated });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'toggle_ai_agent'));
+    }
+  }
+
+  async testAiAgentHealth(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const data = await svc.getAgentHealth(Number(req.params.id));
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async startAiAgent(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const data = await svc.startService(Number(req.params.id));
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async stopAiAgent(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const data = await svc.stopService(Number(req.params.id));
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async restartAiAgent(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const data = await svc.restartService(Number(req.params.id));
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async callAiAgent(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const agent = await svc.getAgent(Number(req.params.id));
+      if (!agent) return res.status(404).json({ success: false, error: 'AI agent not found' });
+      const sourceExt = String(req.body?.sourceExtension || req.user?.yeastarExt || '1002').trim();
+      const service = await AsteriskService.create(req.ispId, this.prisma);
+      const data = await service.makeCall(sourceExt, agent.extension);
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async deleteAiAgent(req, res) {
+    try {
+      const svc = this.#getAiAgentService(req.ispId);
+      const data = await svc.deleteAgent(Number(req.params.id));
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  /* ========== TRUNKS CRUD ========== */
+  async getTrunk(req, res) {
+    return this.getTrunkDetails(req, res);
+  }
+
+  async createTrunk(req, res) {
+    try {
+      const body = req.body || {};
+      const trunkname = String(body.trunkname || '').trim();
+      if (!trunkname) return res.status(400).json({ success: false, error: 'Trunk name is required' });
+      const trunkId = String(body.trunkId || trunkname);
+      const data = await this.prisma.asteriskTrunk.create({
         data: {
-          ispId,
+          ispId: req.ispId,
           trunkId,
-          pbxTrunkId: trunkname,
           trunkname,
-          host,
-          port: port || '5060',
-          username,
-          password
+          trunktype: String(body.trunktype || 'register'),
+          pbxTrunkId: String(body.pbxTrunkId || trunkname),
+          host: body.host || null,
+          port: String(body.port || '5060'),
+          domain: body.domain || null,
+          username: body.username || null,
+          password: body.password || null,
+          status: body.status || 'Unknown'
         }
       });
-
-      await logAudit(this.prisma, req.user?.id, 'CREATE_TRUNK', { trunkname }, req);
-      res.status(201).json({ success: true, data: trunk });
+      res.status(201).json({ success: true, data });
     } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'create_trunk'));
+      res.status(400).json({ success: false, error: error.message });
     }
   }
 
   async updateTrunk(req, res) {
     try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      const { trunkname, host, port, username, password } = req.body;
-
-      const trunk = await this.prisma.asteriskTrunk.update({
-        where: { id },
-        data: { trunkname, host, port, username, password }
-      });
-
-      await logAudit(this.prisma, req.user?.id, 'UPDATE_TRUNK', { id }, req);
-      res.json({ success: true, data: trunk });
+      const idNum = Number(req.params.id);
+      const where = Number.isInteger(idNum) && idNum > 0
+        ? { id: idNum }
+        : { trunkId: String(req.params.id) };
+      const existing = await this.prisma.asteriskTrunk.findFirst({ where: { ...where, ispId: req.ispId, isDeleted: false } });
+      if (!existing) return res.status(404).json({ success: false, error: 'Trunk not found' });
+      const data = await this.prisma.asteriskTrunk.update({ where: { id: existing.id }, data: req.body || {} });
+      res.json({ success: true, data });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'update_trunk'));
+      res.status(400).json({ success: false, error: error.message });
     }
   }
 
   async deleteTrunk(req, res) {
     try {
-      const ispId = req.ispId;
-      const id = parseInt(req.params.id, 10);
-      await this.prisma.asteriskTrunk.delete({
-        where: { id }
-      });
-
-      await logAudit(this.prisma, req.user?.id, 'DELETE_TRUNK', { id }, req);
-      res.json({ success: true });
+      const idNum = Number(req.params.id);
+      const where = Number.isInteger(idNum) && idNum > 0
+        ? { id: idNum }
+        : { trunkId: String(req.params.id) };
+      const existing = await this.prisma.asteriskTrunk.findFirst({ where: { ...where, ispId: req.ispId, isDeleted: false } });
+      if (!existing) return res.status(404).json({ success: false, error: 'Trunk not found' });
+      await this.prisma.asteriskTrunk.update({ where: { id: existing.id }, data: { isDeleted: true, isActive: false } });
+      res.json({ success: true, message: 'Trunk deleted' });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'delete_trunk'));
+      res.status(500).json(this.#handleServiceError(error, 'delete_trunk'));
     }
   }
 
-  // ==================== INBOUND & OUTBOUND ROUTES ====================
+  /* ========== ROUTES (INBOUND & OUTBOUND) ========== */
   async listInboundRoutes(req, res) {
     try {
-      const ispId = req.ispId;
-      const routes = await this.prisma.asteriskInboundRoute.findMany({
-        where: { ispId }
-      });
-      res.json({ success: true, data: routes });
+      const data = await this.prisma.asteriskInboundRoute.findMany({ where: { ispId: req.ispId }, orderBy: { id: 'desc' } });
+      res.json({ success: true, data });
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'list_inbound_routes'));
     }
@@ -803,47 +1368,41 @@ class AsteriskController {
 
   async createInboundRoute(req, res) {
     try {
-      const ispId = req.ispId;
-      const route = await this.prisma.asteriskInboundRoute.create({
-        data: { ...req.body, ispId }
-      });
-      await logAudit(this.prisma, req.user?.id, 'CREATE_INBOUND_ROUTE', { routeName: req.body.routeName }, req);
-      res.status(201).json({ success: true, data: route });
+      const data = await this.prisma.asteriskInboundRoute.create({ data: { ispId: req.ispId, ...(req.body || {}) } });
+      res.status(201).json({ success: true, data });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'create_inbound_route'));
+      res.status(400).json({ success: false, error: error.message });
     }
   }
 
   async updateInboundRoute(req, res) {
     try {
-      const id = parseInt(req.params.id, 10);
-      const route = await this.prisma.asteriskInboundRoute.update({
-        where: { id },
-        data: req.body
-      });
-      res.json({ success: true, data: route });
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskInboundRoute.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'Inbound route not found' });
+      const data = await this.prisma.asteriskInboundRoute.update({ where: { id }, data: req.body || {} });
+      res.json({ success: true, data });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'update_inbound_route'));
+      res.status(400).json({ success: false, error: error.message });
     }
   }
 
   async deleteInboundRoute(req, res) {
     try {
-      const id = parseInt(req.params.id, 10);
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskInboundRoute.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'Inbound route not found' });
       await this.prisma.asteriskInboundRoute.delete({ where: { id } });
-      res.json({ success: true });
+      res.json({ success: true, message: 'Inbound route deleted' });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'delete_inbound_route'));
+      res.status(500).json(this.#handleServiceError(error, 'delete_inbound_route'));
     }
   }
 
   async listOutboundRoutes(req, res) {
     try {
-      const ispId = req.ispId;
-      const routes = await this.prisma.asteriskOutboundRoute.findMany({
-        where: { ispId }
-      });
-      res.json({ success: true, data: routes });
+      const data = await this.prisma.asteriskOutboundRoute.findMany({ where: { ispId: req.ispId }, orderBy: { id: 'desc' } });
+      res.json({ success: true, data });
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'list_outbound_routes'));
     }
@@ -851,143 +1410,56 @@ class AsteriskController {
 
   async createOutboundRoute(req, res) {
     try {
-      const ispId = req.ispId;
-      const route = await this.prisma.asteriskOutboundRoute.create({
-        data: { ...req.body, ispId }
-      });
-      res.status(201).json({ success: true, data: route });
+      const data = await this.prisma.asteriskOutboundRoute.create({ data: { ispId: req.ispId, ...(req.body || {}) } });
+      res.status(201).json({ success: true, data });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'create_outbound_route'));
+      res.status(400).json({ success: false, error: error.message });
     }
   }
 
   async updateOutboundRoute(req, res) {
     try {
-      const id = parseInt(req.params.id, 10);
-      const route = await this.prisma.asteriskOutboundRoute.update({
-        where: { id },
-        data: req.body
-      });
-      res.json({ success: true, data: route });
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskOutboundRoute.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'Outbound route not found' });
+      const data = await this.prisma.asteriskOutboundRoute.update({ where: { id }, data: req.body || {} });
+      res.json({ success: true, data });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'update_outbound_route'));
+      res.status(400).json({ success: false, error: error.message });
     }
   }
 
   async deleteOutboundRoute(req, res) {
     try {
-      const id = parseInt(req.params.id, 10);
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskOutboundRoute.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'Outbound route not found' });
       await this.prisma.asteriskOutboundRoute.delete({ where: { id } });
-      res.json({ success: true });
+      res.json({ success: true, message: 'Outbound route deleted' });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'delete_outbound_route'));
+      res.status(500).json(this.#handleServiceError(error, 'delete_outbound_route'));
     }
   }
 
   async simulateOutboundRoute(req, res) {
     try {
-      const ispId = req.ispId;
-      const { number, sourceExtension } = req.body;
-      if (!number) {
-        return res.status(400).json({ success: false, error: 'Destination number is required' });
-      }
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const simulation = await service.simulateOutboundRoute(number, sourceExtension);
-      res.json(simulation);
+      const service = await AsteriskService.create(req.ispId, this.prisma);
+      const result = await service.simulateOutboundRoute(req.body?.number, req.body?.sourceExtension);
+      res.json(result);
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'simulate_outbound_route'));
     }
   }
 
-  // ==================== CALL CONTROL ====================
-  async makeCall(req, res) {
-    try {
-      const ispId = req.ispId;
-      if (!req.body) {
-        return res.status(400).json({
-          success: false,
-          error: 'Request body is required',
-          message: 'Validation failed'
-        });
-      }
-
-      let { extension, number } = req.body;
-      extension = String(extension || '').trim();
-      number = String(number || '').trim();
-
-      const extPattern = /^[0-9]{2,10}$/;
-      const destPattern = /^[0-9*#+]{2,30}$/;
-
-      if (!extension || !number) {
-        return res.status(400).json({
-          success: false,
-          error: 'Extension and destination number are required',
-          message: 'Validation failed'
-        });
-      }
-
-      if (!extPattern.test(extension)) {
-        return res.status(400).json({
-          success: false,
-          error: 'Invalid extension format. Must be 2-10 digits.',
-          message: 'Validation failed'
-        });
-      }
-
-      if (!destPattern.test(number)) {
-        return res.status(400).json({
-          success: false,
-          error: 'Invalid destination format. Must be 2-30 characters containing digits, *, #, or +.',
-          message: 'Validation failed'
-        });
-      }
-
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const result = await service.makeCall(extension, number);
-      if (!result.success) {
-        return res.status(400).json(result);
-      }
-      res.json(result);
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'make_call'));
-    }
-  }
-
-  async hangupCall(req, res) {
-    try {
-      const ispId = req.ispId;
-      if (!req.body) {
-        return res.status(400).json({ success: false, error: 'Request body is required' });
-      }
-
-      let { channelid } = req.body;
-      if (!channelid) {
-        return res.status(400).json({ success: false, error: 'Channel ID is required' });
-      }
-
-      channelid = String(channelid).trim();
-      if (channelid.length === 0 || channelid.length > 128) {
-        return res.status(400).json({ success: false, error: 'Invalid Channel ID length' });
-      }
-
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const result = await service.hangupCall(channelid);
-      if (!result.success) {
-        return res.status(400).json(result);
-      }
-      res.json(result);
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'hangup_call'));
-    }
-  }
-
+  /* ========== CALL CONTROL EXTRAS ========== */
   async redirectCall(req, res) {
     try {
-      const ispId = req.ispId;
-      const { channelId, destination } = req.body;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const result = await service.redirectCall(channelId, destination);
-      res.json(result);
+      const { channelId, channelid, channel, extension, target, context, priority } = req.body || {};
+      const ch = channelId || channelid || channel;
+      const ext = extension || target;
+      if (!ch || !ext) return res.status(400).json({ success: false, error: 'Channel and target extension required' });
+      const service = await AsteriskService.create(req.ispId, this.prisma);
+      res.json(await service.redirectCall(ch, ext, context || 'from-internal', Number(priority || 1)));
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'redirect_call'));
     }
@@ -995,11 +1467,11 @@ class AsteriskController {
 
   async muteCall(req, res) {
     try {
-      const ispId = req.ispId;
-      const { channelId } = req.body;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const result = await service.muteCall(channelId);
-      res.json(result);
+      const { channelId, channelid, channel, direction } = req.body || {};
+      const ch = channelId || channelid || channel;
+      if (!ch) return res.status(400).json({ success: false, error: 'Channel ID required' });
+      const service = await AsteriskService.create(req.ispId, this.prisma);
+      res.json(await service.muteCall(ch, direction || 'in'));
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'mute_call'));
     }
@@ -1007,203 +1479,33 @@ class AsteriskController {
 
   async unmuteCall(req, res) {
     try {
-      const ispId = req.ispId;
-      const { channelId } = req.body;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const result = await service.unmuteCall(channelId);
-      res.json(result);
+      const { channelId, channelid, channel, direction } = req.body || {};
+      const ch = channelId || channelid || channel;
+      if (!ch) return res.status(400).json({ success: false, error: 'Channel ID required' });
+      const service = await AsteriskService.create(req.ispId, this.prisma);
+      res.json(await service.unmuteCall(ch, direction || 'in'));
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'unmute_call'));
     }
   }
 
-  async startRecording(req, res) {
-    try {
-      const ispId = req.ispId;
-      const { channelId } = req.body;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const result = await service.startRecording(channelId);
-      res.json(result);
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'start_recording'));
-    }
-  }
-
-  async stopRecording(req, res) {
-    try {
-      const ispId = req.ispId;
-      const { channelId } = req.body;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const result = await service.stopRecording(channelId);
-      res.json(result);
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'stop_recording'));
-    }
-  }
-
-  // ==================== ACTIVE CALL DETAILS ====================
-  async getActiveCalls(req, res) {
-    try {
-      const ispId = req.ispId;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const result = await service.getActiveCalls();
-      res.json(result);
-    } catch (error) {
-      res.json({
-        success: true,
-        connected: false,
-        data: [],
-        total: 0,
-        message: 'Asterisk service not configured or connected'
-      });
-    }
-  }
-
   async getActiveCallDetails(req, res) {
     try {
-      const ispId = req.ispId;
-      const { channelId } = req.params;
-      const service = await AsteriskService.create(ispId, this.prisma);
+      const service = await AsteriskService.create(req.ispId, this.prisma);
       const calls = await service.getActiveCalls();
-      const call = calls.data.find(c => c.channelId === channelId);
-      if (!call) {
-        return res.status(404).json({ success: false, error: 'Active channel not found' });
-      }
-      res.json({ success: true, data: call });
+      const match = (calls?.data || []).find(c => String(c.channelId || c.channelid) === String(req.params.channelId));
+      if (!match) return res.status(404).json({ success: false, error: 'Active call not found' });
+      res.json({ success: true, data: match });
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'get_active_call_details'));
     }
   }
 
-  // ==================== CALL DETAIL RECORDS ====================
-  async getCallLogs(req, res) {
-    try {
-      const ispId = req.ispId;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const result = await service.listCallLogs(req.query);
-      res.json(result);
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'get_call_logs'));
-    }
-  }
-
-  // ==================== QUEUES, RING GROUPS, IVR ====================
-  async listQueues(req, res) {
-    try {
-      const queues = await this.prisma.asteriskQueue.findMany({ where: { ispId: req.ispId } });
-      res.json({ success: true, data: queues });
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'list_queues'));
-    }
-  }
-
-  async createQueue(req, res) {
-    try {
-      const queue = await this.prisma.asteriskQueue.create({ data: { ...req.body, ispId: req.ispId } });
-      res.status(201).json({ success: true, data: queue });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'create_queue'));
-    }
-  }
-
-  async updateQueue(req, res) {
-    try {
-      const id = parseInt(req.params.id, 10);
-      const queue = await this.prisma.asteriskQueue.update({ where: { id }, data: req.body });
-      res.json({ success: true, data: queue });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'update_queue'));
-    }
-  }
-
-  async deleteQueue(req, res) {
-    try {
-      await this.prisma.asteriskQueue.delete({ where: { id: parseInt(req.params.id, 10) } });
-      res.json({ success: true });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'delete_queue'));
-    }
-  }
-
-  async listRingGroups(req, res) {
-    try {
-      const groups = await this.prisma.asteriskRingGroup.findMany({ where: { ispId: req.ispId } });
-      res.json({ success: true, data: groups });
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'list_ring_groups'));
-    }
-  }
-
-  async createRingGroup(req, res) {
-    try {
-      const group = await this.prisma.asteriskRingGroup.create({ data: { ...req.body, ispId: req.ispId } });
-      res.status(201).json({ success: true, data: group });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'create_ring_group'));
-    }
-  }
-
-  async updateRingGroup(req, res) {
-    try {
-      const id = parseInt(req.params.id, 10);
-      const group = await this.prisma.asteriskRingGroup.update({ where: { id }, data: req.body });
-      res.json({ success: true, data: group });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'update_ring_group'));
-    }
-  }
-
-  async deleteRingGroup(req, res) {
-    try {
-      await this.prisma.asteriskRingGroup.delete({ where: { id: parseInt(req.params.id, 10) } });
-      res.json({ success: true });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'delete_ring_group'));
-    }
-  }
-
-  async listIvrs(req, res) {
-    try {
-      const ivrs = await this.prisma.asteriskIvr.findMany({ where: { ispId: req.ispId } });
-      res.json({ success: true, data: ivrs });
-    } catch (error) {
-      res.status(500).json(this.#handleServiceError(error, 'list_ivrs'));
-    }
-  }
-
-  async createIvr(req, res) {
-    try {
-      const ivr = await this.prisma.asteriskIvr.create({ data: { ...req.body, ispId: req.ispId } });
-      res.status(201).json({ success: true, data: ivr });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'create_ivr'));
-    }
-  }
-
-  async updateIvr(req, res) {
-    try {
-      const id = parseInt(req.params.id, 10);
-      const ivr = await this.prisma.asteriskIvr.update({ where: { id }, data: req.body });
-      res.json({ success: true, data: ivr });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'update_ivr'));
-    }
-  }
-
-  async deleteIvr(req, res) {
-    try {
-      await this.prisma.asteriskIvr.delete({ where: { id: parseInt(req.params.id, 10) } });
-      res.json({ success: true });
-    } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'delete_ivr'));
-    }
-  }
-
-  // ==================== RECORDINGS ====================
+  /* ========== RECORDINGS ========== */
   async listRecordings(req, res) {
     try {
-      const recs = await this.prisma.asteriskRecording.findMany({ where: { ispId: req.ispId } });
-      res.json({ success: true, data: recs });
+      const data = await this.prisma.asteriskRecording.findMany({ where: { ispId: req.ispId }, orderBy: { createdAt: 'desc' }, take: 200 });
+      res.json({ success: true, data });
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'list_recordings'));
     }
@@ -1211,13 +1513,13 @@ class AsteriskController {
 
   async downloadRecording(req, res) {
     try {
-      const id = parseInt(req.params.id, 10);
-      const rec = await this.prisma.asteriskRecording.findFirst({ where: { id, ispId: req.ispId } });
-      if (!rec) {
-        return res.status(404).json({ success: false, error: 'Recording not found' });
+      const rec = await this.prisma.asteriskRecording.findFirst({ where: { id: Number(req.params.id), ispId: req.ispId } });
+      if (!rec) return res.status(404).json({ success: false, error: 'Recording not found' });
+      const fs = require('fs');
+      if (!rec.filePath || !fs.existsSync(rec.filePath)) {
+        return res.status(404).json({ success: false, error: 'Recording file not found on disk' });
       }
-      res.setHeader('Content-Disposition', `attachment; filename="${rec.fileName}"`);
-      res.sendFile(rec.filePath);
+      res.download(rec.filePath, rec.fileName);
     } catch (error) {
       res.status(500).json(this.#handleServiceError(error, 'download_recording'));
     }
@@ -1225,96 +1527,323 @@ class AsteriskController {
 
   async deleteRecording(req, res) {
     try {
-      const id = parseInt(req.params.id, 10);
+      const id = Number(req.params.id);
+      const rec = await this.prisma.asteriskRecording.findFirst({ where: { id, ispId: req.ispId } });
+      if (!rec) return res.status(404).json({ success: false, error: 'Recording not found' });
       await this.prisma.asteriskRecording.delete({ where: { id } });
-      res.json({ success: true });
+      res.json({ success: true, message: 'Recording deleted' });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'delete_recording'));
+      res.status(500).json(this.#handleServiceError(error, 'delete_recording'));
     }
   }
 
-  // ==================== DIALPLAN & AMI DIRECT CONTROL ====================
+  /* ========== QUEUES, RING GROUPS & IVR ========== */
+  async listQueues(req, res) {
+    try {
+      const data = await this.prisma.asteriskQueue.findMany({ where: { ispId: req.ispId }, orderBy: { number: 'asc' } });
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'list_queues'));
+    }
+  }
+
+  async createQueue(req, res) {
+    try {
+      const data = await this.prisma.asteriskQueue.create({ data: { ispId: req.ispId, ...(req.body || {}) } });
+      res.status(201).json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async updateQueue(req, res) {
+    try {
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskQueue.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'Queue not found' });
+      const data = await this.prisma.asteriskQueue.update({ where: { id }, data: req.body || {} });
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async deleteQueue(req, res) {
+    try {
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskQueue.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'Queue not found' });
+      await this.prisma.asteriskQueue.delete({ where: { id } });
+      res.json({ success: true, message: 'Queue deleted' });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'delete_queue'));
+    }
+  }
+
+  async listRingGroups(req, res) {
+    try {
+      const data = await this.prisma.asteriskRingGroup.findMany({ where: { ispId: req.ispId }, orderBy: { number: 'asc' } });
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'list_ring_groups'));
+    }
+  }
+
+  async createRingGroup(req, res) {
+    try {
+      const data = await this.prisma.asteriskRingGroup.create({ data: { ispId: req.ispId, ...(req.body || {}) } });
+      res.status(201).json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async updateRingGroup(req, res) {
+    try {
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskRingGroup.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'Ring group not found' });
+      const data = await this.prisma.asteriskRingGroup.update({ where: { id }, data: req.body || {} });
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async deleteRingGroup(req, res) {
+    try {
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskRingGroup.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'Ring group not found' });
+      await this.prisma.asteriskRingGroup.delete({ where: { id } });
+      res.json({ success: true, message: 'Ring group deleted' });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'delete_ring_group'));
+    }
+  }
+
+  async listIvrs(req, res) {
+    try {
+      const data = await this.prisma.asteriskIvr.findMany({ where: { ispId: req.ispId }, orderBy: { extension: 'asc' } });
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'list_ivrs'));
+    }
+  }
+
+  async createIvr(req, res) {
+    try {
+      const data = await this.prisma.asteriskIvr.create({ data: { ispId: req.ispId, ...(req.body || {}) } });
+      res.status(201).json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async updateIvr(req, res) {
+    try {
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskIvr.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'IVR not found' });
+      const data = await this.prisma.asteriskIvr.update({ where: { id }, data: req.body || {} });
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  async deleteIvr(req, res) {
+    try {
+      const id = Number(req.params.id);
+      const existing = await this.prisma.asteriskIvr.findFirst({ where: { id, ispId: req.ispId } });
+      if (!existing) return res.status(404).json({ success: false, error: 'IVR not found' });
+      await this.prisma.asteriskIvr.delete({ where: { id } });
+      res.json({ success: true, message: 'IVR deleted' });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'delete_ivr'));
+    }
+  }
+
+  /* ========== DIALPLAN & AMI CONTROL ========== */
   async getDialplan(req, res) {
     try {
-      const ispId = req.ispId;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      const context = req.query.context || '';
-      const output = await prov.executeAmiCommand(context ? `dialplan show ${context}` : 'dialplan show');
-      res.json({ success: true, data: output });
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const out = await prov.executeAmiCommand(`dialplan show ${req.query.context || ''}`.trim()).catch(() => ({ success: false, output: '' }));
+      res.json({ success: true, data: out });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'get_dialplan'));
+      res.status(500).json(this.#handleServiceError(error, 'get_dialplan'));
     }
   }
 
   async addDialplanExtension(req, res) {
     try {
-      const ispId = req.ispId;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      const { context = 'internal', extension, priority = 1, app = 'Dial', appData = '', replace = true } = req.body;
-      if (!extension) {
-        return res.status(400).json({ success: false, error: 'extension is required' });
-      }
-      const output = await prov.addDialplanExtension({ context, extension, priority, app, appData, replace });
-      await logAudit(this.prisma, req.user?.id, 'ADD_DIALPLAN_EXTENSION', { context, extension, app }, req);
-      res.json({ success: true, message: 'Dialplan extension added successfully', data: output });
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const data = await prov.addDialplanExtension(req.body || {});
+      res.json({ success: true, data });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'add_dialplan_extension'));
+      res.status(400).json({ success: false, error: error.message });
     }
   }
 
   async removeDialplanExtension(req, res) {
     try {
-      const ispId = req.ispId;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      const { context = 'internal', extension } = req.body;
-      if (!extension) {
-        return res.status(400).json({ success: false, error: 'extension is required' });
-      }
-      const output = await prov.removeDialplanExtension({ context, extension });
-      await logAudit(this.prisma, req.user?.id, 'REMOVE_DIALPLAN_EXTENSION', { context, extension }, req);
-      res.json({ success: true, message: 'Dialplan extension removed successfully', data: output });
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const data = await prov.removeDialplanExtension(req.body || {});
+      res.json({ success: true, data });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'remove_dialplan_extension'));
+      res.status(400).json({ success: false, error: error.message });
     }
   }
 
   async reloadDialplan(req, res) {
     try {
-      const ispId = req.ispId;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      const result = await prov.reloadDialplan();
-      await logAudit(this.prisma, req.user?.id, 'RELOAD_DIALPLAN', {}, req);
-      res.json({ success: true, message: 'Dialplan reloaded successfully', data: result });
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const data = await prov.reloadDialplan();
+      res.json({ success: true, data });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'reload_dialplan'));
+      res.status(400).json({ success: false, error: error.message });
     }
   }
 
   async reloadPjsip(req, res) {
     try {
-      const ispId = req.ispId;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      const result = await prov.reloadPjsip();
-      await logAudit(this.prisma, req.user?.id, 'RELOAD_PJSIP', {}, req);
-      res.json({ success: true, message: 'PJSIP reloaded successfully', data: result });
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const data = await prov.reloadPjsip();
+      res.json({ success: true, data });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'reload_pjsip'));
+      res.status(400).json({ success: false, error: error.message });
     }
   }
 
   async executeAmiCommand(req, res) {
     try {
-      const ispId = req.ispId;
-      const prov = await AsteriskProvisioningService.getService(ispId, this.prisma);
-      const { command } = req.body;
-      if (!command) {
-        return res.status(400).json({ success: false, error: 'command is required' });
-      }
-      const output = await prov.executeAmiCommand(command);
-      await logAudit(this.prisma, req.user?.id, 'EXECUTE_AMI_COMMAND', { command }, req);
-      res.json({ success: true, output });
+      const AsteriskProvisioningService = require('../services/asterisk-provisioning.service');
+      const prov = await AsteriskProvisioningService.getService(req.ispId, this.prisma);
+      const data = await prov.executeAmiCommand(req.body?.command || '');
+      res.json({ success: true, data });
     } catch (error) {
-      res.status(400).json(this.#handleServiceError(error, 'execute_ami_command'));
+      res.status(400).json({ success: false, error: error.message });
+    }
+  }
+
+  /* ========== CALL DASHBOARD & PBX CONNECTION SETUP ========== */
+  async getCallDashboard(req, res) {
+    try {
+      const ispId = req.ispId;
+      const service = await AsteriskService.create(ispId, this.prisma);
+      const [extRes, activeRes, sysInfo] = await Promise.all([
+        service.listExtensions().catch(() => ({ data: [] })),
+        service.getActiveCalls().catch(() => ({ data: [] })),
+        service.getSystemInfo().catch(() => null)
+      ]);
+      const startOfDay = new Date();
+      startOfDay.setHours(0, 0, 0, 0);
+      const todayLogs = await this.prisma.asteriskCallLog.findMany({
+        where: { ispId, startTime: { gte: startOfDay } }
+      }).catch(() => []);
+
+      const activeList = activeRes?.data || [];
+      const extList = extRes?.data || [];
+      const computeStats = (list) => ({
+        total: list.length,
+        inbound: list.filter(c => String(c.direction || '').toLowerCase() === 'inbound').length,
+        outbound: list.filter(c => String(c.direction || '').toLowerCase() === 'outbound').length,
+        internal: list.filter(c => !['inbound', 'outbound'].includes(String(c.direction || '').toLowerCase())).length,
+        answered: list.filter(c => ['ANSWERED', 'UP', 'ESTABLISHED'].includes(String(c.status || c.state || '').toUpperCase())).length,
+        missed: list.filter(c => ['MISSED', 'NO ANSWER', 'BUSY', 'FAILED', 'REJECTED'].includes(String(c.status || '').toUpperCase())).length,
+        totalDuration: list.reduce((s, c) => s + Number(c.duration || c.durationSeconds || 0), 0)
+      });
+
+      res.json({
+        success: true,
+        data: {
+          timestamp: new Date().toISOString(),
+          system: sysInfo,
+          extensions: {
+            total: extList.length,
+            active: extList.filter(e => e.status === 'Registered').length
+          },
+          activeCalls: computeStats(activeList),
+          todayStats: computeStats(todayLogs)
+        }
+      });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_call_dashboard'));
+    }
+  }
+
+  async getConnectionSetup(req, res) {
+    try {
+      const cfg = await AsteriskService.getConfig(req.ispId, this.prisma);
+      res.json({
+        success: true,
+        data: {
+          pbxHost: cfg.pbxHost || '10.3.2.16',
+          sipPort: cfg.sipPort || 5060,
+          ariEnabled: Boolean(cfg.ariEnabled),
+          ariHost: cfg.ariHost || cfg.pbxHost || '10.3.2.16',
+          ariPort: cfg.ariPort || 8088,
+          ariAppName: cfg.ariAppName || 'kisan',
+          ariUsername: cfg.ariUsername || 'kashtrix-api',
+          ariPassword: '',
+          amiEnabled: Boolean(cfg.amiEnabled),
+          amiHost: cfg.amiHost || cfg.pbxHost || '10.3.2.16',
+          amiPort: cfg.amiPort || 5038,
+          amiUsername: cfg.amiUsername || 'kashtrix-ami',
+          amiPassword: ''
+        }
+      });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'get_connection_setup'));
+    }
+  }
+
+  async updateConnectionSetup(req, res) {
+    try {
+      const ispId = req.ispId;
+      const b = req.body || {};
+      const existing = await this.prisma.asteriskProvisioningConfig.findUnique({ where: { ispId } });
+      const data = {
+        enabled: true,
+        pbxHost: b.pbxHost || existing?.pbxHost || '10.3.2.16',
+        sipPort: Number(b.sipPort || existing?.sipPort || 5060),
+        ariEnabled: b.ariEnabled !== undefined ? Boolean(b.ariEnabled) : true,
+        ariHost: b.ariHost || b.pbxHost || existing?.ariHost || '10.3.2.16',
+        ariPort: Number(b.ariPort || existing?.ariPort || 8088),
+        ariAppName: b.ariAppName || existing?.ariAppName || 'kisan',
+        ariUsername: b.ariUsername || existing?.ariUsername || 'kashtrix-api',
+        amiEnabled: b.amiEnabled !== undefined ? Boolean(b.amiEnabled) : true,
+        amiHost: b.amiHost || b.pbxHost || existing?.amiHost || '10.3.2.16',
+        amiPort: Number(b.amiPort || existing?.amiPort || 5038),
+        amiUsername: b.amiUsername || existing?.amiUsername || 'kashtrix-ami',
+      };
+      if (b.ariPassword) data.ariPassword = String(b.ariPassword);
+      if (b.amiPassword) data.amiPassword = String(b.amiPassword);
+
+      const saved = await this.prisma.asteriskProvisioningConfig.upsert({
+        where: { ispId },
+        update: data,
+        create: { ispId, ...data }
+      });
+
+      // Reset AMI client authFailed gate & retry connection if credentials or permit updated
+      const { getAmiClient } = require('../services/asterisk-ami-client');
+      const ami = getAmiClient(ispId, { ...existing, ...saved });
+      if (ami) {
+        ami.authFailed = false;
+        ami.stopped = false;
+        ami.config = { ...ami.config, ...saved };
+        ami.connect();
+      }
+      const status = await AsteriskService.getServiceStatus(ispId, this.prisma, true);
+      res.json({ success: true, data: saved, status });
+    } catch (error) {
+      res.status(500).json(this.#handleServiceError(error, 'update_connection_setup'));
     }
   }
 }

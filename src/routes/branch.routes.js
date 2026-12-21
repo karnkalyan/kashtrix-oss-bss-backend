@@ -11,9 +11,14 @@ const {
     getMyAccess,
     getBranchSettings,
     updateBranchSettings,
+    getBranchSmsSettings,
+    updateBranchSmsSettings,
+    updateBranchPlans,
     listInvoiceRanges,
     createInvoiceRange,
-    updateInvoiceRange
+    updateInvoiceRange,
+    listAccountingFinTags,
+    syncAccountingFinTags
 } = require('../controllers/branch.controller');
 
 
@@ -34,6 +39,8 @@ module.exports = (prisma) => {
     router.post('/', checkPermission('branches_create'), createBranch);
 
     router.get('/', listBranches);
+    router.get('/fintags', checkPermission('branches_read'), listAccountingFinTags);
+    router.post('/sync-fintags', checkPermission('branches_update'), syncAccountingFinTags);
     router.get('/:id/invoice-ranges', checkPermission('branches_read'), listInvoiceRanges);
     router.post('/:id/invoice-ranges', checkPermission('branches_update'), createInvoiceRange);
     router.put('/:id/invoice-range', checkPermission('branches_update'), createInvoiceRange);
@@ -47,9 +54,13 @@ module.exports = (prisma) => {
     // Branch settings endpoints
     router.get('/:id/settings', checkPermission('branches_read'), getBranchSettings);
     router.post('/:id/settings', checkPermission('branches_update'), updateBranchSettings);
+    router.get('/:id/sms-settings', checkPermission('branches_read'), getBranchSmsSettings);
+    router.put('/:id/sms-settings', checkPermission('branches_update'), updateBranchSmsSettings);
 
+    router.put('/:id/plans', checkPermission('branches_update'), updateBranchPlans);
     router.get('/:id', checkPermission('branches_read'), getBranchById);
     router.put('/:id', checkPermission('branches_update'), updateBranch);
+    router.patch('/:id', checkPermission('branches_update'), updateBranch);
     router.delete('/:id', checkPermission('branches_delete'), deleteBranch);
 
     return router;

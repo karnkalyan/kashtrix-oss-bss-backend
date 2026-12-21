@@ -49,11 +49,17 @@ async function listTasks(req, res, next) {
         const { status, priority, assignedToId, customerId, ticketId, branchId } = req.query;
         const ispId = req.ispId;
 
-        const roleName = String(req.user.role || '').toLowerCase();
-        const isFieldStaff = roleName.includes('field staff');
-        const isAdmin = roleName === 'administrator' || roleName === 'admin' || roleName.includes('global admin');
+        const roleName = String(typeof req.user.role === 'string' ? req.user.role : req.user.role?.name || '').toLowerCase();
+        const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleName);
+        const isBranchManager = !isAdmin && (roleName.includes('branch admin') || roleName.includes('sub branch admin') || roleName.includes('manager'));
+        const isFieldStaff = !isAdmin && !isBranchManager && (
+            roleName.includes('field staff') ||
+            roleName.includes('field_staff') ||
+            roleName.includes('technical') ||
+            roleName.includes('technician')
+        );
 
-        const queryBranchId = req.branchId || (branchId ? Number(branchId) : null);
+        const queryBranchId = req.branchId || req.selectedBranchId || (branchId ? Number(branchId) : null);
 
         const where = {
             ispId,
@@ -62,9 +68,10 @@ async function listTasks(req, res, next) {
             ...(assignedToId && { assignedToId: Number(assignedToId) }),
             ...(customerId && { customerId: Number(customerId) }),
             ...(ticketId && { ticketId: Number(ticketId) }),
-            ...(queryBranchId && { branchId: queryBranchId }),
-            // If field staff, only show their own tasks unless they are admin
-            ...(isFieldStaff && !isAdmin && { assignedToId: req.user.id })
+            // If field staff / branch technical, strictly show ONLY their own assigned tasks regardless of task.branchId
+            ...(isFieldStaff
+                ? { assignedToId: req.user.id }
+                : (queryBranchId ? { OR: [{ branchId: queryBranchId }, { assignedTo: { branchId: queryBranchId } }] } : {}))
         };
 
         const tasks = await req.prisma.task.findMany({
@@ -270,11 +277,22 @@ async function createTask(req, res, next) {
             });
         }
 
-        await logAudit(req.prisma, createdById, 'TASK_CREATE', { entity: 'Task', entityId: task.id, before: null, after: task }, req);
+        await logAudit(req.prisma, createdById, 'TASK_CREATE', { id: task.id, title: task.title }, req);
+
+        const wsManager = req.app.get('webSocketManager');
+        if (wsManager) {
+            wsManager.emitEvent('task.updated', { ispId, task });
+            if (assignedToId) {
+                wsManager.emitEvent('task.assigned', {
+                    userId: Number(assignedToId),
+                    ispId,
+                    task
+                });
+            }
+        }
 
         if (assignedToId) {
             try {
-                const wsManager = req.app.get('webSocketManager');
                 await createSystemNotification(req.prisma, {
                     userId: Number(assignedToId),
                     ispId,
@@ -352,9 +370,10 @@ async function updateTask(req, res, next) {
         if (!task || task.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Task not found' });
         }
+        const ispId = req.ispId || task.ispId;
 
-        const roleName = String(req.user.role || '').toLowerCase();
-        const isAdmin = roleName === 'administrator' || roleName === 'admin' || roleName.includes('global admin') || roleName.includes('branch admin');
+        const roleName = String(typeof req.user.role === 'string' ? req.user.role : req.user.role?.name || '').toLowerCase();
+        const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleName) || roleName.includes('branch admin');
 
         // Enforce that only the assigned user can change status to Start/Resume, Pause, or Complete (unless they are admin)
         if (status && status !== task.status && !isAdmin) {
@@ -479,9 +498,20 @@ async function updateTask(req, res, next) {
             });
         }
 
+        const wsManager = req.app.get('webSocketManager');
+        if (wsManager) {
+            wsManager.emitEvent('task.updated', { ispId, task: updatedTask });
+            if (assignedToId !== undefined && Number(assignedToId) !== task.assignedToId && assignedToId) {
+                wsManager.emitEvent('task.assigned', {
+                    userId: Number(assignedToId),
+                    ispId,
+                    task: updatedTask
+                });
+            }
+        }
+
         if (assignedToId !== undefined && Number(assignedToId) !== task.assignedToId && assignedToId) {
             try {
-                const wsManager = req.app.get('webSocketManager');
                 await createSystemNotification(req.prisma, {
                     userId: Number(assignedToId),
                     ispId,
@@ -497,7 +527,7 @@ async function updateTask(req, res, next) {
             }
         }
 
-        await logAudit(req.prisma, req.user.id, 'TASK_UPDATE', { entity: 'Task', entityId: task.id, before: task, after: updatedTask }, req);
+        await logAudit(req.prisma, req.user.id, 'TASK_UPDATE', { id: task.id, status: status || task.status }, req);
 
         res.json({ ...updatedTask, warning });
     } catch (err) {
@@ -612,8 +642,6 @@ async function deleteTask(req, res, next) {
         await req.prisma.task.delete({
             where: { id: Number(id) }
         });
-
-        await logAudit(req.prisma, req.user.id, 'TASK_DELETE', { entity: 'Task', entityId: task.id, before: task, after: null }, req);
 
         res.json({ message: 'Task deleted successfully' });
     } catch (err) {

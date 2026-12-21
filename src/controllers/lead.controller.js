@@ -2,6 +2,7 @@
 const csv = require('csv-parser');
 const stream = require('stream');
 const { logAudit } = require('../utils/auditLogger');
+const { getAllSubBranchIds, getBranchFilter } = require('../utils/branchHelper');
 
 async function createLead(req, res, next) {
   try {
@@ -150,8 +151,15 @@ async function createLead(req, res, next) {
 
 const getAllLeads = async (req, res, next) => {
   try {
-    const roleName = String(req.user?.role?.name || "").toLowerCase();
+    const roleName = String(req.user?.role?.name || req.user?.role || "").toLowerCase();
+    const isGlobal = roleName === 'administrator' || 
+                     roleName === 'admin' || 
+                     roleName === 'isp_admin' || 
+                     roleName === 'global manager' || 
+                     roleName.startsWith('global ');
     const isFieldStaff = roleName.includes("field staff") || roleName.includes("field_staff");
+    const isBranchStaff = roleName.includes("branch") || (!isGlobal && !isFieldStaff);
+
     if (isFieldStaff && (!req.query.search || !String(req.query.search).trim())) {
       return res.json({ data: [], pagination: { total: 0, page: 1, limit: 20, totalPages: 0 } });
     }
@@ -174,17 +182,41 @@ const getAllLeads = async (req, res, next) => {
       ispId: req.ispId || req.user.ispId,
     };
 
-    // ROLE-BASED FILTERING (EXACTLY LIKE FOLLOW-UPS)
-    // If the request specifically queries qualified leads, allow non-admins (like field staff) to see them all
+    // ROLE-BASED FILTERING
     const isSearchingAllQualified = status === 'qualified' || qualified === 'true' || req.query.showAllQualified === 'true';
-    if (userRole !== 'Administrator' && !isSearchingAllQualified) {
-      // For non-admin users, show only their assigned leads
+
+    if (assigned_to_me === 'true' || (isFieldStaff && !isSearchingAllQualified)) {
+      // Explicitly requested assigned leads, or field staff
       where.assignedUserId = userId;
-    } else {
-      // For admins: if "assigned_to_me" is true, show only their leads
-      // Otherwise, admins see all leads
-      if (assigned_to_me === 'true') {
-        where.assignedUserId = userId;
+    } else if (isGlobal) {
+      // Global roles (Global Technical, Global Support, Global Marketing, Global Manager, Administrator)
+      // see all leads across all branches!
+    } else if (isBranchStaff) {
+      // Branch-level roles (Branch Admin, Branch Support, Branch Technical, Branch Marketing)
+      // see only leads for their branch and its sub-branches (unless search_all_branches special permission is granted)
+      const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+      const canSearchAllBranches = userPerms.includes('search_all_branches');
+      if (!(canSearchAllBranches && search && !req.selectedBranchId)) {
+        const branchFilter = await getBranchFilter(req);
+        if (branchFilter?.branchId) {
+          where.AND = where.AND || [];
+          where.AND.push({
+            OR: [
+              { branchId: branchFilter.branchId },
+              { subBranchId: branchFilter.branchId }
+            ]
+          });
+        } else if (req.selectedBranchId || req.user?.branchId) {
+          const branchIdToFilter = req.selectedBranchId || req.user.branchId;
+          const allowedBranchIds = await getAllSubBranchIds(req.prisma, Number(branchIdToFilter));
+          where.AND = where.AND || [];
+          where.AND.push({
+            OR: [
+              { branchId: { in: allowedBranchIds } },
+              { subBranchId: { in: allowedBranchIds } }
+            ]
+          });
+        }
       }
     }
 
@@ -349,7 +381,7 @@ const getAllLeads = async (req, res, next) => {
       },
       filters: {
         userRole,
-        canViewAll: userRole === 'Administrator'
+        canViewAll: isGlobal || isBranchStaff
       }
     });
   } catch (err) {
@@ -376,8 +408,8 @@ async function getLeadById(req, res, next) {
       },
       include: {
         membership: true,
-        branch: true,
-        subBranch: true,
+        branch: { include: { parent: { include: { parent: true } } } },
+        subBranch: { include: { parent: { include: { parent: true } } } },
         assignedUser: {
           select: {
             id: true,
@@ -640,6 +672,16 @@ async function updateLead(req, res, next) {
         interestedPackage: true
       }
     });
+
+    if (branchId !== undefined || subBranchId !== undefined) {
+      const customerBranchUpdate = {};
+      if (branchId !== undefined) customerBranchUpdate.branchId = updateData.branchId;
+      if (subBranchId !== undefined) customerBranchUpdate.subBranchId = updateData.subBranchId;
+      await req.prisma.customer.updateMany({
+        where: { leadId: updatedLead.id, ispId: req.ispId, isDeleted: false },
+        data: customerBranchUpdate
+      });
+    }
 
     await logAudit(req.prisma, req.user?.id, 'LEAD_UPDATE', { id: updatedLead.id, firstName: updatedLead.firstName, lastName: updatedLead.lastName }, req);
 

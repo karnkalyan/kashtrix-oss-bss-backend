@@ -434,6 +434,20 @@ class TshulClient {
       return this.#normalizeResult(res);
     },
   };
+
+  item = {
+    list: async () => {
+      let res = await this.#apiRequest('/items', 'GET');
+      if (res && typeof res === 'object' && res.Error && /404|not found/i.test(String(res.Error))) {
+        res = await this.#apiRequest('/item', 'GET');
+      }
+      return this.#normalizeResult(res, []);
+    },
+    get: async (referenceId) => {
+      const res = await this.#apiRequest(`/items/${referenceId}`, 'GET');
+      return this.#normalizeResult(res);
+    },
+  };
 }
 
 module.exports = { TshulClient };

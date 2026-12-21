@@ -8,6 +8,11 @@ module.exports = (prisma) => {
     const router = express.Router();
     const serviceController = new ServiceController(prisma);
 
+    // Public Webhooks for FreeRADIUS (rlm_rest / auth hooks)
+    router.post('/radius/auth-hook', serviceController.handleRadiusAuthHook.bind(serviceController));
+    router.post('/radius/authorize', serviceController.handleRadiusAuthHook.bind(serviceController));
+    router.post('/radius/post-auth', serviceController.handleRadiusAuthHook.bind(serviceController));
+
     // Apply isAuthenticated middleware
     router.use(isAuthenticated(prisma));
 
@@ -93,22 +98,29 @@ module.exports = (prisma) => {
     router.put('/nepurix/customers/:refrenceId', checkPermission('services_manage'), serviceController.updateNepurixCustomer.bind(serviceController));
     router.delete('/nepurix/customers/:refrenceId', checkPermission('services_manage'), serviceController.deleteNepurixCustomer.bind(serviceController));
 
-    // Unified accounting dashboards (TSHUL / NEPURIX)
-    router.get('/accounting/:provider/dashboard', checkPermission('services_read'), serviceController.getAccountingDashboard.bind(serviceController));
-    router.get('/accounting/:provider/:resource', checkPermission('services_read'), serviceController.listAccountingResources.bind(serviceController));
-    router.get('/accounting/:provider/:resource/:id', checkPermission('services_read'), serviceController.getAccountingResource.bind(serviceController));
+    // Unified accounting routes (resolve active enabled BILLING/ACCOUNTING service automatically, or explicit :provider)
+    const accountingResourcePattern = 'customers|items|sales-invoices|fintag|fintag-category|payment-modes|packages';
+    const accountingRead = checkAnyPermission(['services_read', 'nav_services_accounting', 'nav_services_tshul', 'nav_services_nepurix']);
+    router.get('/accounting/active', accountingRead, serviceController.getActiveAccounting.bind(serviceController));
+    router.get('/accounting/dashboard', accountingRead, serviceController.getAccountingDashboard.bind(serviceController));
+    router.get(`/accounting/:resource(${accountingResourcePattern})`, accountingRead, serviceController.listAccountingResources.bind(serviceController));
+    router.get(`/accounting/:resource(${accountingResourcePattern})/:id`, accountingRead, serviceController.getAccountingResource.bind(serviceController));
+    router.post(`/accounting/:resource(${accountingResourcePattern})`, checkPermission('services_manage'), serviceController.createAccountingResource.bind(serviceController));
+    router.put(`/accounting/:resource(${accountingResourcePattern})/:id`, checkPermission('services_manage'), serviceController.updateAccountingResource.bind(serviceController));
+    router.delete(`/accounting/:resource(${accountingResourcePattern})/:id`, checkPermission('services_manage'), serviceController.deleteAccountingResource.bind(serviceController));
+
+    router.get('/accounting/:provider/dashboard', accountingRead, serviceController.getAccountingDashboard.bind(serviceController));
+    router.get('/accounting/:provider/:resource', accountingRead, serviceController.listAccountingResources.bind(serviceController));
+    router.get('/accounting/:provider/:resource/:id', accountingRead, serviceController.getAccountingResource.bind(serviceController));
     router.post('/accounting/:provider/:resource', checkPermission('services_manage'), serviceController.createAccountingResource.bind(serviceController));
     router.put('/accounting/:provider/:resource/:id', checkPermission('services_manage'), serviceController.updateAccountingResource.bind(serviceController));
     router.delete('/accounting/:provider/:resource/:id', checkPermission('services_manage'), serviceController.deleteAccountingResource.bind(serviceController));
 
     // Radius Operations
     router.get('/radius/users', checkPermission('services_read'), serviceController.getRadiusUsers.bind(serviceController));
-    router.get('/radius/act/:username', checkPermission('services_read'), serviceController.getRadiusAccountbyUser.bind(serviceController));
+    router.get('/radius/act/:username', checkAnyPermission(['services_read', 'customer_read', 'customers_list', 'tab_customer_usage', 'tab_customer_realtime', 'tab_customer_radius']), serviceController.getRadiusAccountbyUser.bind(serviceController));
     router.get('/radius/users/:username', checkPermission('services_read'), serviceController.getRadiusUser.bind(serviceController));
     router.get('/radius/tables/:table', checkPermission('services_read'), serviceController.getRadiusTable.bind(serviceController));
-    router.post('/radius/tables/:table', checkPermission('services_manage'), serviceController.createRadiusTableRow.bind(serviceController));
-    router.put('/radius/tables/:table/:id', checkPermission('services_manage'), serviceController.updateRadiusTableRow.bind(serviceController));
-    router.delete('/radius/tables/:table/:id', checkPermission('services_manage'), serviceController.deleteRadiusTableRow.bind(serviceController));
     router.post('/radius/users', checkPermission('services_manage'), serviceController.createRadiusUser.bind(serviceController));
 
     router.delete('/radius/users/:username', checkPermission('services_manage'), serviceController.deleteRadiusUser.bind(serviceController));
@@ -116,6 +128,8 @@ module.exports = (prisma) => {
     router.post('/radius/users/:username/coa', checkPermission('services_manage'), serviceController.sendRadiusCoA.bind(serviceController));
     router.post('/radius/test-auth', checkPermission('services_test'), serviceController.testRadiusAuth.bind(serviceController));
     router.post('/radius/auto-sync-passwords', checkPermission('services_manage'), serviceController.syncAutoRadiusPasswords.bind(serviceController));
+    router.post('/radius/sync-ont-passwords', checkPermission('services_manage'), serviceController.syncOntPasswords.bind(serviceController));
+    router.post('/radius/deduplicate', checkPermission('services_manage'), serviceController.deduplicateRadiusEntries.bind(serviceController));
     router.get('/radius/auto-sync-status', checkPermission('services_read'), serviceController.getRadiusAutoPasswordStatus.bind(serviceController));
 
     // eSewa Operations
@@ -126,6 +140,10 @@ module.exports = (prisma) => {
     router.post('/khalti/payment', checkPermission('services_manage'), serviceController.processKhaltiPayment.bind(serviceController));
     router.get('/khalti/payment/verify/:token', checkPermission('services_read'), serviceController.verifyKhaltiPayment.bind(serviceController));
 
+    // External Payment Operations
+    router.post('/externalpayment/payment', checkPermission('services_manage'), serviceController.processExternalPayment.bind(serviceController));
+    router.get('/externalpayment/payment/verify/:transactionId', checkPermission('services_read'), serviceController.verifyExternalPayment.bind(serviceController));
+
 
 
     // ==================== GENIEACS OPERATIONS ====================
@@ -134,9 +152,8 @@ module.exports = (prisma) => {
     router.get('/genieacs/devices/:serialNumber', checkPermission('services_read'), serviceController.getGenieACSDeviceBySerial.bind(serviceController));
 
     router.get('/genieacs/devices/:serialNumber/deviceinfo', checkPermission('services_read'), serviceController.getGenieACSDeviceInfo.bind(serviceController));
-    router.get('/genieacs/devices/:serialNumber/parameters', checkAnyPermission(['tr069_parameters_view', 'services_read']), serviceController.getGenieACSDeviceParameters.bind(serviceController));
 
-    router.get('/genieacs/devices/:serialNumber/waninfo', checkPermission('services_read'), serviceController.getGenieACSDeviceWanInfo.bind(serviceController));
+    router.get('/genieacs/devices/:serialNumber/waninfo', checkAnyPermission(['services_read', 'customer_read', 'customer_update']), serviceController.getGenieACSDeviceWanInfo.bind(serviceController));
 
 
     router.get('/genieacs/devices/:serialNumber/wlaninfo', checkPermission('services_read'), serviceController.getGenieACSDeviceWlanInfo.bind(serviceController));
@@ -147,73 +164,54 @@ module.exports = (prisma) => {
 
 
     router.get('/genieacs/devices/:serialNumber/laninfo', checkPermission('services_read'), serviceController.getGenieACSDeviceLANInfo.bind(serviceController));
-    router.put('/genieacs/devices/:serialNumber/laninfo', checkPermission('services_manage'), serviceController.updateGenieACSDeviceLANInfo.bind(serviceController));
 
     router.get('/genieacs/devices/:serialNumber/status', checkPermission('services_read'), serviceController.getGenieACSDeviceStatus.bind(serviceController));
     router.get('/genieacs/devices/:serialNumber/connected-clients', checkPermission('services_read'), serviceController.getGenieACSConnectedClients.bind(serviceController));
     router.get('/genieacs/devices/:serialNumber/tasks', checkPermission('services_read'), serviceController.getGenieACSDeviceTasks.bind(serviceController));
 
 
-    router.post('/genieacs/devices/:serialNumber/create-wan-connection', checkPermission('services_read'), serviceController.createwanipconnenctiondump.bind(serviceController));
+    router.post('/genieacs/devices/:serialNumber/create-wan-connection', checkAnyPermission(['services_manage', 'customer_update']), serviceController.createwanipconnenctiondump.bind(serviceController));
 
 
-    router.post('/genieacs/devices/:serialNumber/delete-wan-connection', checkPermission('services_delete'), serviceController.deleteWanConnection.bind(serviceController));
-    router.post('/genieacs/devices/:serialNumber/update-wan-connection', checkPermission('services_manage'), serviceController.updateWanConnection.bind(serviceController));
+    router.post('/genieacs/devices/:serialNumber/delete-wan-connection', checkAnyPermission(['services_delete', 'customer_update']), serviceController.deleteWanConnection.bind(serviceController));
+    router.post('/genieacs/devices/:serialNumber/update-wan-connection', checkAnyPermission(['services_manage', 'customer_update']), serviceController.updateWanConnection.bind(serviceController));
 
     router.post('/genieacs/devices/:serialNumber/ssid-operations', checkPermission('services_manage'), serviceController.enableDisableSSID.bind(serviceController));
 
 
 
     router.post('/genieacs/devices/:serialNumber/refresh', checkPermission('services_manage'), serviceController.refreshGenieACSObject.bind(serviceController));
-    router.post('/genieacs/devices/:serialNumber/diagnostics', checkAnyPermission(['tr069_diagnostics_run', 'services_manage']), serviceController.runGenieACSDiagnostic.bind(serviceController));
-    router.get('/genieacs/devices/:serialNumber/diagnostics/result', checkAnyPermission(['tr069_diagnostics_run', 'tr069_parameters_view', 'services_read']), serviceController.getGenieACSDiagnosticResult.bind(serviceController));
     router.post('/genieacs/devices/:serialNumber/configure-wifi', checkPermission('services_manage'), serviceController.configureGenieACSWiFi.bind(serviceController));
     router.post('/genieacs/devices/:serialNumber/enable-acl', checkPermission('services_manage'), serviceController.enableGenieACSACL.bind(serviceController));
     router.post('/genieacs/devices/:serialNumber/reboot', checkPermission('services_manage'), serviceController.rebootGenieACSDevice.bind(serviceController));
     router.post('/genieacs/devices/:serialNumber/factory-reset', checkPermission('services_manage'), serviceController.factoryResetGenieACSDevice.bind(serviceController));
     router.post('/genieacs/devices/:serialNumber/upgrade-firmware', checkPermission('services_manage'), serviceController.triggerGenieACSFirmwareUpgrade.bind(serviceController));
     router.post('/genieacs/devices/:serialNumber/provision', checkPermission('services_manage'), serviceController.provisionGenieACSPPPoEWiFi.bind(serviceController));
+
+
     router.post('/genieacs/devices/:serialNumber/update-wifi-all-pwd', checkPermission('services_manage'), serviceController.updateAllSSIDPassword.bind(serviceController));
+
+
     router.post('/genieacs/devices/:serialNumber/update-wifi', checkPermission('services_manage'), serviceController.updateSpecificSSID.bind(serviceController));
-
-    // ==================== GENIEACS ADMIN OPERATIONS ====================
-    router.get('/genieacs/provisions', checkPermission('services_read'), serviceController.getGenieACSProvisions.bind(serviceController));
-    router.post('/genieacs/provisions', checkPermission('services_manage'), serviceController.createOrUpdateGenieACSProvision.bind(serviceController));
-    router.delete('/genieacs/provisions/:name', checkPermission('services_manage'), serviceController.deleteGenieACSProvision.bind(serviceController));
-
-    router.get('/genieacs/virtual-parameters', checkPermission('services_read'), serviceController.getGenieACSVirtualParameters.bind(serviceController));
-    router.post('/genieacs/virtual-parameters', checkPermission('services_manage'), serviceController.createOrUpdateGenieACSVirtualParameter.bind(serviceController));
-    router.delete('/genieacs/virtual-parameters/:name', checkPermission('services_manage'), serviceController.deleteGenieACSVirtualParameter.bind(serviceController));
-
-    router.get('/genieacs/presets', checkPermission('services_read'), serviceController.getGenieACSPresets.bind(serviceController));
-    router.post('/genieacs/presets', checkPermission('services_manage'), serviceController.createOrUpdateGenieACSPreset.bind(serviceController));
-    router.delete('/genieacs/presets/:name', checkPermission('services_manage'), serviceController.deleteGenieACSPreset.bind(serviceController));
-
-    router.get('/genieacs/files', checkPermission('services_read'), serviceController.getGenieACSFiles.bind(serviceController));
-    router.post('/genieacs/files', checkPermission('services_manage'), serviceController.uploadGenieACSFile.bind(serviceController));
-    router.delete('/genieacs/files/:name', checkPermission('services_manage'), serviceController.deleteGenieACSFile.bind(serviceController));
-
-    router.get('/genieacs/config', checkPermission('services_read'), serviceController.getGenieACSConfig.bind(serviceController));
-    router.post('/genieacs/config', checkPermission('services_manage'), serviceController.updateGenieACSConfig.bind(serviceController));
-
-    router.get('/genieacs/permissions', checkPermission('services_read'), serviceController.getGenieACSPermissions.bind(serviceController));
-    router.post('/genieacs/permissions', checkPermission('services_manage'), serviceController.createGenieACSPermission.bind(serviceController));
-    router.delete('/genieacs/permissions/:id', checkPermission('services_manage'), serviceController.deleteGenieACSPermission.bind(serviceController));
-
-    router.get('/genieacs/users', checkPermission('services_read'), serviceController.getGenieACSUsers.bind(serviceController));
-    router.post('/genieacs/users', checkPermission('services_manage'), serviceController.createGenieACSUser.bind(serviceController));
-    router.delete('/genieacs/users/:id', checkPermission('services_manage'), serviceController.deleteGenieACSUser.bind(serviceController));
+    router.post('/genieacs/devices/:serialNumber/diagnostics', checkPermission('services_read'), serviceController.runGenieACSDiagnostics.bind(serviceController));
+    router.get('/genieacs/devices/:serialNumber/diagnostics/result', checkPermission('services_read'), serviceController.getGenieACSDiagnosticsResult.bind(serviceController));
+    router.get('/genieacs/devices/:serialNumber/parameters', checkPermission('services_read'), serviceController.getGenieACSDeviceParameters.bind(serviceController));
+    router.post('/genieacs/devices/:serialNumber/parameters/refresh', checkPermission('services_manage'), serviceController.refreshGenieACSParameter.bind(serviceController));
+    router.post('/genieacs/devices/:serialNumber/parameters/set', checkPermission('services_manage'), serviceController.setGenieACSParameter.bind(serviceController));
+    router.post('/genieacs/devices/:serialNumber/parameters/add-object', checkPermission('services_manage'), serviceController.addGenieACSObject.bind(serviceController));
+    router.get('/mac-vendor/:mac', checkAnyPermission(['services_read', 'customer_read']), serviceController.lookupMacVendor.bind(serviceController));
 
     // ==================== SMS OPERATIONS ====================
-    router.get('/aakashsms/credit', checkPermission('services_read'), serviceController.getSmsCredit.bind(serviceController));
-    router.post('/aakashsms/send-bulk', checkPermission('services_manage'), serviceController.sendBulkSms.bind(serviceController));
+    router.get('/aakashsms/credit', checkAnyPermission(['services_read', 'sms_show_credit_header']), serviceController.getSmsCredit.bind(serviceController));
+    router.post('/aakashsms/send-bulk', checkPermission('customer_send_sms'), serviceController.sendBulkSms.bind(serviceController));
 
-    router.get('/sms/credit', checkPermission('services_read'), serviceController.getSmsCredit.bind(serviceController));
-    router.post('/sms/send-bulk', checkPermission('services_manage'), serviceController.sendBulkSms.bind(serviceController));
+    router.get('/sms/credit', checkAnyPermission(['services_read', 'sms_show_credit_header']), serviceController.getSmsCredit.bind(serviceController));
+    router.post('/sms/send-bulk', checkPermission('customer_send_sms'), serviceController.sendBulkSms.bind(serviceController));
     router.post('/sms/campaigns', checkPermission('services_manage'), serviceController.enqueueSmsCampaign.bind(serviceController));
     router.get('/sms/campaigns', checkPermission('services_read'), serviceController.getSmsCampaigns.bind(serviceController));
     router.get('/sms/campaigns/:id/logs', checkPermission('services_read'), serviceController.getSmsCampaignLogs.bind(serviceController));
     router.get('/sms/campaigns/:id/export', checkPermission('services_read'), serviceController.exportSmsCampaignLogs.bind(serviceController));
+
     // ==================== HEALTH CHECK ====================
     router.get('/health', (req, res) => {
         res.json({
@@ -227,7 +225,8 @@ module.exports = (prisma) => {
                 YEASTAR: 'Available',
                 MIKROTIK: 'Available',
                 ESEWA: 'Available',
-                KHALTI: 'Available'
+                KHALTI: 'Available',
+                EXTERNAL_PAYMENT: 'Available'
             }
         });
     });

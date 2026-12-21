@@ -1,72 +1,40 @@
 const express = require('express');
-const {
-    listBillingAccounts,
-    createBillingAccount,
-    updateBillingAccount,
-    listCategories,
-    createCategory,
-    listItems,
-    createItem,
-    listSales,
-    createSale,
-    listPurchases,
-    createPurchase,
-    listExpenses,
-    createExpense,
-    createTransfer,
-    listTransfers,
-    getAccountingDashboard,
-    checkCustomerSubscription
-} = require('../controllers/accounting.controller');
-
+const { ServiceController } = require('../controllers/services.controller');
 const isAuthenticated = require('../middlewares/isAuthenticated');
 const checkPermission = require('../middlewares/checkPermission');
 const checkAnyPermission = require('../middlewares/checkAnyPermission');
 
 module.exports = (prisma) => {
-    const router = express.Router();
+  const router = express.Router();
+  const serviceController = new ServiceController(prisma);
 
-    router.use((req, res, next) => {
-        req.prisma = prisma;
-        next();
-    });
+  router.use(isAuthenticated(prisma));
 
-    router.use(isAuthenticated(prisma));
-    const view = checkAnyPermission(['accounting_view', 'billing_read']);
-    const manage = checkAnyPermission(['accounting_manage', 'billing_update']);
+  const accountingResourcePattern = 'customers|items|sales-invoices|fintag|fintag-category|payment-modes|packages';
+  const accountingRead = checkAnyPermission([
+    'services_read',
+    'nav_services_accounting',
+    'nav_services_tshul',
+    'nav_services_nepurix'
+  ]);
 
-    // Billing Accounts
-    router.get('/accounts', view, listBillingAccounts);
-    router.post('/accounts', manage, createBillingAccount);
-    router.put('/accounts/:id', manage, updateBillingAccount);
+  router.get('/active', accountingRead, serviceController.getActiveAccounting.bind(serviceController));
+  router.get('/dashboard', accountingRead, serviceController.getAccountingDashboard.bind(serviceController));
+  router.get('/customer/:customerId/profile', checkAnyPermission(['customer_read', 'customers_list', 'tab_customer_billing', 'services_read', 'nav_services_accounting', 'nav_services_nepurix', 'nav_services_tshul']), serviceController.getCustomerAccountingProfile.bind(serviceController));
+  router.post('/customer/:customerId/sync', checkAnyPermission(['customer_update', 'services_manage']), serviceController.syncCustomerToAccountingProfile.bind(serviceController));
+  router.post('/customers/revalidate', checkPermission('services_manage'), serviceController.revalidateAccountingCustomers.bind(serviceController));
+  router.get(`/:resource(${accountingResourcePattern})`, accountingRead, serviceController.listAccountingResources.bind(serviceController));
+  router.get(`/:resource(${accountingResourcePattern})/:id`, accountingRead, serviceController.getAccountingResource.bind(serviceController));
+  router.post(`/:resource(${accountingResourcePattern})`, checkPermission('services_manage'), serviceController.createAccountingResource.bind(serviceController));
+  router.put(`/:resource(${accountingResourcePattern})/:id`, checkPermission('services_manage'), serviceController.updateAccountingResource.bind(serviceController));
+  router.delete(`/:resource(${accountingResourcePattern})/:id`, checkPermission('services_manage'), serviceController.deleteAccountingResource.bind(serviceController));
 
-    // Categories & Items
-    router.get('/categories', view, listCategories);
-    router.post('/categories', manage, createCategory);
-    router.get('/items', view, listItems);
-    router.post('/items', manage, createItem);
+  router.get('/:provider/dashboard', accountingRead, serviceController.getAccountingDashboard.bind(serviceController));
+  router.get('/:provider/:resource', accountingRead, serviceController.listAccountingResources.bind(serviceController));
+  router.get('/:provider/:resource/:id', accountingRead, serviceController.getAccountingResource.bind(serviceController));
+  router.post('/:provider/:resource', checkPermission('services_manage'), serviceController.createAccountingResource.bind(serviceController));
+  router.put('/:provider/:resource/:id', checkPermission('services_manage'), serviceController.updateAccountingResource.bind(serviceController));
+  router.delete('/:provider/:resource/:id', checkPermission('services_manage'), serviceController.deleteAccountingResource.bind(serviceController));
 
-    // Sales
-    router.get('/sales', view, listSales);
-    router.post('/sales', manage, createSale);
-
-    // Purchases
-    router.get('/purchases', view, listPurchases);
-    router.post('/purchases', manage, createPurchase);
-
-    // Expenses
-    router.get('/expenses', view, listExpenses);
-    router.post('/expenses', manage, createExpense);
-
-    // Account to Account Transfers
-    router.get('/transfers', view, listTransfers);
-    router.post('/transfers', manage, createTransfer);
-
-    // Customer Subscription Check
-    router.get('/customer-subscription-check/:customerId', view, checkCustomerSubscription);
-
-    // Dashboard & Reports
-    router.get('/dashboard', view, getAccountingDashboard);
-
-    return router;
+  return router;
 };

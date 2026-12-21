@@ -411,8 +411,12 @@ class AsteriskAiAgentService {
         socketStatus = 'unreachable';
       }
     } else {
-      const isListening = (await this.checkPortStatus(agent.audioSocketHost || '127.0.0.1', agent.audioSocketPort)) === 'running';
+      const targetHost = agent.audioSocketHost || '127.0.0.1';
+      const isListening = (await this.checkPortStatus(targetHost, agent.audioSocketPort)) === 'running';
       socketStatus = isListening ? 'listening' : 'stopped';
+      if (!isListening && !lastError) {
+        lastError = `AudioSocket daemon offline on ${targetHost}:${agent.audioSocketPort}`;
+      }
     }
 
     const targetService = agent.systemdServiceName || agent.serviceName;
@@ -476,6 +480,8 @@ class AsteriskAiAgentService {
       runtimeStatus = 'healthy';
     } else if (socketStatus === 'stopped' && (serviceStatus === 'stopped' || serviceStatus === 'inactive') && !agent.enabled) {
       runtimeStatus = 'stopped';
+    } else if (socketStatus === 'stopped' && !lastError) {
+      lastError = `AudioSocket server not reachable at ${agent.audioSocketHost || '127.0.0.1'}:${agent.audioSocketPort}`;
     }
 
     return {

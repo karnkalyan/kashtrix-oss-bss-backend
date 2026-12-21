@@ -1,5 +1,6 @@
-const tokenKeys = ['background','foreground','card','cardForeground','muted','mutedForeground','primary','primaryForeground','secondary','secondaryForeground','accent','accentForeground','border','input','ring','destructive','destructiveForeground','radius','fontSans','fontHeading','sidebar','sidebarForeground','sidebarIconStyle'];
-const colorKeys = new Set(tokenKeys.filter(key => !['radius','fontSans','fontHeading','sidebarIconStyle'].includes(key)));
+const tokenKeys = ['background','foreground','card','cardForeground','muted','mutedForeground','primary','primaryForeground','secondary','secondaryForeground','accent','accentForeground','border','input','ring','destructive','destructiveForeground','radius','fontSans','fontHeading','sidebar','sidebarForeground','sidebarIconStyle','uiStyle'];
+const colorKeys = new Set(tokenKeys.filter(key => !['radius','fontSans','fontHeading','sidebarIconStyle','uiStyle'].includes(key)));
+const validUiStyles = ['soft','materialize','liquid-glass','neumorphism','metronic','adminlte','neobrutal','cyber','editorial','rounded-pill','enterprise','compact-noc','nordic'];
 const safeColor = /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
 const safeSize = /^(?:0|[0-9]+(?:\.[0-9]+)?)(?:px|rem|em|%)$/;
 const safeFont = /^[a-z0-9 ,.'"-]{1,120}$/i;
@@ -28,7 +29,8 @@ const defaultLight = {
   fontHeading: 'Sora, sans-serif',
   sidebar: '#ffffff',
   sidebarForeground: '#0f172a',
-  sidebarIconStyle: 'colored'
+  sidebarIconStyle: 'colored',
+  uiStyle: 'enterprise'
 };
 
 const defaultDark = {
@@ -76,7 +78,8 @@ const purpleLight = {
   fontHeading: 'Sora, sans-serif',
   sidebar: '#ffffff',
   sidebarForeground: '#1b1024',
-  sidebarIconStyle: 'colored'
+  sidebarIconStyle: 'colored',
+  uiStyle: 'soft'
 };
 
 const purpleDark = {
@@ -292,15 +295,219 @@ const crimsonDark = {
   sidebarForeground: '#ffe4e6'
 };
 
+// 7. Frosted Glass Studio
+const glassLight = {
+  background: '#eef2ff',
+  foreground: '#1e1b4b',
+  card: '#ffffff',
+  cardForeground: '#1e1b4b',
+  muted: '#e0e7ff',
+  mutedForeground: '#4338ca',
+  primary: '#4338ca',
+  primaryForeground: '#ffffff',
+  secondary: '#e0e7ff',
+  secondaryForeground: '#312e81',
+  accent: '#06b6d4',
+  accentForeground: '#ffffff',
+  border: '#c7d2fe',
+  input: '#c7d2fe',
+  ring: '#4f46e5',
+  destructive: '#ef4444',
+  destructiveForeground: '#ffffff',
+  radius: '1.125rem',
+  fontSans: 'DM Sans, Inter, sans-serif',
+  fontHeading: 'Sora, sans-serif',
+  sidebar: '#f5f7ff',
+  sidebarForeground: '#1e1b4b',
+  sidebarIconStyle: 'colored',
+  uiStyle: 'glass'
+};
+const glassDark = {
+  ...glassLight,
+  background: '#090d1f',
+  foreground: '#e0e7ff',
+  card: '#111836',
+  cardForeground: '#e0e7ff',
+  muted: '#1e2752',
+  mutedForeground: '#a5b4fc',
+  primary: '#818cf8',
+  primaryForeground: '#090d1f',
+  secondary: '#1e2752',
+  secondaryForeground: '#e0e7ff',
+  accent: '#22d3ee',
+  accentForeground: '#090d1f',
+  border: '#2e3a6e',
+  input: '#2e3a6e',
+  ring: '#818cf8',
+  sidebar: '#060916',
+  sidebarForeground: '#e0e7ff'
+};
+
+// 8. Neo-Brutalist Bold
+const brutalLight = {
+  background: '#fefce8',
+  foreground: '#09090b',
+  card: '#ffffff',
+  cardForeground: '#09090b',
+  muted: '#fef08a',
+  mutedForeground: '#27272a',
+  primary: '#2563eb',
+  primaryForeground: '#ffffff',
+  secondary: '#fde047',
+  secondaryForeground: '#09090b',
+  accent: '#f97316',
+  accentForeground: '#ffffff',
+  border: '#09090b',
+  input: '#09090b',
+  ring: '#2563eb',
+  destructive: '#dc2626',
+  destructiveForeground: '#ffffff',
+  radius: '0px',
+  fontSans: 'Space Grotesk, Inter, sans-serif',
+  fontHeading: 'Space Grotesk, sans-serif',
+  sidebar: '#fef9c3',
+  sidebarForeground: '#09090b',
+  sidebarIconStyle: 'theme',
+  uiStyle: 'neobrutal'
+};
+const brutalDark = {
+  ...brutalLight,
+  background: '#09090b',
+  foreground: '#fafafa',
+  card: '#18181b',
+  cardForeground: '#fafafa',
+  muted: '#27272a',
+  mutedForeground: '#fde047',
+  primary: '#facc15',
+  primaryForeground: '#09090b',
+  secondary: '#27272a',
+  secondaryForeground: '#fafafa',
+  accent: '#38bdf8',
+  accentForeground: '#09090b',
+  border: '#facc15',
+  input: '#facc15',
+  ring: '#facc15',
+  sidebar: '#09090b',
+  sidebarForeground: '#fafafa'
+};
+
+// 9. Nordic Arctic Frost
+const nordicLight = {
+  background: '#f1f5f9',
+  foreground: '#0f172a',
+  card: '#ffffff',
+  cardForeground: '#0f172a',
+  muted: '#e2e8f0',
+  mutedForeground: '#475569',
+  primary: '#0284c7',
+  primaryForeground: '#ffffff',
+  secondary: '#e0f2fe',
+  secondaryForeground: '#0369a1',
+  accent: '#0d9488',
+  accentForeground: '#ffffff',
+  border: '#cbd5e1',
+  input: '#cbd5e1',
+  ring: '#0284c7',
+  destructive: '#e11d48',
+  destructiveForeground: '#ffffff',
+  radius: '0.875rem',
+  fontSans: 'Inter, sans-serif',
+  fontHeading: 'Inter, sans-serif',
+  sidebar: '#f8fafc',
+  sidebarForeground: '#0f172a',
+  sidebarIconStyle: 'monochrome',
+  uiStyle: 'nordic'
+};
+const nordicDark = {
+  ...nordicLight,
+  background: '#0b1219',
+  foreground: '#e2e8f0',
+  card: '#131e29',
+  cardForeground: '#e2e8f0',
+  muted: '#1e2c3a',
+  mutedForeground: '#94a3b8',
+  primary: '#38bdf8',
+  primaryForeground: '#0b1219',
+  secondary: '#1e2c3a',
+  secondaryForeground: '#e2e8f0',
+  accent: '#2dd4bf',
+  accentForeground: '#0b1219',
+  border: '#253545',
+  input: '#253545',
+  ring: '#38bdf8',
+  sidebar: '#070d12',
+  sidebarForeground: '#e2e8f0'
+};
+
+// 10. Sunset Coral Pill Studio
+const coralLight = {
+  background: '#fff7ed',
+  foreground: '#431407',
+  card: '#ffffff',
+  cardForeground: '#431407',
+  muted: '#ffedd5',
+  mutedForeground: '#9a3412',
+  primary: '#ea580c',
+  primaryForeground: '#ffffff',
+  secondary: '#fed7aa',
+  secondaryForeground: '#7c2d12',
+  accent: '#e11d48',
+  accentForeground: '#ffffff',
+  border: '#fed7aa',
+  input: '#fed7aa',
+  ring: '#ea580c',
+  destructive: '#dc2626',
+  destructiveForeground: '#ffffff',
+  radius: '1.25rem',
+  fontSans: 'Plus Jakarta Sans, Inter, sans-serif',
+  fontHeading: 'Sora, sans-serif',
+  sidebar: '#ffffff',
+  sidebarForeground: '#431407',
+  sidebarIconStyle: 'colored',
+  uiStyle: 'rounded-pill'
+};
+const coralDark = {
+  ...coralLight,
+  background: '#170904',
+  foreground: '#ffedd5',
+  card: '#261008',
+  cardForeground: '#ffedd5',
+  muted: '#3b190c',
+  mutedForeground: '#fdba74',
+  primary: '#fb923c',
+  primaryForeground: '#170904',
+  secondary: '#3b190c',
+  secondaryForeground: '#ffedd5',
+  accent: '#fb7185',
+  accentForeground: '#170904',
+  border: '#522210',
+  input: '#522210',
+  ring: '#fb923c',
+  sidebar: '#100603',
+  sidebarForeground: '#ffedd5'
+};
+
 const themed = (light, dark) => ({ light, dark });
 
 const presets = [
-  { name: 'Default UI', description: 'Clean enterprise Kashtrix Slate layout with light responsive sidebar.', tokens: themed(defaultLight, defaultDark) },
-  { name: 'Kashtrix Intelligent Purple', description: 'Signature Kashtrix AI theme combining violet structure and focused magenta accents.', tokens: themed(purpleLight, purpleDark) },
-  { name: 'Cyber Blue NOC', description: 'Telecom operations workspace optimized for high-speed fiber and core network monitoring.', tokens: themed(blueLight, blueDark) },
-  { name: 'Emerald Fiber', description: 'High-availability green theme with high-contrast network status indicators.', tokens: themed(emeraldLight, emeraldDark) },
-  { name: 'Amber Gold Enterprise', description: 'Executive revenue and subscriber billing workspace with rich amber tones.', tokens: themed(amberLight, amberDark) },
-  { name: 'Obsidian Crimson', description: 'High-visibility security operations theme designed for urgent alert management.', tokens: themed(crimsonLight, crimsonDark) },
+  // Original 6 Kashtrix Color Schemas (all preserved)
+  { name: 'Default UI (Kashtrix Slate)', description: 'Original clean enterprise Kashtrix Slate layout with light responsive sidebar.', tokens: themed(defaultLight, defaultDark) },
+  { name: 'Kashtrix Intelligent Purple', description: 'Signature Kashtrix AI deep purple & pink theme with soft elevated cards.', tokens: themed({ ...purpleLight, primary: '#4A1B7A', accent: '#e11d72', uiStyle: 'soft' }, { ...purpleDark, primary: '#8055B3', accent: '#e11d72', uiStyle: 'soft' }) },
+  { name: 'Cyber Blue NOC', description: 'Telecom operations workspace optimized for high-speed fiber and core network monitoring.', tokens: themed({ ...blueLight, uiStyle: 'compact-noc' }, { ...blueDark, uiStyle: 'compact-noc' }) },
+  { name: 'Emerald Fiber', description: 'High-availability green color schema with crisp network status indicators.', tokens: themed({ ...emeraldLight, uiStyle: 'enterprise' }, { ...emeraldDark, uiStyle: 'enterprise' }) },
+  { name: 'Amber Gold Enterprise', description: 'Executive revenue and subscriber billing color schema with rich amber tones.', tokens: themed({ ...amberLight, uiStyle: 'enterprise' }, { ...amberDark, uiStyle: 'enterprise' }) },
+  { name: 'Obsidian Crimson', description: 'High-visibility security operations color schema for urgent alert management.', tokens: themed({ ...crimsonLight, uiStyle: 'enterprise' }, { ...crimsonDark, uiStyle: 'enterprise' }) },
+
+  // Distinct Full-UI Design System Architectures
+  { name: 'Materialize (Material Design)', description: 'Material elevated cards, uppercase raised buttons, bottom-lined inputs, and bold ink tabs.', tokens: themed({ ...defaultLight, background: '#f5f5f5', card: '#ffffff', sidebar: '#ffffff', primary: '#1976d2', accent: '#00bfa5', border: '#e0e0e0', input: '#bdbdbd', fontSans: 'Roboto, Inter, sans-serif', fontHeading: 'Roboto, sans-serif', radius: '0.25rem', uiStyle: 'materialize' }, { ...defaultDark, background: '#121212', card: '#1e1e1e', sidebar: '#181818', primary: '#64b5f6', accent: '#1de9b6', border: '#333333', input: '#555555', fontSans: 'Roboto, Inter, sans-serif', fontHeading: 'Roboto, sans-serif', radius: '0.25rem', uiStyle: 'materialize' }) },
+  { name: 'Liquid Glass (macOS)', description: 'Ambient mesh backdrop with multi-layer frosted glass cards, floating glass sidebar, and glossy pills.', tokens: themed({ ...glassLight, fontSans: 'DM Sans, Inter, sans-serif', fontHeading: 'Plus Jakarta Sans, sans-serif', uiStyle: 'liquid-glass' }, { ...glassDark, fontSans: 'DM Sans, Inter, sans-serif', fontHeading: 'Plus Jakarta Sans, sans-serif', uiStyle: 'liquid-glass' }) },
+  { name: 'Neumorphism (Soft UI)', description: 'Tactile extruded soft-plastic cards, raised buttons, and sunken inset inputs.', tokens: themed({ ...defaultLight, background: '#e4ebf5', card: '#e4ebf5', sidebar: '#e4ebf5', muted: '#dae2ee', border: '#d0dae8', primary: '#5b6af0', fontSans: 'Plus Jakarta Sans, Inter, sans-serif', fontHeading: 'Plus Jakarta Sans, sans-serif', radius: '1.15rem', uiStyle: 'neumorphism' }, { ...defaultDark, background: '#1e222b', card: '#1e222b', sidebar: '#1e222b', muted: '#262b36', border: '#2d3340', primary: '#7c8aff', fontSans: 'Plus Jakarta Sans, Inter, sans-serif', fontHeading: 'Plus Jakarta Sans, sans-serif', radius: '1.15rem', uiStyle: 'neumorphism' }) },
+  { name: 'Metronic Enterprise', description: 'Dark #1e1e2d sidebar, solid soft-fill inputs, royal blue actions, and Poppins UI.', tokens: themed({ ...defaultLight, background: '#f5f8fa', card: '#ffffff', sidebar: '#1e1e2d', sidebarForeground: '#b5b5c3', primary: '#009ef7', accent: '#50cd89', border: '#eff2f5', input: '#f5f8fa', fontSans: 'Poppins, Inter, sans-serif', fontHeading: 'Poppins, sans-serif', radius: '0.475rem', uiStyle: 'metronic' }, { ...defaultDark, background: '#151521', card: '#1e1e2d', sidebar: '#151521', sidebarForeground: '#b5b5c3', primary: '#009ef7', accent: '#50cd89', border: '#2b2b40', input: '#1b1b29', fontSans: 'Poppins, Inter, sans-serif', fontHeading: 'Poppins, sans-serif', radius: '0.475rem', uiStyle: 'metronic' }) },
+  { name: 'AdminLTE Classic', description: 'Dark charcoal #343a40 sidebar, 3px top-accented cards, boxed folder tabs, and dense admin tables.', tokens: themed({ ...defaultLight, background: '#f4f6f9', card: '#ffffff', sidebar: '#343a40', sidebarForeground: '#c2c7d0', primary: '#007bff', accent: '#28a745', border: '#dee2e6', input: '#ced4da', fontSans: 'Inter, sans-serif', fontHeading: 'Inter, sans-serif', radius: '0.25rem', uiStyle: 'adminlte' }, { ...defaultDark, background: '#1a1d20', card: '#212529', sidebar: '#16191c', sidebarForeground: '#c2c7d0', primary: '#3f97ff', accent: '#28a745', border: '#343a40', input: '#495057', fontSans: 'Inter, sans-serif', fontHeading: 'Inter, sans-serif', radius: '0.25rem', uiStyle: 'adminlte' }) },
+  { name: 'Neo-Brutalist Bold', description: '0px razor corners, 2px black borders, hard 4px offset shadows, and bold Space Grotesk type.', tokens: themed(brutalLight, brutalDark) },
+  { name: 'Cyberpunk NOC HUD', description: 'Dark matrix grid, glowing neon borders, monospace telemetry headers, and high-density tables.', tokens: themed({ ...blueLight, background: '#070b14', foreground: '#e0f2fe', card: '#0d1526', cardForeground: '#e0f2fe', sidebar: '#050811', sidebarForeground: '#bae6fd', muted: '#132038', mutedForeground: '#7dd3fc', border: '#1d3557', input: '#1d3557', primary: '#06b6d4', primaryForeground: '#04111a', accent: '#ec4899', radius: '0.15rem', fontSans: 'JetBrains Mono, monospace', fontHeading: 'Space Grotesk, monospace', uiStyle: 'cyber' }, { ...blueDark, background: '#050811', card: '#0b1222', sidebar: '#04060d', primary: '#22d3ee', accent: '#f43f5e', radius: '0.15rem', fontSans: 'JetBrains Mono, monospace', fontHeading: 'Space Grotesk, monospace', uiStyle: 'cyber' }) },
+  { name: 'Editorial Luxury Serif', description: 'Playfair Display serif headings, warm ivory paper canvas, hairline borders, and underlined tabs.', tokens: themed({ ...amberLight, background: '#faf7f2', card: '#ffffff', sidebar: '#f5f0e8', primary: '#92400e', accent: '#b45309', border: '#e5ddd0', radius: '0.125rem', fontSans: 'DM Sans, Inter, sans-serif', fontHeading: 'Playfair Display, Georgia, serif', uiStyle: 'editorial' }, { ...amberDark, background: '#15120e', card: '#1e1a14', sidebar: '#120f0b', primary: '#f59e0b', border: '#332b20', radius: '0.125rem', fontSans: 'DM Sans, Inter, sans-serif', fontHeading: 'Playfair Display, Georgia, serif', uiStyle: 'editorial' }) },
+  { name: 'Sunset Coral Pill', description: 'Plush 28px rounded cards, full-pill buttons/inputs/tabs, and warm Poppins styling.', tokens: themed({ ...coralLight, fontSans: 'Poppins, Inter, sans-serif', fontHeading: 'Poppins, sans-serif', uiStyle: 'rounded-pill' }, { ...coralDark, fontSans: 'Poppins, Inter, sans-serif', fontHeading: 'Poppins, sans-serif', uiStyle: 'rounded-pill' }) },
 ];
 
 function validateMode(input, base) {
@@ -309,7 +516,7 @@ function validateMode(input, base) {
   for (const key of tokenKeys) {
     if (input[key] === undefined) continue;
     const value = String(input[key]).trim();
-    const valid = colorKeys.has(key) ? safeColor.test(value) : key === 'radius' ? safeSize.test(value) : key === 'sidebarIconStyle' ? ['colored', 'theme', 'monochrome'].includes(value) : safeFont.test(value);
+    const valid = colorKeys.has(key) ? safeColor.test(value) : key === 'radius' ? safeSize.test(value) : key === 'sidebarIconStyle' ? ['colored', 'theme', 'monochrome'].includes(value) : key === 'uiStyle' ? validUiStyles.includes(value) : safeFont.test(value);
     if (!valid) throw Object.assign(new Error(`Invalid theme token: ${key}`), { status: 400 });
     next[key] = value;
   }

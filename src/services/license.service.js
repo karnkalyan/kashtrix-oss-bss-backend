@@ -9,6 +9,14 @@ const secureLicense = new SecureLicenseRuntime({
   env: process.env,
 });
 
+const startPromise = secureLicense.start().catch((error) => {
+  console.warn('[License] Failed to load persisted license on startup:', error?.message || error);
+});
+
+async function ensureLicenseStarted() {
+  await startPromise;
+}
+
 async function getStatus() {
   return secureLicense.getPublicStatus();
 }
@@ -42,6 +50,7 @@ function licenseGuard(prisma) {
       return next();
     }
 
+    await ensureLicenseStarted();
     const status = secureLicense.getPublicStatus();
     if (!status.active) {
       return res.status(402).json({
@@ -61,6 +70,7 @@ function licenseGuard(prisma) {
 
 module.exports = {
   secureLicense,
+  ensureLicenseStarted,
   EXPIRED_MESSAGE,
   getHardwareFingerprint,
   getStatus,

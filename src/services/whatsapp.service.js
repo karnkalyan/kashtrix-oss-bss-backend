@@ -47,6 +47,7 @@ function resolveChromeExecutablePath() {
         'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
         'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
         'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        process.env.USERPROFILE ? path.join(process.env.USERPROFILE, '.cache\\puppeteer\\chrome\\win64-146.0.7680.31\\chrome-win64\\chrome.exe') : null,
         process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Google\\Chrome\\Application\\chrome.exe') : null
     ].filter(Boolean);
     for (const cand of winCandidates) {
@@ -71,6 +72,87 @@ function triggerBrowserInstall(onComplete) {
         }
         if (typeof onComplete === 'function') onComplete(error);
     });
+}
+
+const DEFAULT_WHATSAPP_COUNTRY_CODE = '977';
+
+/**
+ * Normalizes a phone number into ordered WhatsApp digit candidates (e.g. adding default country code for local 10-digit numbers).
+ */
+function buildWhatsAppPhoneCandidates(rawPhone, defaultCountryCode = DEFAULT_WHATSAPP_COUNTRY_CODE) {
+    const raw = String(rawPhone || '').trim();
+    let digits = raw.replace(/[^0-9]/g, '');
+    if (!digits) return [];
+    if (digits.startsWith('00')) digits = digits.slice(2);
+    const noLeadingZero = digits.replace(/^0+/, '');
+    const cc = String(defaultCountryCode || DEFAULT_WHATSAPP_COUNTRY_CODE).replace(/[^0-9]/g, '') || '977';
+
+    const candidates = [];
+    const pushUnique = (val) => {
+        if (val && !candidates.includes(val)) candidates.push(val);
+    };
+
+    if (raw.startsWith('+') || noLeadingZero.length > 10) {
+        pushUnique(noLeadingZero);
+        pushUnique(digits);
+    }
+    if (noLeadingZero.length === 10) {
+        pushUnique(`${cc}${noLeadingZero}`);
+        if (cc !== '977') pushUnique(`977${noLeadingZero}`);
+        if (cc !== '91') pushUnique(`91${noLeadingZero}`);
+    }
+    pushUnique(noLeadingZero);
+    pushUnique(digits);
+    return candidates;
+}
+
+/**
+ * Resolves a phone number via WhatsApp Web's getNumberId + getContactLidAndPhone so both @c.us and @lid targets work cleanly.
+ */
+async function resolveWhatsAppWebTargets(client, rawPhone, defaultCountryCode = DEFAULT_WHATSAPP_COUNTRY_CODE) {
+    const candidates = buildWhatsAppPhoneCandidates(rawPhone, defaultCountryCode);
+    const targets = [];
+    const seen = new Set();
+    let checkedAny = false;
+    let foundRegistered = false;
+
+    const addTarget = (id) => {
+        if (id && !seen.has(id)) {
+            seen.add(id);
+            targets.push(id);
+        }
+    };
+
+    for (const candidate of candidates) {
+        let widSerialized = `${candidate}@c.us`;
+        if (typeof client.getNumberId === 'function') {
+            checkedAny = true;
+            const numObj = await client.getNumberId(candidate).catch(() => null);
+            if (!numObj) continue;
+            foundRegistered = true;
+            widSerialized = numObj._serialized || (numObj.user && numObj.server ? `${numObj.user}@${numObj.server}` : widSerialized);
+        }
+
+        if (typeof client.getContactLidAndPhone === 'function') {
+            const lidRows = await client.getContactLidAndPhone([widSerialized]).catch(() => []);
+            const first = Array.isArray(lidRows) ? lidRows[0] : null;
+            if (first?.pn) addTarget(first.pn);
+            addTarget(widSerialized);
+            if (first?.lid) addTarget(first.lid);
+        } else {
+            addTarget(widSerialized);
+        }
+        break;
+    }
+
+    if (checkedAny && !foundRegistered && targets.length === 0) {
+        return { targets: [], notRegistered: true, candidates };
+    }
+
+    if (targets.length === 0 && candidates[0]) {
+        addTarget(`${candidates[0]}@c.us`);
+    }
+    return { targets, notRegistered: false, candidates };
 }
 
 class WhatsAppService {
@@ -221,8 +303,9 @@ class WhatsAppService {
             return acc;
         }, {});
         const provider = settingsObj.whatsappProvider || 'META';
+        const enabled = String(settingsObj.whatsappEnabled || '').toLowerCase() === 'true';
         const explicitlyDisconnected = String(settingsObj.whatsappQrExplicitlyDisconnected || '').toLowerCase() === 'true';
-        if (provider === 'QR' && !qrSessions.has(Number(ispId))) {
+        if (enabled && provider === 'QR' && !qrSessions.has(Number(ispId))) {
             if (explicitlyDisconnected) {
                 intentionalDisconnects.add(Number(ispId));
                 qrSessions.set(Number(ispId), { sessionId: `session_${ispId}`, state: 'DISCONNECTED', qrCode: '', error: 'Disconnected by user', createdAt: Date.now() });
@@ -231,18 +314,46 @@ class WhatsAppService {
             }
         }
         const qrSession = qrSessions.get(Number(ispId));
+        const metaPhoneId = settingsObj.whatsappPhoneNumberId || '';
+        const metaTokenRaw = settingsObj.whatsappAccessToken || '';
+        const qrState = qrSession?.state || 'DISCONNECTED';
+        const connected = enabled && (provider === 'META' ? Boolean(metaPhoneId && metaTokenRaw) : qrState === 'CONNECTED');
         
+        let availableNumbers = [];
+        if (settingsObj.whatsappAvailableNumbers) {
+            try {
+                const parsed = JSON.parse(settingsObj.whatsappAvailableNumbers);
+                if (Array.isArray(parsed)) availableNumbers = parsed;
+            } catch (_) {}
+        }
+
         return {
+            enabled,
+            connected,
             provider, // META or QR
-            metaPhoneId: settingsObj.whatsappPhoneNumberId || '',
+            metaPhoneId,
             metaAccountId: settingsObj.whatsappBusinessAccountId || '',
-            metaToken: settingsObj.whatsappAccessTokenConfigured ? '********' : (settingsObj.whatsappAccessToken || ''),
-            metaTokenRaw: settingsObj.whatsappAccessToken || '',
+            metaToken: settingsObj.whatsappAccessTokenConfigured ? '********' : metaTokenRaw,
+            metaTokenRaw,
+            connectedDisplayPhone: settingsObj.whatsappDisplayPhone || '',
+            verifiedName: settingsObj.whatsappVerifiedName || '',
+            availableNumbers,
             qrSessionId: settingsObj.whatsappQrSessionId || `session_${ispId}`,
-            qrState: qrSession?.state || 'DISCONNECTED',
+            qrState,
             qrCode: qrSession?.qrCode || '',
             qrError: qrSession?.error || '',
-            explicitlyDisconnected
+            explicitlyDisconnected,
+            defaultCountryCode: settingsObj.whatsappCountryCode || DEFAULT_WHATSAPP_COUNTRY_CODE
+        };
+    }
+
+    async getStatus(ispId) {
+        const s = await this.getSettings(ispId);
+        return {
+            enabled: Boolean(s.enabled),
+            connected: Boolean(s.connected),
+            provider: s.provider,
+            qrState: s.qrState
         };
     }
 
@@ -253,6 +364,9 @@ class WhatsAppService {
         const settingsToSave = [];
         const scopedKey = (key) => `${key}:${ispId}`;
         
+        if (config.enabled !== undefined) {
+            settingsToSave.push({ key: scopedKey('whatsappEnabled'), value: String(Boolean(config.enabled)), description: 'Master toggle for WhatsApp notifications & messaging' });
+        }
         if (config.provider !== undefined) {
             settingsToSave.push({ key: scopedKey('whatsappProvider'), value: String(config.provider), description: 'WhatsApp provider: META or QR' });
         }
@@ -264,6 +378,15 @@ class WhatsAppService {
         }
         if (config.metaToken !== undefined && config.metaToken !== '********') {
             settingsToSave.push({ key: scopedKey('whatsappAccessToken'), value: String(config.metaToken), description: 'Meta WhatsApp Access Token' });
+        }
+        if (config.connectedDisplayPhone !== undefined) {
+            settingsToSave.push({ key: scopedKey('whatsappDisplayPhone'), value: String(config.connectedDisplayPhone || ''), description: 'Connected Meta WhatsApp Display Phone' });
+        }
+        if (config.verifiedName !== undefined) {
+            settingsToSave.push({ key: scopedKey('whatsappVerifiedName'), value: String(config.verifiedName || ''), description: 'Connected Meta WhatsApp Verified Name' });
+        }
+        if (Array.isArray(config.availableNumbers)) {
+            settingsToSave.push({ key: scopedKey('whatsappAvailableNumbers'), value: JSON.stringify(config.availableNumbers), description: 'Discovered Meta WhatsApp Phone Numbers' });
         }
 
         const operations = settingsToSave.map(s =>
@@ -331,7 +454,6 @@ class WhatsAppService {
                         '--disable-gpu',
                         '--no-first-run',
                         '--no-zygote',
-                        '--single-process',
                         '--disable-extensions'
                     ]
                 }
@@ -387,7 +509,8 @@ class WhatsAppService {
                     current.error = String(reason || 'WhatsApp disconnected');
                 }
                 whatsappClients.delete(ispId);
-                if (!intentionalDisconnects.has(ispId) && !reconnectTimers.has(ispId)) {
+                const isLogout = String(reason || '').toUpperCase() === 'LOGOUT';
+                if (!isLogout && !intentionalDisconnects.has(ispId) && !reconnectTimers.has(ispId)) {
                     const timer = setTimeout(async () => {
                         reconnectTimers.delete(ispId);
                         if (await this.isExplicitlyDisconnected(ispId)) return;
@@ -484,11 +607,145 @@ class WhatsAppService {
     }
 
     /**
+     * Dispatch automated WhatsApp notifications on real-time events (renew, recharge, new customer, tickets, etc.)
+     */
+    async dispatchEventNotification(db, ispId, {
+        eventKey,
+        aliasKeys = [],
+        customerId = null,
+        phone,
+        vars = {},
+        fallbackText = '',
+        dedupKey = null
+    }) {
+        const clientDb = db || prisma;
+        const cleanRecipient = String(phone || '').trim();
+        if (!cleanRecipient) return { skipped: true, reason: 'MISSING_PHONE' };
+
+        const settings = await this.getSettings(ispId);
+        if (!settings.enabled) return { skipped: true, reason: 'WHATSAPP_DISABLED' };
+
+        const candidateKeys = [eventKey, ...aliasKeys].filter(Boolean);
+        const activeRule = clientDb.notificationEventRule?.findFirst
+            ? await clientDb.notificationEventRule.findFirst({
+                where: { ispId: Number(ispId), eventKey: { in: candidateKeys }, isActive: true },
+                orderBy: { id: 'asc' }
+            }).catch(() => null)
+            : null;
+
+        if (activeRule && !activeRule.sendWhatsApp) {
+            return { skipped: true, reason: 'RULE_WHATSAPP_OFF' };
+        }
+
+        let renderedBody = '';
+        if (activeRule?.whatsappTemplate || activeRule?.smsTemplate) {
+            const tpl = activeRule.whatsappTemplate || activeRule.smsTemplate;
+            renderedBody = String(tpl).replace(/\{\{\s*(\w+)\s*\}\}|\{\s*(\w+)\s*\}/g, (_, k1, k2) => {
+                const key = k1 || k2;
+                const val = vars[key];
+                return val !== undefined && val !== null ? String(val) : '';
+            });
+        } else {
+            try {
+                const { renderTemplate } = require('../utils/templateHelper');
+                const rendered = await renderTemplate(ispId, 'WHATSAPP', eventKey, vars, { body: fallbackText }, clientDb);
+                renderedBody = rendered?.body || fallbackText;
+            } catch (_) {
+                renderedBody = fallbackText;
+            }
+        }
+
+        if (!String(renderedBody || '').trim()) {
+            return { skipped: true, reason: 'EMPTY_MESSAGE' };
+        }
+
+        const finalDedupKey = String(
+            dedupKey || `${eventKey}:${new Date().toISOString().slice(0, 10)}:${String(cleanRecipient).slice(-10)}`
+        ).slice(0, 155);
+
+        if (customerId && clientDb.customerNotificationLog?.findFirst) {
+            const dup = await clientDb.customerNotificationLog.findFirst({
+                where: { ispId: Number(ispId), customerId: Number(customerId), channel: 'WHATSAPP', dedupKey: finalDedupKey },
+                select: { id: true }
+            }).catch(() => null);
+            if (dup) return { skipped: true, reason: 'DUPLICATE_PREVENTED' };
+        }
+
+        let status = 'SENT';
+        let providerResponse = null;
+        try {
+            const res = await this.sendMessage(ispId, cleanRecipient, renderedBody, { automated: true });
+            providerResponse = JSON.stringify(res || { success: true });
+        } catch (err) {
+            status = 'FAILED';
+            providerResponse = err.message;
+        }
+
+        if (customerId && clientDb.customerNotificationLog?.create) {
+            await clientDb.customerNotificationLog.create({
+                data: {
+                    ispId: Number(ispId),
+                    customerId: Number(customerId),
+                    ruleId: activeRule?.id || null,
+                    eventKey: String(eventKey),
+                    channel: 'WHATSAPP',
+                    recipient: cleanRecipient,
+                    subject: null,
+                    message: renderedBody,
+                    dedupKey: finalDedupKey,
+                    status,
+                    providerResponse: providerResponse ? String(providerResponse).slice(0, 2000) : null
+                }
+            }).catch(() => {});
+        }
+
+        return { sent: status === 'SENT', status, eventKey, providerResponse };
+    }
+
+    async sendCustomCustomerMessage(db, ispId, { customerId = null, phone, message, userId = null }) {
+        const clientDb = db || prisma;
+        const cleanPhone = String(phone || '').trim();
+        const text = String(message || '').trim();
+        if (!cleanPhone) throw new Error('Customer phone number is required.');
+        if (!text) throw new Error('Message text is required.');
+
+        const res = await this.sendMessage(ispId, cleanPhone, text, { sentByUserId: userId });
+
+        if (customerId && clientDb.customerNotificationLog?.create) {
+            const dedupKey = `custom:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+            await clientDb.customerNotificationLog.create({
+                data: {
+                    ispId: Number(ispId),
+                    customerId: Number(customerId),
+                    ruleId: null,
+                    eventKey: 'custom_message',
+                    channel: 'WHATSAPP',
+                    recipient: cleanPhone,
+                    subject: null,
+                    message: text,
+                    dedupKey,
+                    status: 'SENT',
+                    providerResponse: JSON.stringify(res || { success: true }).slice(0, 2000)
+                }
+            }).catch(() => {});
+        }
+
+        return { sent: true, ...res };
+    }
+
+    /**
      * Send message using WhatsApp
      */
     async sendMessage(ispId, to, text, options = {}) {
         const settings = await this.getSettings(ispId);
-        const cleanPhone = String(to).replace(/[^0-9]/g, '');
+        if (!settings.enabled && !options.ignoreDisabledSetting) {
+            throw new Error('WhatsApp is currently disabled. Enable WhatsApp from the top navbar or Settings first.');
+        }
+        const candidates = buildWhatsAppPhoneCandidates(to, settings.defaultCountryCode);
+        const cleanPhone = candidates[0] || String(to).replace(/[^0-9]/g, '');
+        if (!cleanPhone) {
+            throw new Error('A valid recipient WhatsApp phone number is required.');
+        }
 
         if (settings.provider === 'META') {
             if (!settings.metaPhoneId || !settings.metaTokenRaw) {
@@ -580,8 +837,30 @@ class WhatsAppService {
             if (whatsappClients.has(ispId)) {
                 try {
                     const client = whatsappClients.get(ispId);
-                    const chatId = `${cleanPhone}@c.us`;
-                    const response = await client.sendMessage(chatId, text);
+                    const resolution = await resolveWhatsAppWebTargets(client, to, settings.defaultCountryCode);
+                    if (resolution.notRegistered || resolution.targets.length === 0) {
+                        throw new Error(`Number ${to} is not registered on WhatsApp (checked ${resolution.candidates.join(', ')}). Include country code if outside +${settings.defaultCountryCode}.`);
+                    }
+
+                    let response = null;
+                    let lastErr = null;
+                    for (const targetChatId of resolution.targets) {
+                        try {
+                            response = await client.sendMessage(targetChatId, text, { sendSeen: false });
+                            lastErr = null;
+                            break;
+                        } catch (attemptErr) {
+                            lastErr = attemptErr;
+                            const errText = String(attemptErr?.message || '');
+                            // Try next resolved target (e.g. @lid fallback) when WhatsApp Web reports missing LID or chat
+                            if (errText.includes('No LID for user') || errText.includes('chat not found')) {
+                                continue;
+                            }
+                            throw attemptErr;
+                        }
+                    }
+                    if (lastErr) throw lastErr;
+
                     const messageId = response?.id?._serialized || response?.id?.id || response?._data?.id?._serialized || null;
                     
                     await prisma.serviceLog.create({
@@ -599,7 +878,7 @@ class WhatsAppService {
                     return { success: true, messageId };
                 } catch (err) {
                     console.error('[WhatsApp QR Send Error]:', err.message);
-                    throw new Error(`WhatsApp Web JS send failed: ${err.message}`);
+                    throw new Error(`WhatsApp send failed: ${err.message}`);
                 }
             }
             throw new Error('WhatsApp reports connected but no live client is available. Generate and scan a new QR code.');
@@ -638,7 +917,7 @@ class WhatsAppService {
                     unreadCount: inbound ? 1 : 0
                 }
             });
-            return await prisma.whatsAppChatMessage.create({
+            const created = await prisma.whatsAppChatMessage.create({
                 data: {
                     ispId: Number(ispId),
                     conversationId: conversation.id,
@@ -652,6 +931,14 @@ class WhatsAppService {
                     createdAt: occurredAt
                 }
             });
+            if (!inbound && global.wsManager?.broadcastToRoom) {
+                global.wsManager.broadcastToRoom(`isp_${ispId}`, 'whatsapp.message.sent', {
+                    phone,
+                    conversationId: conversation.id,
+                    message: created
+                });
+            }
+            return created;
         } catch (error) {
             if (error.code === 'P2002') return null;
             console.error('[WhatsApp Chat Persistence Error]:', error.message);
@@ -729,11 +1016,35 @@ class WhatsAppService {
             if (candidate.triggerType === 'EXACT') return words.some((word) => text === word);
             if (candidate.triggerType === 'CONTAINS' || candidate.triggerType === 'KEYWORD') return words.some((word) => text.includes(word));
             return false;
-        }) || active.find((candidate) => candidate.triggerType === 'DEFAULT');
-        if (!rule) return null;
-        return this.sendMessage(ispId, phone, rule.response, { automated: true });
+        });
+
+        // Route conversational WhatsApp support through Kashtrix AI Omnichannel Engine first!
+        // Falls back to configured DEFAULT keyword rule if omnichannel auto-support is disabled.
+        try {
+            const omnichannel = require('./kashtrix-ai-omnichannel.service');
+            if (!rule) {
+                const aiOutcome = await omnichannel.handleIncomingMessage({
+                    ispId,
+                    channel: 'WHATSAPP',
+                    senderKey: phone,
+                    phone,
+                    text: incomingText
+                });
+                if (aiOutcome?.handled && aiOutcome.reply) {
+                    return this.sendMessage(ispId, phone, aiOutcome.reply, { automated: true });
+                }
+            }
+        } catch (err) {
+            console.error('[WhatsApp Kashtrix AI Error]:', err.message);
+        }
+
+        const matchedRule = rule || active.find((candidate) => candidate.triggerType === 'DEFAULT');
+        if (!matchedRule) return null;
+        return this.sendMessage(ispId, phone, matchedRule.response, { automated: true });
     }
 }
 
 module.exports = new WhatsAppService();
 module.exports.WhatsAppService = WhatsAppService;
+module.exports.buildWhatsAppPhoneCandidates = buildWhatsAppPhoneCandidates;
+module.exports.resolveWhatsAppWebTargets = resolveWhatsAppWebTargets;

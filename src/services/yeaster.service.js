@@ -59,6 +59,7 @@ class YeastarService {
           ispId: ispId,
           service: { code: SERVICE_CODES.YEASTAR },
           isActive: true,
+          isEnabled: true,
           isDeleted: false
         },
         include: {
@@ -2927,6 +2928,7 @@ class YeastarService {
         where: {
           service: { code: 'YEASTAR' },
           isActive: true,
+          isEnabled: true,
           isDeleted: false
         },
         select: { ispId: true }

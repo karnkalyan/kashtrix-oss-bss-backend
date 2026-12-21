@@ -58,116 +58,177 @@ const smsHelper = {
                 phone: data?.phoneNumber || data?.phone || data?.mobile || null
             });
             const prisma = require('../../prisma/client');
+            if (eventType === 'ticket_creation') {
+                const ticketRule = await prisma.notificationEventRule.findFirst({
+                    where: { ispId: Number(ispId), eventKey: 'ticket_creation' },
+                    select: { isActive: true, sendSms: true }
+                }).catch(() => null);
+                if (!ticketRule || !ticketRule.isActive || !ticketRule.sendSms) {
+                    console.log('[smsHelper] ticket_creation SMS skipped (disabled in NotificationEventRule)', { ispId });
+                    return;
+                }
+            }
             const { renderTemplate } = require('./templateHelper');
-            const serviceSettings = await prisma.iSPSettings.findMany({
-                where: { ispId, key: { in: ['enableSmsService', 'smsNotifications'] } }
+            const {
+                resolveRecipientBranchId,
+                resolveBranchSmsPolicyAndClient,
+                renderSmsPlaceholders
+            } = require('./branchSmsHelper');
+
+            const recipientPhone = data?.phoneNumber || data?.phone || data?.mobile || null;
+            const targetBranchId = await resolveRecipientBranchId(prisma, {
+                ispId,
+                branchId: data?.branchId || null,
+                subBranchId: data?.subBranchId || null,
+                customerId: data?.customerId || null,
+                leadId: data?.leadId || null,
+                customerUniqueId: data?.customerUniqueId || null,
+                phone: recipientPhone
             });
-            const settingsObj = serviceSettings.reduce((acc, setting) => {
-                acc[setting.key] = setting.value;
-                return acc;
-            }, {});
-            if (settingsObj.enableSmsService === 'false' || settingsObj.smsNotifications === 'false') {
-                console.log('[smsHelper] SMS skipped because SMS service or SMS notifications are disabled', {
+
+            const branchSms = await resolveBranchSmsPolicyAndClient(prisma, {
+                ispId,
+                branchId: targetBranchId,
+                eventKey: eventType
+            });
+
+            if (!branchSms.allowed) {
+                console.log('[smsHelper] SMS skipped by branch SMS policy', {
                     ispId,
                     eventType,
-                    enableSmsService: settingsObj.enableSmsService,
-                    smsNotifications: settingsObj.smsNotifications
+                    targetBranchId,
+                    reason: branchSms.reason
                 });
                 return;
             }
 
-            const services = await prisma.iSPService.findMany({
-                where: {
-                    ispId,
-                    service: { code: { in: [SERVICE_CODES.AAKASHSMS, SERVICE_CODES.SPARROWSMS] } },
-                    isActive: true,
-                    isEnabled: true,
-                    isDeleted: false
-                },
-                include: {
-                    service: true,
-                    credentials: { where: { isActive: true, isDeleted: false } }
+            // If branch uses ISP's SMS gateway, verify ISP SMS settings & service credentials
+            let client = branchSms.client;
+            let providerCode = branchSms.providerCode;
+            let defaultService = null;
+
+            if (!branchSms.useOwnGateway) {
+                const serviceSettings = await prisma.iSPSettings.findMany({
+                    where: { ispId, key: { in: ['enableSmsService', 'smsNotifications'] } }
+                });
+                const settingsObj = serviceSettings.reduce((acc, setting) => {
+                    acc[setting.key] = setting.value;
+                    return acc;
+                }, {});
+                if (settingsObj.enableSmsService !== 'true' || settingsObj.smsNotifications !== 'true') {
+                    console.log('[smsHelper] SMS skipped because SMS service or SMS notifications are not explicitly enabled', {
+                        ispId,
+                        eventType,
+                        enableSmsService: settingsObj.enableSmsService,
+                        smsNotifications: settingsObj.smsNotifications
+                    });
+                    return;
                 }
-            });
 
-            if (!services || services.length === 0) {
-                console.log('[smsHelper] SMS skipped because no active SMS service is configured', { ispId, eventType });
-                return;
+                const services = await prisma.iSPService.findMany({
+                    where: {
+                        ispId,
+                        service: { code: { in: [SERVICE_CODES.AAKASHSMS, SERVICE_CODES.SPARROWSMS] } },
+                        isActive: true,
+                        isEnabled: true,
+                        isDeleted: false
+                    },
+                    include: {
+                        service: true,
+                        credentials: { where: { isActive: true, isDeleted: false } }
+                    }
+                });
+
+                if (!services || services.length === 0) {
+                    console.log('[smsHelper] SMS skipped because no active SMS service is configured', { ispId, eventType });
+                    return;
+                }
+
+                const configuredServices = services.filter(s => {
+                    return s.credentials.some(c => c.key === 'auth_token' && c.value);
+                });
+
+                if (configuredServices.length === 0) {
+                    console.log('[smsHelper] SMS skipped because no active SMS credentials were found', { ispId, eventType });
+                    return;
+                }
+
+                if (branchSms.providerCode) {
+                    defaultService = configuredServices.find(s => s.service.code === String(branchSms.providerCode).toUpperCase()) || null;
+                }
+                if (!defaultService) {
+                    defaultService = configuredServices.find(s => {
+                        const cfg = s.config && typeof s.config === 'object' ? s.config : {};
+                        return cfg.isDefault === true;
+                    });
+                }
+                if (!defaultService) {
+                    defaultService = configuredServices.find(s => s.service.code === SERVICE_CODES.AAKASHSMS) || configuredServices[0];
+                }
+                providerCode = defaultService.service.code;
+                client = await ServiceFactory.getClient(providerCode, ispId);
+            } else {
+                // Load ISP default service metadata only as fallback template source if branch didn't set a custom template
+                defaultService = await prisma.iSPService.findFirst({
+                    where: {
+                        ispId,
+                        service: { code: { in: [SERVICE_CODES.AAKASHSMS, SERVICE_CODES.SPARROWSMS] } },
+                        isDeleted: false
+                    }
+                }).catch(() => null);
             }
 
-            // Filter to those with valid credentials
-            const configuredServices = services.filter(s => {
-                return s.credentials.some(c => c.key === 'auth_token' && c.value);
-            });
-
-            if (configuredServices.length === 0) {
-                console.log('[smsHelper] SMS skipped because no active SMS credentials were found', { ispId, eventType });
-                return;
-            }
-
-            // Find default service
-            let defaultService = configuredServices.find(s => {
-                const cfg = s.config && typeof s.config === 'object' ? s.config : {};
-                return cfg.isDefault === true;
-            });
-
-            if (!defaultService) {
-                // Default to AAKASHSMS if configured, else first configured
-                defaultService = configuredServices.find(s => s.service.code === SERVICE_CODES.AAKASHSMS) || configuredServices[0];
-            }
-
-            // 2. Check if this specific event is enabled in the config
-            // The config is stored in defaultService.config (JSON)
-            const config = defaultService.config || {};
+            // 2. Resolve event template (Branch custom template -> ISP event config -> DB template)
+            const config = defaultService?.config || {};
             const eventConfig = config.events?.[eventType];
 
-            let templateText = eventConfig?.template || '';
-            const dbTemplate = await renderTemplate(ispId, 'SMS', eventType, data, { body: templateText }, prisma);
-            templateText = dbTemplate.body || templateText;
-
-            if ((!eventConfig || eventConfig.enabled !== false) && templateText) {
-                // Continue with the DB/default template.
+            let templateText = '';
+            if (branchSms.eventOverride?.template) {
+                templateText = branchSms.eventOverride.template;
             } else {
-                console.log('[smsHelper] SMS skipped because event/template is disabled or empty', {
+                templateText = eventConfig?.template || '';
+                const dbTemplate = await renderTemplate(ispId, 'SMS', eventType, data, { body: templateText }, prisma);
+                templateText = dbTemplate.body || templateText;
+                if (eventConfig && eventConfig.enabled === false && !branchSms.eventOverride) {
+                    console.log('[smsHelper] SMS skipped because ISP event is disabled', { ispId, eventType });
+                    return;
+                }
+            }
+
+            if (!templateText) {
+                console.log('[smsHelper] SMS skipped because event/template is empty', {
                     ispId,
                     eventType,
-                    eventEnabled: eventConfig?.enabled,
-                    hasTemplate: Boolean(templateText)
+                    hasTemplate: false
                 });
                 return;
             }
 
-            // 3. Get the client
-            const client = await ServiceFactory.getClient(defaultService.service.code, ispId);
-            
-            // 4. Prepare the message
-            let message = templateText;
-            Object.keys(data).forEach(key => {
-                const value = data[key] !== undefined && data[key] !== null ? data[key] : '';
-                message = message.replace(new RegExp(`{${key}}`, 'g'), value);
-            });
+            // 3. Prepare the message
+            const message = renderSmsPlaceholders(templateText, data || {});
 
-            // 5. Get recipient phone
-            const phone = data.phoneNumber || data.phone || data.mobile;
+            // 4. Get recipient phone
+            const phone = recipientPhone;
             if (!phone) {
                 console.log('[smsHelper] SMS skipped because recipient phone is missing', { ispId, eventType });
                 return;
             }
 
-            // 6. Send
+            // 5. Send
             console.log('[smsHelper] Sending SMS', {
                 ispId,
                 eventType,
-                provider: defaultService.service.code,
+                provider: providerCode,
+                useOwnBranchGateway: Boolean(branchSms.useOwnGateway),
                 phone,
                 messageLength: message.length
             });
             const result = await client.sendSms(phone, message);
-            const normalizedResult = normalizeSmsResult(defaultService.service.code, result);
+            const normalizedResult = normalizeSmsResult(providerCode, result);
             console.log('[smsHelper] SMS send result', {
                 ispId,
                 eventType,
-                provider: defaultService.service.code,
+                provider: providerCode,
                 phone,
                 success: normalizedResult.success,
                 response: normalizedResult.response,

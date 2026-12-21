@@ -1,12 +1,10 @@
 module.exports = {
     SERVICE_CODES: {
-        GEMINI: 'GEMINI',
-        OPENAI: 'OPENAI',
-        ANTHROPIC: 'ANTHROPIC',
         TSHUL: 'TSHUL',
         RADIUS: 'RADIUS',
         ESEWA: 'ESEWA',
         KHALTI: 'KHALTI',
+        NEPALPAY_QR: 'NEPALPAY_QR',
         NETTV: 'NETTV',
         VIANET: 'VIANET',
         YEASTAR: 'YEASTAR',
@@ -22,7 +20,9 @@ module.exports = {
         GENIEACS: 'GENIEACS',
         AAKASHSMS: 'AAKASHSMS',
         SPARROWSMS: 'SPARROWSMS',
-        NEPURIX: 'NEPURIX'
+        KASHTRIX_SMS_GATEWAY: 'KASHTRIX_SMS_GATEWAY',
+        NEPURIX: 'NEPURIX',
+        EXTERNAL_PAYMENT: 'EXTERNAL_PAYMENT'
     },
 
     SERVICE_CATEGORIES: {
@@ -70,6 +70,24 @@ module.exports = {
             { credentialType: 'api_key', key: 'public_key', label: 'Public Key', required: true },
             { credentialType: 'api_key', key: 'secret_key', label: 'Secret Key', isEncrypted: true, required: true },
             { credentialType: 'api_key', key: 'base_url', label: 'Base URL', required: true }
+        ],
+        NEPALPAY_QR: [
+            { credentialType: 'api_key', key: 'merchant_id', label: 'Merchant ID', required: true },
+            { credentialType: 'api_key', key: 'merchant_name', label: 'Merchant Name', required: true },
+            { credentialType: 'api_key', key: 'terminal_id', label: 'Terminal ID', required: false },
+            { credentialType: 'api_key', key: 'acquirer_id', label: 'Acquirer ID', required: false },
+            { credentialType: 'api_key', key: 'merchant_category_code', label: 'MCC (Default 4814)', required: false },
+            { credentialType: 'api_key', key: 'merchant_city', label: 'Merchant City', required: false },
+            { credentialType: 'username_password', key: 'username', label: 'NCHL API Username (Optional)', required: false },
+            { credentialType: 'username_password', key: 'password', label: 'NCHL API Password (Optional)', isEncrypted: true, required: false },
+            { credentialType: 'api_key', key: 'private_key_pem', label: 'RSA Private Key PEM (Optional)', isEncrypted: true, required: false },
+            { credentialType: 'api_key', key: 'base_url', label: 'NCHL API Base URL (Optional)', required: false }
+        ],
+        EXTERNAL_PAYMENT: [
+            { credentialType: 'username_password', key: 'username', label: 'API Username', required: true },
+            { credentialType: 'username_password', key: 'password', label: 'API Password', isEncrypted: true, required: true },
+            { credentialType: 'api_key', key: 'api_key', label: 'API Key (Optional)', required: false },
+            { credentialType: 'api_key', key: 'base_url', label: 'Gateway URL (Optional)', required: false }
         ],
         NETTV: [
             { credentialType: 'api_key', key: 'api_key', label: 'API Key', required: true },
@@ -142,6 +160,10 @@ module.exports = {
             { credentialType: 'api_key', key: 'auth_token', label: 'Auth Token', isEncrypted: true, required: true },
             { credentialType: 'api_key', key: 'sender_id', label: 'Sender ID / Identity', required: true }
         ],
+        KASHTRIX_SMS_GATEWAY: [
+            { credentialType: 'config', key: 'sim_slot', label: 'Default SIM Slot (1 or 2, Optional)', required: false },
+            { credentialType: 'config', key: 'device_id', label: 'Preferred Device ID (Optional)', required: false }
+        ],
         NEPURIX: [
             { credentialType: 'username_password', key: 'username', label: 'Username', required: true },
             { credentialType: 'username_password', key: 'password', label: 'Password', isEncrypted: true, required: true },
@@ -192,6 +214,12 @@ module.exports = {
             requiresBaseUrl: true,
             testEndpoint: '/merchant-transaction/'
         },
+        EXTERNAL_PAYMENT: {
+            defaultApiVersion: 'v1',
+            requiresBaseUrl: false,
+            integrationMode: 'TOKEN_BASED',
+            testEndpoint: '/api/externalpayment/inquiry/:request_id'
+        },
         GENIEACS: {
             defaultApiVersion: 'v1',
             requiresBaseUrl: true,
@@ -206,6 +234,11 @@ module.exports = {
             defaultApiVersion: 'v2',
             requiresBaseUrl: false,
             testEndpoint: '/credit'
+        },
+        KASHTRIX_SMS_GATEWAY: {
+            defaultApiVersion: 'v1',
+            requiresBaseUrl: false,
+            testEndpoint: '/stats'
         },
         NEPURIX: {
             defaultApiVersion: 'v1',
@@ -224,6 +257,8 @@ module.exports = {
         MIKROTIK: ['get_resources', 'get_interfaces', 'get_dhcp_leases', 'create_user', 'get_firewall_rules'],
         ESEWA: ['initiate_payment', 'verify_payment', 'get_transaction_status'],
         KHALTI: ['initiate_payment', 'verify_payment', 'lookup_transaction'],
+        NEPALPAY_QR: ['generate_dynamic_qr', 'check_status', 'confirm_payment'],
+        EXTERNAL_PAYMENT: ['process_payment', 'verify_payment', 'inquiry', 'get_transaction_status'],
         GENIEACS: [
             'get_devices',
             'get_device_by_serial',
@@ -242,6 +277,7 @@ module.exports = {
         ],
         AAKASHSMS: ['send_sms', 'send_bulk_sms', 'check_credit', 'get_report'],
         SPARROWSMS: ['send_sms', 'send_bulk_sms', 'check_credit'],
+        KASHTRIX_SMS_GATEWAY: ['send_sms', 'send_bulk_sms', 'check_credit', 'pair_device'],
         NEPURIX: ['list_customers', 'create_customer', 'create_invoice', 'get_transactions']
     }
 };

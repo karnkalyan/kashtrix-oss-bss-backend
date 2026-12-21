@@ -1,5 +1,36 @@
 const prisma = require('../../prisma/client');
 const { createSystemNotification } = require('../utils/notificationHelper');
+const { getBranchFilter, getAllSubBranchIds } = require('../utils/branchHelper');
+
+function extractAllowedBranchIds(branchFilter) {
+    if (!branchFilter || branchFilter.branchId === undefined || branchFilter.branchId === null) {
+        return null;
+    }
+    if (typeof branchFilter.branchId === 'number') {
+        return [branchFilter.branchId];
+    }
+    if (typeof branchFilter.branchId === 'object' && Array.isArray(branchFilter.branchId.in)) {
+        return branchFilter.branchId.in.map(Number).filter(id => !isNaN(id));
+    }
+    return null;
+}
+
+async function canAccessTicketBranch(req, ticket) {
+    if (!ticket) return false;
+    const branchFilter = await getBranchFilter(req);
+    const allowedIds = extractAllowedBranchIds(branchFilter);
+    if (!allowedIds) return true; // Global role
+    const allowedSet = new Set(allowedIds);
+    const candidateIds = [
+        ticket.branchId,
+        ticket.customer?.branchId,
+        ticket.customer?.subBranchId,
+        ticket.lead?.branchId,
+        ticket.lead?.subBranchId,
+        ticket.createdBy?.branchId,
+    ].filter(v => v !== null && v !== undefined).map(Number);
+    return candidateIds.some(id => allowedSet.has(id));
+}
 
 const DEFAULT_TICKET_TAXONOMY = {
     'New Connection': ['Coverage Check', 'Plan Inquiry', 'New Installation', 'Installation Reschedule', 'Activation Issue'],
@@ -88,6 +119,8 @@ const leadInclude = {
         street: true,
         district: true,
         province: true,
+        branch: { select: { id: true, name: true } },
+        subBranch: { select: { id: true, name: true } },
     }
 };
 
@@ -95,6 +128,8 @@ const customerIncludeBasic = {
     select: {
         id: true,
         customerUniqueId: true,
+        branch: { select: { id: true, name: true } },
+        subBranch: { select: { id: true, name: true } },
         lead: {
             select: {
                 firstName: true,
@@ -147,9 +182,20 @@ function flattenCustomer(ticket) {
         subject = { type: 'GUEST', id: ticket.id, uniqueId: ticket.ticketNumber, firstName: parts[0] || 'Guest', lastName: parts.slice(1).join(' '), email: ticket.contactEmail || '', phoneNumber: ticket.contactPhone || '', address: '' };
     }
 
+    const resolvedBranch =
+        ticket.branch ||
+        ticket.customer?.subBranch ||
+        ticket.customer?.branch ||
+        ticket.lead?.subBranch ||
+        ticket.lead?.branch ||
+        ticket.createdBy?.branch ||
+        null;
+
     const { customer, lead, ...rest } = ticket;
     return {
         ...rest,
+        branch: resolvedBranch,
+        branchId: ticket.branchId || resolvedBranch?.id || null,
         subject
     };
 }
@@ -304,7 +350,8 @@ async function createTicket(req, res, next) {
                     ...(branchId ? {
                         OR: [
                             { branchId },
-                            { userBranches: { some: { branchId } } }
+                            { userBranches: { some: { branchId } } },
+                            { role: { name: { in: ['Administrator', 'Admin', 'Super Admin', 'ISP Admin', 'Global Admin', 'Global Technical', 'Global Support', 'Global Manager', 'Global Field Staff'] } } }
                         ]
                     } : {})
                 },
@@ -346,8 +393,8 @@ async function createTicket(req, res, next) {
             include: {
                 customer: customerIncludeBasic,
                 lead: leadInclude,
-                assignedTo: { select: { id: true, name: true, email: true } },
-                createdBy: { select: { id: true, name: true, email: true } },
+                assignedTo: { select: { id: true, name: true, email: true, role: { select: { name: true } } } },
+                createdBy: { select: { id: true, name: true, email: true, role: { select: { name: true } }, branch: { select: { id: true, name: true } } } },
                 branch: { select: { id: true, name: true } },
             }
         });
@@ -355,6 +402,14 @@ async function createTicket(req, res, next) {
         // Emit WebSocket notification
         const wsManager = req.app.get('webSocketManager');
         if (wsManager) {
+            wsManager.emitEvent('ticket.updated', { ispId, ticket });
+            if (assignedToId) {
+                wsManager.emitEvent('ticket.assigned', {
+                    userId: parseInt(assignedToId),
+                    ispId,
+                    ticket
+                });
+            }
             wsManager.emitEvent('system.notification', {
                 ispId,
                 type: 'info',
@@ -510,53 +565,126 @@ async function createTicket(req, res, next) {
 async function getTickets(req, res, next) {
     try {
         const ispId = req.ispId;
-        const branchId = req.branchId || null;
-        const { page = 1, limit = 20, status, priority, search, customerId } = req.query;
+        const { page = 1, limit = 20, status, priority, search, customerId, branchId: queryBranchId, organizationId, createdById, assignedToId } = req.query;
+
+        const branchFilter = await getBranchFilter(req);
+        const allowedBranchIds = extractAllowedBranchIds(branchFilter);
+        const requestedBranchId = !allowedBranchIds && queryBranchId && String(queryBranchId).toLowerCase() !== 'all'
+            ? parseInt(queryBranchId, 10)
+            : null;
+        const effectiveBranchCondition = allowedBranchIds
+            ? (allowedBranchIds.length === 1 ? allowedBranchIds[0] : { in: allowedBranchIds })
+            : (requestedBranchId && !isNaN(requestedBranchId) ? requestedBranchId : null);
 
         const where = {
             ispId,
             isDeleted: false,
-            AND: [
-                {
-                    OR: [
-                        { customerId: { not: null } },
-                        { leadId: { not: null } },
-                        { contactName: { not: null } }
-                    ]
-                }
-            ],
-            ...(branchId ? { branchId } : {}),
+            AND: [],
             ...(status ? { status } : {}),
             ...(priority ? { priority } : {}),
             ...(customerId ? { customerId: parseInt(customerId) } : {}),
-            ...(search ? {
+        };
+        if (organizationId && String(organizationId).toLowerCase() !== 'all') {
+            const orgIdNum = parseInt(organizationId, 10);
+            if (!isNaN(orgIdNum)) {
+                const childBranches = await req.prisma.branch.findMany({
+                    where: { ispId, parentId: orgIdNum, isDeleted: false },
+                    select: { id: true }
+                });
+                const orgIds = [orgIdNum, ...childBranches.map(b => b.id)];
+                const orgCond = orgIds.length === 1 ? orgIds[0] : { in: orgIds };
+                where.AND.push({
+                    OR: [
+                        { branchId: orgCond },
+                        { customer: { branchId: orgCond } },
+                        { customer: { subBranchId: orgCond } },
+                        { lead: { branchId: orgCond } },
+                        { lead: { subBranchId: orgCond } },
+                        { createdBy: { branchId: orgCond } }
+                    ]
+                });
+            }
+        }
+        if (createdById && String(createdById).toLowerCase() !== 'all') {
+            const cId = parseInt(createdById, 10);
+            if (!isNaN(cId)) where.AND.push({ createdById: cId });
+        }
+        if (assignedToId && String(assignedToId).toLowerCase() !== 'all') {
+            if (String(assignedToId).toLowerCase() === 'unassigned') {
+                where.AND.push({ assignedToId: null });
+            } else {
+                const aId = parseInt(assignedToId, 10);
+                if (!isNaN(aId)) where.AND.push({ assignedToId: aId });
+            }
+        }
+        if (effectiveBranchCondition) {
+            where.AND.push({
+                OR: [
+                    { branchId: effectiveBranchCondition },
+                    { customer: { branchId: effectiveBranchCondition } },
+                    { customer: { subBranchId: effectiveBranchCondition } },
+                    { lead: { branchId: effectiveBranchCondition } },
+                    { lead: { subBranchId: effectiveBranchCondition } },
+                    { createdBy: { branchId: effectiveBranchCondition } }
+                ]
+            });
+        }
+        if (search) {
+            where.AND.push({
                 OR: [
                     { title: { contains: search } },
                     { ticketNumber: { contains: search } },
                     { description: { contains: search } },
+                    { contactName: { contains: search } },
+                    { customer: { customerUniqueId: { contains: search } } },
+                    { customer: { lead: { firstName: { contains: search } } } },
+                    { customer: { lead: { lastName: { contains: search } } } },
                 ]
-            } : {}),
-        };
+            });
+        }
 
-        const roleName = String(req.user?.role || '').toLowerCase();
-        const isAdmin = roleName === 'administrator' || roleName === 'admin' || roleName === 'isp admin';
+        const roleName = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+        const deptName = String(req.user?.department?.name || '').trim().toLowerCase();
+        const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+        const isGlobalRole =
+            [
+                'administrator',
+                'admin',
+                'super admin',
+                'superadmin',
+                'super_admin',
+                'isp_admin',
+                'isp admin',
+                'global',
+                'global manager'
+            ].includes(roleName) ||
+            roleName.startsWith('global ') ||
+            roleName.startsWith('global_');
+        const isFieldStaff = roleName.includes('field staff') || roleName.includes('field_staff');
+        const isSupportUser = deptName.includes('support') || roleName.includes('support');
+        const isTechnicalUser = !isGlobalRole && !isSupportUser && (deptName.includes('tech') || roleName.includes('tech'));
+        const isAdminOrSupport =
+            isGlobalRole ||
+            (!isTechnicalUser && !isFieldStaff && (
+                roleName === 'branch admin' ||
+                roleName === 'sub branch admin' ||
+                roleName.includes('manager') ||
+                isSupportUser ||
+                userPerms.includes('tickets_read')
+            ));
 
-        if (!isAdmin) {
+        if (!isAdminOrSupport) {
             const userId = req.user?.id;
             let categories = [];
 
-            if (roleName.includes('field')) {
+            if (isFieldStaff || isTechnicalUser) {
                 where.AND.push({ assignedToId: userId });
-            } else if (roleName.includes('tech')) {
-                categories = ['technical', 'connectivity'];
-            } else if (roleName.includes('support')) {
-                categories = null; // Sees all unassigned
             } else if (roleName.includes('marketing') || roleName.includes('sales')) {
                 categories = ['billing', 'account'];
             }
 
-            if (roleName.includes('field')) {
-                // Field staff only see tickets explicitly assigned to them.
+            if (isFieldStaff || isTechnicalUser) {
+                // Field staff and technical users only see tickets explicitly assigned to them.
             } else if (categories === null) {
                 where.AND.push({
                     OR: [
@@ -578,10 +706,14 @@ async function getTickets(req, res, next) {
                 });
             } else {
                 where.AND.push({
-                    assignedToId: userId
+                    OR: [
+                        { assignedToId: userId },
+                        { createdById: userId }
+                    ]
                 });
             }
         }
+        if (where.AND.length === 0) delete where.AND;
 
         const [tickets, total] = await Promise.all([
             req.prisma.ticket.findMany({
@@ -589,8 +721,8 @@ async function getTickets(req, res, next) {
                 include: {
                     customer: customerIncludeBasic,
                     lead: leadInclude,
-                    assignedTo: { select: { id: true, name: true, email: true } },
-                    createdBy: { select: { id: true, name: true, email: true } },
+                    assignedTo: { select: { id: true, name: true, email: true, role: { select: { name: true } } } },
+                    createdBy: { select: { id: true, name: true, email: true, role: { select: { name: true } }, branch: { select: { id: true, name: true } } } },
                     branch: { select: { id: true, name: true } },
                 },
                 orderBy: { createdAt: 'desc' },
@@ -635,8 +767,8 @@ async function getTicketById(req, res, next) {
             include: {
                 customer: customerInclude,
                 lead: leadInclude,
-                assignedTo: { select: { id: true, name: true, email: true } },
-                createdBy: { select: { id: true, name: true, email: true } },
+                assignedTo: { select: { id: true, name: true, email: true, role: { select: { name: true } } } },
+                createdBy: { select: { id: true, name: true, email: true, role: { select: { name: true } }, branch: { select: { id: true, name: true } } } },
                 branch: { select: { id: true, name: true } },
                 tasks: {
                     include: {
@@ -650,6 +782,8 @@ async function getTicketById(req, res, next) {
         });
 
         if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+        const canAccess = await canAccessTicketBranch(req, ticket);
+        if (!canAccess) return res.status(404).json({ error: 'Ticket not found in your branch' });
         
         let comments = await req.prisma.ticketComment.findMany({
             where: { ticketId: ticket.id },
@@ -690,19 +824,72 @@ async function getTicketById(req, res, next) {
 async function updateTicket(req, res, next) {
     try {
         const { id } = req.params;
-        const { title, description, status, priority, category, assignedToId, resolution, ticketTypeId, departmentId } = req.body;
+        const { title, description, status, priority, category, assignedToId, resolution, ticketTypeId, departmentId, branchId, targetBranchId } = req.body;
 
-        const existing = await req.prisma.ticket.findFirst({ where: { id: parseInt(id), ispId: req.ispId, isDeleted: false } });
-        if (!existing || (req.branchId && existing.branchId !== req.branchId)) return res.status(404).json({ error: 'Ticket not found in your branch' });
+        const existing = await req.prisma.ticket.findFirst({
+            where: { id: parseInt(id), ispId: req.ispId, isDeleted: false },
+            include: {
+                customer: { select: { id: true, branchId: true, subBranchId: true } },
+                lead: { select: { id: true, branchId: true, subBranchId: true } },
+                createdBy: { select: { id: true, branchId: true } }
+            }
+        });
+        if (!existing) return res.status(404).json({ error: 'Ticket not found' });
+        const hasBranchAccess = await canAccessTicketBranch(req, existing);
+        if (!hasBranchAccess) return res.status(404).json({ error: 'Ticket not found in your branch' });
 
-        const userRoleName = String(req.user?.role || '').toLowerCase();
+        const resolvedTicketBranchId = existing.branchId || existing.customer?.subBranchId || existing.customer?.branchId || existing.lead?.subBranchId || existing.lead?.branchId || null;
+        const incomingBranchId = targetBranchId !== undefined ? targetBranchId : branchId;
+        const nextBranchId = (incomingBranchId !== undefined && !req.branchId)
+            ? (incomingBranchId ? Number(incomingBranchId) : null)
+            : resolvedTicketBranchId;
+
+        const userRoleName = String(req.user?.role || '').trim().toLowerCase();
+        const userDeptName = String(req.user?.department?.name || '').trim().toLowerCase();
         const isFieldStaff = userRoleName.includes('field staff') || userRoleName.includes('field_staff');
-        if (isFieldStaff && status !== undefined && status === 'CLOSED') {
-            return res.status(403).json({ error: 'Field staff are not authorized to close tickets.' });
+        const isTechnicalUser = userDeptName.includes('tech') || (!userDeptName && userRoleName.includes('tech'));
+        const isSupportUser = userDeptName.includes('support') || (!userDeptName && userRoleName.includes('support'));
+        const isTopAdmin = ['administrator', 'admin', 'super admin', 'superadmin', 'isp admin', 'isp_admin', 'global admin', 'global_admin'].includes(userRoleName) && !isTechnicalUser;
+        if (status !== undefined && status === 'CLOSED') {
+            if (isFieldStaff || isTechnicalUser || (!isSupportUser && !isTopAdmin)) {
+                return res.status(403).json({
+                    error: isTechnicalUser
+                        ? 'Technical department users can only resolve tickets, not close them. Only Support department can close tickets.'
+                        : 'Only Support department users or administrators are authorized to close tickets.'
+                });
+            }
         }
         if (assignedToId) {
-            const assignee = await req.prisma.user.findFirst({ where: { id: Number(assignedToId), ispId: req.ispId, isDeleted: false, ...(existing.branchId ? { OR: [{ branchId: existing.branchId }, { userBranches: { some: { branchId: existing.branchId } } }] } : {}) } });
-            if (!assignee) return res.status(400).json({ error: 'Assignee must be a user of the ticket branch' });
+            let relatedBranchIds = [];
+            if (nextBranchId) {
+                const subIds = await getAllSubBranchIds(req.prisma, nextBranchId).catch(() => [nextBranchId]);
+                const branchRow = await req.prisma.branch.findUnique({
+                    where: { id: nextBranchId },
+                    select: { id: true, parentId: true }
+                }).catch(() => null);
+                relatedBranchIds = Array.from(new Set([
+                    nextBranchId,
+                    ...subIds,
+                    ...(branchRow?.parentId ? [branchRow.parentId] : [])
+                ].filter(Boolean)));
+            }
+            const assignee = await req.prisma.user.findFirst({
+                where: {
+                    id: Number(assignedToId),
+                    ispId: req.ispId,
+                    isDeleted: false,
+                    ...(relatedBranchIds.length > 0 ? {
+                        OR: [
+                            { branchId: { in: relatedBranchIds } },
+                            { branchId: null },
+                            { userBranches: { some: { branchId: { in: relatedBranchIds } } } },
+                            { role: { name: { contains: 'Global' } } },
+                            { role: { name: { in: ['Administrator', 'Admin', 'Super Admin', 'ISP Admin'] } } }
+                        ]
+                    } : {})
+                }
+            });
+            if (!assignee) return res.status(400).json({ error: 'Assignee must be a user of the ticket branch or global staff' });
         }
 
         const updateData = {};
@@ -715,10 +902,14 @@ async function updateTicket(req, res, next) {
         if (resolution !== undefined) updateData.resolution = resolution;
         if (ticketTypeId !== undefined) updateData.ticketTypeId = ticketTypeId ? Number(ticketTypeId) : null;
         if (departmentId !== undefined) updateData.departmentId = departmentId ? Number(departmentId) : null;
+        if (incomingBranchId !== undefined && !req.branchId) updateData.branchId = nextBranchId;
         if ((status === 'IN_PROGRESS' || resolution) && !existing.firstRespondedAt) updateData.firstRespondedAt = new Date();
 
         if (status === 'RESOLVED' || status === 'CLOSED') {
             updateData.resolvedAt = new Date();
+        } else if (status === 'OPEN' || status === 'IN_PROGRESS') {
+            updateData.resolvedAt = null;
+            updateData.closeDueAt = null;
         }
         if (status === 'RESOLVED') {
             const targetPriority = priority || existing.priority;
@@ -749,13 +940,22 @@ async function updateTicket(req, res, next) {
             data: updateData,
             include: {
                 customer: customerIncludeBasic,
-                assignedTo: { select: { id: true, name: true, email: true } },
+                assignedTo: { select: { id: true, name: true, email: true, role: { select: { name: true } } } },
+                createdBy: { select: { id: true, name: true, email: true, role: { select: { name: true } }, branch: { select: { id: true, name: true } } } },
             },
         });
 
         // Emit WebSocket notification
         const wsManager = req.app.get('webSocketManager');
         if (wsManager) {
+            wsManager.emitEvent('ticket.updated', { ispId: ticket.ispId, ticket });
+            if (assignedToId !== undefined && Number(assignedToId) !== existing.assignedToId && assignedToId) {
+                wsManager.emitEvent('ticket.assigned', {
+                    userId: Number(assignedToId),
+                    ispId: ticket.ispId,
+                    ticket
+                });
+            }
             wsManager.emitEvent('system.notification', {
                 ispId: ticket.ispId,
                 type: 'info',
@@ -970,7 +1170,25 @@ async function saveSlaPolicy(req, res, next) {
 
 async function getTicketDashboard(req, res, next) {
     try {
-        const where = { ispId: req.ispId, isDeleted: false, ...(req.branchId ? { branchId: req.branchId } : {}) };
+        const branchFilter = await getBranchFilter(req);
+        const allowedBranchIds = extractAllowedBranchIds(branchFilter);
+        const branchCond = allowedBranchIds
+            ? (allowedBranchIds.length === 1 ? allowedBranchIds[0] : { in: allowedBranchIds })
+            : null;
+        const where = {
+            ispId: req.ispId,
+            isDeleted: false,
+            ...(branchCond ? {
+                OR: [
+                    { branchId: branchCond },
+                    { customer: { branchId: branchCond } },
+                    { customer: { subBranchId: branchCond } },
+                    { lead: { branchId: branchCond } },
+                    { lead: { subBranchId: branchCond } },
+                    { createdBy: { branchId: branchCond } }
+                ]
+            } : {})
+        };
         const [statusRows, priorityRows, typeRows, total] = await Promise.all([
             req.prisma.ticket.groupBy({ by: ['status'], where, _count: true }),
             req.prisma.ticket.groupBy({ by: ['priority'], where, _count: true }),

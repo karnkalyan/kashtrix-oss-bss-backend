@@ -7,10 +7,13 @@ const { NetTVClient } = require('../../services/nettvClient');
 const { MikrotikClient } = require('../../services/mikrotikClient');
 const { EsewaClient } = require('../../services/esewa.services');
 const { KhaltiClient } = require('../../services/khalti.services');
+const { NepalPayQrClient } = require('../../services/nepalpay.service');
 const { GenieACSClient } = require('../../services/genieacs.service');
 const { AakashSmsClient } = require('../../services/akashsms.service');
 const { SparrowSmsClient } = require('../../services/sparrowsms.service');
-const { SERVICE_CODES } = require('../serviceConstants');
+const { KashtrixSmsGatewayClient } = require('../../services/kashtrixSmsGatewayClient');
+const { ExternalPaymentClient } = require('../../services/externalPayment.service');
+const { SERVICE_CODES, SERVICE_CATEGORIES } = require('../serviceConstants');
 const prisma = require('../../../prisma/client');
 
 class ServiceFactory {
@@ -55,6 +58,9 @@ class ServiceFactory {
                 case SERVICE_CODES.KHALTI:
                     return await KhaltiClient.create(ispId);
 
+                case SERVICE_CODES.NEPALPAY_QR:
+                    return await NepalPayQrClient.create(ispId);
+
                 case SERVICE_CODES.GENIEACS: // Added
                     return await GenieACSClient.create(ispId, prismaClient);
 
@@ -63,6 +69,12 @@ class ServiceFactory {
 
                 case SERVICE_CODES.SPARROWSMS:
                     return await SparrowSmsClient.create(ispId);
+
+                case SERVICE_CODES.KASHTRIX_SMS_GATEWAY:
+                    return await KashtrixSmsGatewayClient.create(ispId);
+
+                case SERVICE_CODES.EXTERNAL_PAYMENT:
+                    return await ExternalPaymentClient.create(ispId);
 
                 // Add more service clients as needed
 
@@ -112,6 +124,9 @@ class ServiceFactory {
                 case SERVICE_CODES.KHALTI:
                     return await KhaltiClient.getServiceStatus(ispId);
 
+                case SERVICE_CODES.NEPALPAY_QR:
+                    return await NepalPayQrClient.getServiceStatus(ispId);
+
                 case SERVICE_CODES.GENIEACS: // Added
                     return await GenieACSClient.getServiceStatus(ispId, prismaClient);
 
@@ -120,6 +135,12 @@ class ServiceFactory {
 
                 case SERVICE_CODES.SPARROWSMS:
                     return await SparrowSmsClient.getServiceStatus(ispId);
+
+                case SERVICE_CODES.KASHTRIX_SMS_GATEWAY:
+                    return await KashtrixSmsGatewayClient.getServiceStatus(ispId);
+
+                case SERVICE_CODES.EXTERNAL_PAYMENT:
+                    return await ExternalPaymentClient.getServiceStatus(ispId);
 
                 default:
                     return {
@@ -292,6 +313,11 @@ class ServiceFactory {
                                 Object.assign(status, sparrowStatus);
                                 break;
 
+                            case SERVICE_CODES.KASHTRIX_SMS_GATEWAY:
+                                const ktxSmsStatus = await KashtrixSmsGatewayClient.getServiceStatus(ispId);
+                                Object.assign(status, ktxSmsStatus);
+                                break;
+
                             default:
                                 // For other services, just mark as configured
                                 status.message = 'Service configured - Detailed status not available';
@@ -312,18 +338,72 @@ class ServiceFactory {
     }
 
     /**
-     * Get active or default billing service clients
-     * @returns {Promise<Array<{code: string, client: Object}>>} array of active clients
+     * Check if a specific service is enabled and configured for an ISP
+     * @param {string} serviceCode
+     * @param {number} ispId
+     * @param {Object} prismaClient
+     * @returns {Promise<boolean>}
      */
-    static async getActiveBillingClients(ispId, prismaClient = prisma) {
+    static async isServiceEnabled(serviceCode, ispId, prismaClient = prisma) {
+        if (!ispId || !serviceCode) return false;
+        try {
+            const ispService = await prismaClient.iSPService.findFirst({
+                where: {
+                    ispId: Number(ispId),
+                    service: { code: serviceCode, isActive: true, isDeleted: false },
+                    isActive: true,
+                    isEnabled: true,
+                    isDeleted: false
+                },
+                include: {
+                    credentials: {
+                        where: { isActive: true, isDeleted: false }
+                    }
+                }
+            });
+            return Boolean(ispService && ispService.baseUrl && ispService.credentials && ispService.credentials.length > 0);
+        } catch (error) {
+            console.error(`[ServiceFactory] Error checking if service ${serviceCode} is enabled:`, error.message);
+            return false;
+        }
+    }
+
+    /**
+     * Resolve the single active/default service + client for a service category
+     * (e.g., BILLING/ACCOUNTING or VOIP), repairing isDefault flags when needed.
+     * @returns {Promise<{code: string, name: string, category: string, ispService: Object, client: Object} | null>}
+     */
+    static async getActiveServiceByCategory(ispId, categories = [], prismaClient = prisma, options = {}) {
         if (!ispId) {
-            throw new Error('ISP ID is required to fetch active billing clients.');
+            throw new Error('ISP ID is required to fetch active category service.');
         }
 
-        const billingServices = await prismaClient.iSPService.findMany({
+        const {
+            fallbackCodes = [],
+            requireBaseUrl = false,
+            requireCredentials = true,
+            includeClient = true
+        } = options;
+
+        const validCategories = new Set(Object.values(SERVICE_CATEGORIES));
+        const categoryList = (Array.isArray(categories) ? categories : [categories])
+            .map((c) => String(c || '').toUpperCase())
+            .filter((c) => validCategories.has(c));
+        const serviceWhere = {
+            isActive: true,
+            isDeleted: false,
+            OR: [
+                ...(categoryList.length > 0 ? [{ category: { in: categoryList } }] : []),
+                ...(fallbackCodes.length > 0 ? [{ code: { in: fallbackCodes } }] : [])
+            ]
+        };
+
+        const matchingServices = await prismaClient.iSPService.findMany({
             where: {
-                ispId: ispId,
-                service: { code: { in: [SERVICE_CODES.TSHUL, SERVICE_CODES.NEPURIX] } },
+                ispId: Number(ispId),
+                service: serviceWhere,
+                isActive: true,
+                isEnabled: true,
                 isDeleted: false
             },
             include: {
@@ -331,44 +411,94 @@ class ServiceFactory {
                 credentials: {
                     where: { isActive: true, isDeleted: false }
                 }
-            }
+            },
+            orderBy: { id: 'asc' }
         });
 
-        const activeServices = billingServices.filter(s => s.isActive && s.isEnabled);
-        const clients = [];
+        const activeServices = matchingServices.filter((s) => {
+            if (!s.isActive || !s.isEnabled) return false;
+            if (requireBaseUrl && !s.baseUrl) return false;
+            if (requireCredentials && (!Array.isArray(s.credentials) || s.credentials.length === 0)) return false;
+            return true;
+        });
 
-        if (activeServices.length > 0) {
-            // Accounting providers are mutually exclusive. Select exactly one
-            // enabled default and repair legacy configurations that have no
-            // default (or more than one default) while loading the provider.
-            const defaultServices = activeServices.filter(s => {
-                const config = s.config && typeof s.config === 'object' ? s.config : {};
-                return config.isDefault === true;
-            });
-            const selectedService = defaultServices[0] || activeServices[0];
+        if (activeServices.length === 0) {
+            return null;
+        }
 
-            if (defaultServices.length !== 1) {
-                await Promise.all(activeServices.map(service => {
-                    const currentConfig = service.config && typeof service.config === 'object' ? service.config : {};
-                    const shouldBeDefault = service.id === selectedService.id;
-                    if (currentConfig.isDefault === shouldBeDefault) return Promise.resolve();
-                    return prismaClient.iSPService.update({
-                        where: { id: service.id },
-                        data: { config: { ...currentConfig, isDefault: shouldBeDefault } }
-                    });
-                }));
-            }
-            for (const service of [selectedService]) {
-                try {
-                    const client = await this.getClient(service.service.code, ispId, prismaClient);
-                    clients.push({ code: service.service.code, client });
-                } catch (err) {
-                    console.error(`[ServiceFactory] Failed to initialize active client for ${service.service.code}:`, err.message);
-                }
+        const defaultServices = activeServices.filter((s) => {
+            const config = s.config && typeof s.config === 'object' ? s.config : {};
+            return config.isDefault === true;
+        });
+        const selectedService = defaultServices[0] || activeServices[0];
+
+        if (defaultServices.length !== 1) {
+            await Promise.all(activeServices.map((service) => {
+                const currentConfig = service.config && typeof service.config === 'object' ? service.config : {};
+                const shouldBeDefault = service.id === selectedService.id;
+                if (currentConfig.isDefault === shouldBeDefault) return Promise.resolve();
+                return prismaClient.iSPService.update({
+                    where: { id: service.id },
+                    data: { config: { ...currentConfig, isDefault: shouldBeDefault } }
+                });
+            }));
+        }
+
+        const code = selectedService.service?.code;
+        let client = null;
+        if (includeClient && code) {
+            try {
+                client = await this.getClient(code, Number(ispId), prismaClient);
+            } catch (err) {
+                console.error(`[ServiceFactory] Failed to initialize active client for ${code}:`, err.message);
             }
         }
 
-        return clients;
+        return {
+            code,
+            name: selectedService.service?.name || code,
+            category: selectedService.service?.category || categoryList[0] || 'OTHER',
+            ispService: selectedService,
+            client
+        };
+    }
+
+    /**
+     * Get the single active/default accounting service & client for an ISP
+     */
+    static async getActiveAccountingService(ispId, prismaClient = prisma, options = {}) {
+        return this.getActiveServiceByCategory(ispId, [SERVICE_CATEGORIES.BILLING], prismaClient, {
+            fallbackCodes: [SERVICE_CODES.TSHUL, SERVICE_CODES.NEPURIX],
+            requireBaseUrl: true,
+            requireCredentials: true,
+            includeClient: true,
+            ...options
+        });
+    }
+
+    /**
+     * Get the single active/default VoIP service & client for an ISP
+     */
+    static async getActiveVoipService(ispId, prismaClient = prisma, options = {}) {
+        return this.getActiveServiceByCategory(ispId, [SERVICE_CATEGORIES.VOIP || 'VOIP'], prismaClient, {
+            fallbackCodes: [SERVICE_CODES.ASTERISK, SERVICE_CODES.YEASTAR],
+            requireBaseUrl: false,
+            requireCredentials: false,
+            includeClient: false,
+            ...options
+        });
+    }
+
+    /**
+     * Get active or default billing/accounting service clients
+     * @returns {Promise<Array<{code: string, client: Object}>>} array of active clients
+     */
+    static async getActiveBillingClients(ispId, prismaClient = prisma) {
+        const active = await this.getActiveAccountingService(ispId, prismaClient);
+        if (!active || !active.client) {
+            return [];
+        }
+        return [{ code: active.code, client: active.client }];
     }
 
     /**
@@ -377,9 +507,9 @@ class ServiceFactory {
     static validateServiceConfig(serviceCode, config) {
         const errors = [];
         const integrationMode = String(config?.config?.integrationMode || config?.integrationMode || '').toUpperCase();
-        const isEsewaTokenBased = serviceCode === SERVICE_CODES.ESEWA && integrationMode === 'TOKEN_BASED';
+        const isTokenBased = (serviceCode === SERVICE_CODES.ESEWA || serviceCode === SERVICE_CODES.EXTERNAL_PAYMENT) && integrationMode === 'TOKEN_BASED';
 
-        if (!config.baseUrl && !isEsewaTokenBased) {
+        if (!config.baseUrl && !isTokenBased) {
             errors.push('baseUrl is required');
         }
 
@@ -502,6 +632,13 @@ class ServiceFactory {
                 description: 'Digital payment gateway',
                 icon: '💸',
                 documentation: 'https://khalti.com'
+            },
+            NEPALPAY_QR: {
+                name: 'NEPALPAY QR',
+                category: 'PAYMENT',
+                description: 'NEPALPAY Dynamic QR (NCHL / connectIPS)',
+                icon: '📱',
+                documentation: 'https://doc.connectips.com/docs/category/-2-nepalpay-qr'
             }
         };
 

@@ -60,6 +60,10 @@ async function createOneTimeCharge(req, res, next) {
       isTscApplicable,
       forPackageCreation,
       isRenewal,
+      isDropWireDynamic,
+      itemType,
+      allowDiscount,
+      inventoryItemGroup,
       applicablePackageIds = []
     } = req.body;
 
@@ -87,6 +91,10 @@ async function createOneTimeCharge(req, res, next) {
         amount: amount !== undefined && amount !== null && amount !== '' ? parseFloat(amount) : null,
         forPackageCreation: Boolean(forPackageCreation),
         isRenewal: Boolean(isRenewal),
+        isDropWireDynamic: Boolean(isDropWireDynamic),
+        itemType: itemType ? String(itemType).trim().toUpperCase() : 'OTHER',
+        allowDiscount: Boolean(allowDiscount),
+        inventoryItemGroup: inventoryItemGroup ? String(inventoryItemGroup).trim() : null,
         code: cleanCode,
         isTaxable: Boolean(isTaxable),
         isTscApplicable: Boolean(isTscApplicable),
@@ -188,7 +196,7 @@ async function updateOneTimeCharge(req, res, next) {
       select: { referenceId: true }
     });
 
-    const { name, description, amount, ispId, isTaxable, isTscApplicable, forPackageCreation, isRenewal, applicablePackageIds = [] } = req.body;
+    const { name, description, amount, ispId, isTaxable, isTscApplicable, forPackageCreation, isRenewal, isDropWireDynamic, itemType, allowDiscount, inventoryItemGroup, applicablePackageIds = [] } = req.body;
     const updated = await req.prisma.OneTimeCharge.update({
       where: { id },
       data: {
@@ -199,6 +207,10 @@ async function updateOneTimeCharge(req, res, next) {
         amount: amount !== undefined ? (amount !== null && amount !== '' ? parseFloat(amount) : null) : undefined,
         forPackageCreation: forPackageCreation !== undefined ? Boolean(forPackageCreation) : undefined,
         isRenewal: isRenewal !== undefined ? Boolean(isRenewal) : undefined,
+        isDropWireDynamic: isDropWireDynamic !== undefined ? Boolean(isDropWireDynamic) : undefined,
+        itemType: itemType !== undefined ? (itemType ? String(itemType).trim().toUpperCase() : 'OTHER') : undefined,
+        allowDiscount: allowDiscount !== undefined ? Boolean(allowDiscount) : undefined,
+        inventoryItemGroup: inventoryItemGroup !== undefined ? (inventoryItemGroup ? String(inventoryItemGroup).trim() : null) : undefined,
         ispId: ispId !== undefined ? Number(ispId) : undefined,
         updatedAt: new Date()
       }
@@ -317,6 +329,31 @@ async function syncOneTimeCharges(req, res, next) {
         }
       }
 
+      // Infer itemType & inventoryItemGroup from Accounting item name/group/referenceId
+      const itemNameStr = String(item.Name || itemCode || '').trim();
+      const itemGroupStr = String(item.ItemGroup || item.itemGroup || '').trim();
+      const combinedStr = `${itemNameStr} ${itemGroupStr}`.toLowerCase();
+      const refUpper = String(referenceId || '').toUpperCase();
+
+      let inferredType = 'OTHER';
+      let inferredDropWireDynamic = false;
+      if (refUpper === 'INT-DW' || /drop\s*wire|dropwire/i.test(combinedStr)) {
+        inferredType = 'DROP_WIRE';
+        inferredDropWireDynamic = true;
+      } else if (refUpper === 'INT-DR' || /\b(ont|onu|xpon|gpon|epon)\b/i.test(combinedStr)) {
+        inferredType = 'ONT';
+      } else if (/\brouter\b/i.test(combinedStr)) {
+        inferredType = 'ROUTER';
+      } else if (/set\s*top\s*box|\bstb\b|nettv/i.test(combinedStr)) {
+        inferredType = 'SET_TOP_BOX';
+      } else if (refUpper === 'INT-INT' || /^internet\b/i.test(itemNameStr)) {
+        inferredType = 'INTERNET';
+      } else if (refUpper === 'INT-SM' || /support\s*(&|and)?\s*maintenance/i.test(itemNameStr)) {
+        inferredType = 'SUPPORT';
+      }
+
+      const inferredInvGroup = itemGroupStr || (inferredType === 'DROP_WIRE' ? 'Drop Wire' : (['ONT', 'ROUTER'].includes(inferredType) ? 'router' : null));
+
       // Check if a non-deleted OneTimeCharge already exists with this referenceId/code
       const existing = await req.prisma.OneTimeCharge.findFirst({
         where: {
@@ -327,6 +364,7 @@ async function syncOneTimeCharges(req, res, next) {
       });
 
       if (existing) {
+        const shouldUpgradeType = (!existing.itemType || String(existing.itemType).toUpperCase() === 'OTHER') && inferredType !== 'OTHER';
         await req.prisma.OneTimeCharge.update({
           where: { id: existing.id },
           data: {
@@ -335,6 +373,9 @@ async function syncOneTimeCharges(req, res, next) {
             amount: item.SalesRate !== undefined ? parseFloat(item.SalesRate) : existing.amount,
             isTaxable: item.IsTaxable !== undefined ? Boolean(item.IsTaxable) : existing.isTaxable,
             isTscApplicable: item.IsTSCApplied !== undefined ? Boolean(item.IsTSCApplied) : existing.isTscApplicable,
+            ...(shouldUpgradeType ? { itemType: inferredType } : {}),
+            ...(shouldUpgradeType && inferredDropWireDynamic ? { isDropWireDynamic: true } : {}),
+            ...(!existing.inventoryItemGroup && inferredInvGroup ? { inventoryItemGroup: inferredInvGroup } : {}),
             updatedAt: new Date()
           }
         });
@@ -349,6 +390,9 @@ async function syncOneTimeCharges(req, res, next) {
             amount: item.SalesRate !== undefined ? parseFloat(item.SalesRate) : 0,
             isTaxable: item.IsTaxable !== undefined ? Boolean(item.IsTaxable) : true,
             isTscApplicable: item.IsTSCApplied !== undefined ? Boolean(item.IsTSCApplied) : false,
+            itemType: inferredType,
+            isDropWireDynamic: inferredDropWireDynamic,
+            inventoryItemGroup: inferredInvGroup,
             ispId,
             isActive: true,
             isDeleted: false,
@@ -359,62 +403,15 @@ async function syncOneTimeCharges(req, res, next) {
       }
     }
 
-    // Now identify local items that are not in the retrieved accounting items list, and POST them!
-    const localCharges = await req.prisma.OneTimeCharge.findMany({
-      where: {
-        ispId,
-        isDeleted: false
-      }
-    });
-
-    const accountingCodes = new Set(
-      items.map(item => (item.Code || item.ReferenceId || '').toLowerCase().trim()).filter(Boolean)
-    );
-    const accountingNames = new Set(
-      items.map(item => (item.Name || '').toLowerCase().trim()).filter(Boolean)
-    );
-
-    let postedCount = 0;
-    let postErrors = 0;
-
-    for (const local of localCharges) {
-      const refIdLower = (local.referenceId || '').toLowerCase().trim();
-      const nameLower = (local.name || '').toLowerCase().trim();
-
-      const existsInAccounting = accountingCodes.has(refIdLower) || accountingNames.has(nameLower);
-
-      if (!existsInAccounting) {
-        try {
-          const itemPayload = {
-            Name: local.name,
-            Code: local.code,
-            Unit: 'Pcs',
-            ReferenceId: local.referenceId,
-            IsTaxable: local.isTaxable,
-            IsTSCApplied: local.isTscApplicable,
-            SalesRate: local.amount || 0
-          };
-
-          await client.item.create(itemPayload);
-          postedCount++;
-          console.log(`[SYNC] Posted local item to accounting: "${local.name}" (code: ${local.code})`);
-        } catch (postErr) {
-          postErrors++;
-          console.error(`[SYNC] Failed to post local item "${local.name}" to accounting:`, postErr.message);
-        }
-      }
-    }
-
-    console.log(`[SYNC] Identified ${localCharges.length} local items. Posted ${postedCount} missing items to accounting (Errors: ${postErrors}).`);
-
+    // Strictly PULL-ONLY: never push or overwrite items in the external Accounting system during sync.
     return res.json({
       success: true,
-      message: `Sync completed: ${createdCount} imported/updated locally. Pushed ${postedCount} local items to accounting.`,
+      message: `Sync completed (pull-only): ${createdCount} imported, ${updatedCount} updated locally.`,
       created: createdCount,
       updated: updatedCount,
       retrievedFromAccounting: items.length,
-      postedToAccounting: postedCount,
-      postErrors
+      postedToAccounting: 0,
+      postErrors: 0
     });
   } catch (err) {
     next(err);

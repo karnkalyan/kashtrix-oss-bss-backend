@@ -20,6 +20,34 @@ module.exports = (prisma) => {
 
   const controller = new YeastarController(prisma);
 
+  // Do not call Yeastar PBX if the VOIP/Yeastar service is not enabled for this ISP
+  router.use(async (req, res, next) => {
+    try {
+      const enabledYeastar = await prisma.iSPService.findFirst({
+        where: {
+          ispId: Number(req.ispId),
+          service: { code: 'YEASTAR', isActive: true, isDeleted: false },
+          isActive: true,
+          isEnabled: true,
+          isDeleted: false
+        },
+        select: { id: true }
+      });
+      if (!enabledYeastar) {
+        return res.status(200).json({
+          success: false,
+          enabled: false,
+          connected: false,
+          message: 'Yeastar VOIP service is not enabled for this ISP',
+          data: null
+        });
+      }
+      return next();
+    } catch (err) {
+      return next(err);
+    }
+  });
+
 
   /* ========== STATUS & SYSTEM ROUTES ========== */
   router.get('/status', checkPermission('yeaster_read'), (req, res) =>

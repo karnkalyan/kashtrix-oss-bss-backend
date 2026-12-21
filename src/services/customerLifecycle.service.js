@@ -62,7 +62,7 @@ async function reconcilePausedRadiusUsers(prisma, ispId) {
   }
 }
 
-async function runCustomerLifecycle(prisma) {
+async function runCustomerLifecycle(prisma, options = {}) {
   const isps = await prisma.iSP.findMany({ select: { id: true } });
   const now = Date.now();
   for (const isp of isps) {
@@ -90,47 +90,13 @@ async function runCustomerLifecycle(prisma) {
       console.log(`[CUSTOMER LIFECYCLE] ${action} applied to ${ids.length} customer(s) for ISP ${isp.id}`);
     }
 
-    // Expiring subscriptions notification check (once a day: hour between 0 and 6)
-    const currentHour = new Date().getHours();
-    if (currentHour >= 0 && currentHour < 6) {
+    // Run configured SMS & Email notification events (skipped on backend startup/restart)
+    if (!options.skipNotifications) {
       try {
-        const threeDaysFromNowStart = new Date();
-        threeDaysFromNowStart.setDate(threeDaysFromNowStart.getDate() + 3);
-        threeDaysFromNowStart.setHours(0, 0, 0, 0);
-        const threeDaysFromNowEnd = new Date(threeDaysFromNowStart);
-        threeDaysFromNowEnd.setHours(23, 59, 59, 999);
-
-        const expiringSubs = await prisma.customerSubscription.findMany({
-          where: {
-            customer: { ispId: isp.id, isDeleted: false },
-            isActive: true,
-            planEnd: { gte: threeDaysFromNowStart, lte: threeDaysFromNowEnd }
-          },
-          include: {
-            customer: { include: { lead: true } },
-            packagePrice: { include: { packagePlanDetails: { select: { planName: true } } } }
-          }
-        });
-
-        for (const sub of expiringSubs) {
-          const customer = sub.customer;
-          const lead = customer.lead;
-          if (lead?.phoneNumber) {
-            const customerTemplateData = {
-              customerName: `${lead.firstName || ''} ${lead.lastName || ''}`.trim() || 'Customer',
-              packageName: sub.packagePrice?.packagePlanDetails?.planName || sub.packagePrice?.packageName || 'Package',
-              expiryDate: new Date(sub.planEnd).toLocaleDateString(),
-              amount: sub.packagePrice?.price || 0,
-              customerUniqueId: customer.customerUniqueId || `CUST-${customer.id}`,
-              phoneNumber: lead.phoneNumber
-            };
-
-            await smsHelper.sendEventSms(isp.id, 'subscription_expiring', customerTemplateData)
-              .catch(err => console.error('[LIFECYCLE SMS ERROR]', err.message));
-          }
-        }
+        const { runScheduledNotificationEvents } = require('./notificationEvents.service');
+        await runScheduledNotificationEvents(prisma, isp.id);
       } catch (err) {
-        console.error('[LIFECYCLE SMS PROCESS ERROR]', err.message);
+        console.error('[LIFECYCLE NOTIFICATION EVENTS ERROR]', err.message);
       }
     }
   }

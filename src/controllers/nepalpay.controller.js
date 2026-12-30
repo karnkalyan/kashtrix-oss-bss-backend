@@ -54,29 +54,47 @@ async function resolveFiscalYearId(prisma, ispId) {
   const active = await prisma.fiscalYear.findFirst({
     where: {
       ispId: Number(ispId),
-      isDeleted: false,
+      isEnabled: true,
       startDate: { lte: now },
       endDate: { gte: now }
     },
-    orderBy: { id: 'desc' }
-  });
+    orderBy: { startDate: 'desc' }
+  }).catch(() => null);
   if (active) return active.id;
   const latest = await prisma.fiscalYear.findFirst({
-    where: { ispId: Number(ispId), isDeleted: false },
+    where: { ispId: Number(ispId), isEnabled: true },
     orderBy: { id: 'desc' }
-  });
+  }).catch(() => null);
   return latest?.id || null;
 }
 
 async function resolveNepalPayMethodId(prisma, ispId) {
-  const existing = await prisma.paymentMethod.findFirst({
+  const numIspId = Number(ispId);
+  const existing = await prisma.billingPaymentMethod.findFirst({
     where: {
-      ispId: Number(ispId),
+      ispId: numIspId,
+      OR: [
+        { code: { in: ['NEPALPAY_QR', 'NEPALPAY'] } },
+        { name: { contains: 'NepalPay' } }
+      ]
+    },
+    orderBy: { id: 'asc' }
+  }).catch(() => null);
+  if (existing) return existing.id;
+
+  const created = await prisma.billingPaymentMethod.upsert({
+    where: { ispId_code: { ispId: numIspId, code: 'NEPALPAY_QR' } },
+    update: { isEnabled: true },
+    create: {
+      ispId: numIspId,
+      code: 'NEPALPAY_QR',
+      name: 'NepalPay',
+      description: 'NEPALPAY Dynamic QR Payment',
       isEnabled: true,
-      code: { in: ['NEPALPAY_QR', 'NEPALPAY', 'CONNECTIPS'] }
+      isDefault: false
     }
-  });
-  return existing?.id || null;
+  }).catch(() => null);
+  return created?.id || null;
 }
 
 async function finalizeWalletTopup(prisma, txnRow, { paymentRef, payerMobile, rawPayload }) {
@@ -280,6 +298,12 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef, payerMo
         fiscalYearId
       });
       const planTitle = pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName || 'Internet Package';
+      const durationLabel = pkgPrice.packageDuration || '1 Month';
+      // Reverse-calculate standard Nepal ISP split (Internet 2/3 with 10% TSC + 13% VAT, Support & Maintenance 1/3 with 13% VAT)
+      // Total = Base * (2/3 * 1.10 + 1/3) * 1.13 = Base * (3.2 / 3) * 1.13
+      const baseTotal = roundMoney(amount / ((3.2 / 3) * 1.13));
+      const internetPrice = roundMoney((baseTotal * 2) / 3);
+      const supportPrice = roundMoney(baseTotal - internetPrice);
       const order = await prisma.customerOrderManagement.create({
         data: {
           customerId,
@@ -298,9 +322,18 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef, payerMo
           items: {
             create: [
               {
-                itemName: `Internet (${planTitle} - ${pkgPrice.packageDuration || '1 Month'})`,
-                referenceId: pkgPrice.referenceId || 'INT-INT',
-                itemPrice: amount
+                itemName: `Internet (${planTitle} - ${durationLabel})`,
+                referenceId: 'INT-INT',
+                itemPrice: internetPrice,
+                rate: internetPrice,
+                quantity: 1
+              },
+              {
+                itemName: 'Support and Maintenance',
+                referenceId: 'INT-SM',
+                itemPrice: supportPrice,
+                rate: supportPrice,
+                quantity: 1
               }
             ]
           }
@@ -320,6 +353,17 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef, payerMo
       await radiusSync(prisma, customerId, { forceEnable: true }).catch((e) => {
         console.warn('[NEPALPAY_QR] radiusSync warning:', e.message);
       });
+    }
+  }
+
+  if (completedOrderId) {
+    try {
+      const { syncOrderToAccounting } = require('../services/accountingInvoice.service');
+      syncOrderToAccounting(prisma, ispId, completedOrderId).catch((e) => {
+        console.warn(`[NEPALPAY_QR] accounting sync warning for order #${completedOrderId}:`, e.message);
+      });
+    } catch (syncErr) {
+      console.warn('[NEPALPAY_QR] accounting sync init warning:', syncErr.message);
     }
   }
 
@@ -432,7 +476,8 @@ async function generateDynamicQr(req, res) {
         return res.status(403).json({ success: false, error: 'NEPALPAY QR Top-Up is not enabled for this organization/branch/reseller.' });
       }
 
-      const billNumber = (bodyBillNumber || `WT-${targetBranchId || 'ISP'}-${Date.now()}`).slice(0, 25);
+      const shortTs = Date.now().toString(36).toUpperCase();
+      const billNumber = String(bodyBillNumber || `WT${targetBranchId || 0}-${shortTs}`).trim().slice(0, 19);
       const qrResult = await client.generateDynamicQr({
         amount: resolvedAmount,
         billNumber,
@@ -476,11 +521,13 @@ async function generateDynamicQr(req, res) {
         },
         onCompleted: async (msg) => {
           const fresh = await prisma.nepalPayQrTransaction.findUnique({ where: { id: txn.id } }).catch(() => null);
-          if (fresh && fresh.status !== 'PAID') {
+          if (fresh && fresh.status !== 'SUCCESS') {
             await finalizeNepalPayTransaction(prisma, fresh, {
               paymentRef: msg?.txn_id || fresh.traceId,
               rawPayload: msg
-            }).catch(() => {});
+            }).catch((err) => {
+              console.error(`[NEPALPAY_QR] finalizeWalletTopup error (txn #${txn.id}):`, err?.message || err);
+            });
           }
           if (wsManager) {
             wsManager.emitEvent('nepalpay.qr.completed', {
@@ -572,7 +619,8 @@ async function generateDynamicQr(req, res) {
       return res.status(400).json({ success: false, error: 'A valid positive transaction amount is required.' });
     }
 
-    const billNumber = (bodyBillNumber || `NP-${customer.customerUniqueId || customerId}-${Date.now()}`).slice(0, 25);
+    const shortTs = Date.now().toString(36).toUpperCase();
+    const billNumber = String(bodyBillNumber || `NP${customerId}-${shortTs}`).trim().slice(0, 19);
     const qrResult = await client.generateDynamicQr({
       amount: resolvedAmount,
       billNumber,
@@ -616,11 +664,13 @@ async function generateDynamicQr(req, res) {
       },
       onCompleted: async (msg) => {
         const fresh = await prisma.nepalPayQrTransaction.findUnique({ where: { id: txn.id } }).catch(() => null);
-        if (fresh && fresh.status !== 'PAID') {
+        if (fresh && fresh.status !== 'SUCCESS') {
           await finalizeNepalPayTransaction(prisma, fresh, {
             paymentRef: msg?.txn_id || fresh.traceId,
             rawPayload: msg
-          }).catch(() => {});
+          }).catch((err) => {
+            console.error(`[NEPALPAY_QR] finalizeCustomerPayment error (txn #${txn.id}):`, err?.message || err);
+          });
         }
         if (wsManager) {
           wsManager.emitEvent('nepalpay.qr.completed', {

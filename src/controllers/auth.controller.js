@@ -445,10 +445,24 @@ async function me(req, res) {
     }
 
     const safeUser = serializeAuthUser(user);
+    if (safeUser.isPlatformSuperAdmin) {
+      const allPerms = await prisma.permission.findMany({
+        select: { id: true, name: true, menuName: true }
+      }).catch(() => []);
+      safeUser.effectivePermissions = allPerms;
+      safeUser.deniedPermissionNames = [];
+      safeUser.role = safeUser.role
+        ? { ...safeUser.role, permissions: allPerms }
+        : { id: 0, name: 'Super Admin', permissions: allPerms };
+    }
+    safeUser.platformDisabledPermissions = safeUser.isPlatformSuperAdmin
+      ? []
+      : (req.user?.platformDisabledPermissions || []);
     res.json({
       user: safeUser,
       impersonating: Boolean(req.cookies?.impersonator_token),
-      defaultReadPermissions: Boolean(req.defaultReadPermissions)
+      defaultReadPermissions: Boolean(req.defaultReadPermissions),
+      platformDisabledPermissions: safeUser.platformDisabledPermissions
     });
   } catch (error) {
     console.error('Error fetching user profile:', error);
@@ -468,7 +482,8 @@ async function switchBranch(req, res) {
 
     // Verify the user has access to this branch
     const roleName = typeof req.user.role === 'string' ? req.user.role : (req.user.role?.name || '');
-    const isAdmin = roleName.toLowerCase() === 'admin' || 
+    const isAdmin = Boolean(req.user?.isPlatformSuperAdmin) ||
+                    roleName.toLowerCase() === 'admin' || 
                     roleName.toLowerCase() === 'administrator' || 
                     roleName.toLowerCase() === 'super admin' ||
                     roleName.toLowerCase() === 'isp_admin';
@@ -584,7 +599,7 @@ async function switchUser(req, res) {
     }
 
     const roleName = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
-    const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'global admin', 'global_admin'].includes(roleName);
+    const isAdmin = Boolean(req.user?.isPlatformSuperAdmin) || ['admin', 'isp_admin', 'administrator', 'super_admin', 'global admin', 'global_admin'].includes(roleName);
     if (!isAdmin && !impersonatorAdminId) {
       return res.status(403).json({ error: 'Only administrators can switch users' });
     }
@@ -597,7 +612,8 @@ async function switchUser(req, res) {
       where: {
         id: Number(targetUserId),
         ispId: req.ispId,
-        isDeleted: false
+        isDeleted: false,
+        ...(!req.user?.isPlatformSuperAdmin ? { isPlatformSuperAdmin: false } : {})
       },
       include: LOGIN_USER_INCLUDE
     });

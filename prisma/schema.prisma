@@ -84,6 +84,7 @@ model Branch {
   bulkSubBranchAssignments BulkInventoryAssignment[] @relation("BulkInvSubBranch")
   drumBranchAssignments    DrumAssignment[]          @relation("DrumBranch")
   branchRequests           BranchRequest[]
+  softwareSupportIssues    SoftwareSupportIssue[]    @relation("SoftwareSupportBranch")
 
   parent      Branch?  @relation("BranchHierarchy", fields: [parentId], references: [id])
   subBranches Branch[] @relation("BranchHierarchy")
@@ -164,6 +165,9 @@ model ISP {
   notifications        Notification[]
   branchRequests       BranchRequest[]
   walletTransactions   WalletTransaction[]
+  softwareSupportIssues SoftwareSupportIssue[]
+  platformCustomization PlatformCustomization?
+  customReportTemplates CustomReportTemplate[]
   api_tokens                        ApiToken[]
   asterisk_ai_agent_prompt_versions AsteriskAiAgentPromptVersion[]
   asterisk_ai_agents                AsteriskAiAgent[]
@@ -176,6 +180,11 @@ model ISP {
   asterisk_ring_groups              AsteriskRingGroup[]
   managed_devices                   ManagedDevice[]
   resellers                         Reseller[]
+  ontProxyAuditLogs                 OntProxyAuditLog[]
+  fiberGisNodes                     FiberGisNode[]
+  fiberGisRoutes                    FiberGisRoute[]
+  deviceConfigBackups               DeviceConfigBackup[]
+  deviceMigrationJobs               DeviceMigrationJob[]
 }
 
 // ==================== USER MODEL ====================
@@ -196,6 +205,7 @@ model User {
   branchId               Int?
   branch                 Branch?     @relation(fields: [branchId], references: [id], map: "user_branch_fkey")
   isDeleted              Boolean     @default(false)
+  isPlatformSuperAdmin   Boolean     @default(false)
   createdAt              DateTime    @default(now())
   updatedAt              DateTime    @updatedAt
   yeastarExt             String?
@@ -227,9 +237,12 @@ model User {
   customerNotes       CustomerNote[]            @relation("CustomerNoteCreator")
   pushTokens          UserPushToken[]
   userPermissions     UserPermission[]
+  softwareSupportIssues    SoftwareSupportIssue[]    @relation("SoftwareSupportCreator")
+  softwareSupportComments  SoftwareSupportComment[]  @relation("SoftwareSupportCommentAuthor")
   resellerId             Int?
   resellers              Reseller?                 @relation(fields: [resellerId], references: [id], map: "user_reseller_fkey")
   user_gps_locations     UserGPSLocation[]
+  ontProxyAuditLogs      OntProxyAuditLog[]
 
   @@unique([ispId, yeastarExt])
   @@index([branchId])
@@ -442,6 +455,8 @@ model OneTimeCharge {
   itemType           String?        @default("OTHER")
   allowDiscount      Boolean        @default(false)
   inventoryItemGroup String?
+  accountingItemId   String?
+  accountingBatchId  Int?
   ispId              Int?
   isActive           Boolean        @default(true)
   isDeleted          Boolean        @default(false)
@@ -647,6 +662,8 @@ model CustomerDevice {
   provisioningStatus  String   @default("pending")
   notes               String?
   inventoryItemId     Int?
+  accountingItemId    String?
+  accountingBatchId   Int?
   accountingItemName  String?
   quantity            Float?   @default(1)
   createdAt           DateTime @default(now())
@@ -1235,6 +1252,9 @@ model CustomerSubscription {
   planEnd            DateTime
   isPaused           Boolean                   @default(false)
   pauseDate          DateTime?
+  pauseReason        String?                   @db.Text
+  pausedById         Int?
+  pausedByName       String?
   extensionCount     Int                       @default(0)
   graceDaysBalance   Int                       @default(0)
   compensationDays   Int                       @default(0)
@@ -1307,9 +1327,10 @@ model OrderDetail {
   referenceId String?
   itemPrice   Float
   rate        Float?
-  discountAmount Float?               @default(0)
-  quantity    Float?                  @default(1)
-  createdAt   DateTime                @default(now())
+  discountAmount    Float?          @default(0)
+  quantity          Float?          @default(1)
+  accountingBatchId Int?
+  createdAt         DateTime        @default(now())
 }
 
 // ==================== SERVICE MODELS ====================
@@ -1771,8 +1792,8 @@ model PackageOneTimeCharge {
   A Int
   B Int
 
-  @@unique([A, B], map: "_PackageOneTimeCharges_AB_unique")
-  @@index([B], map: "_PackageOneTimeCharges_B_index")
+  @@unique([A, B], map: "_packageonetimecharges_AB_unique")
+  @@index([B], map: "_packageonetimecharges_B_index")
   @@map("_packageonetimecharges")
 }
 
@@ -1869,6 +1890,7 @@ model InventoryItem {
   vendor              Vendor?              @relation(fields: [vendorId], references: [id], onDelete: SetNull)
   accountingItemId    String?
   accountingItemKey   String?
+  accountingBatchId   Int?
   accountingProvider  String?
   itemGroup           String?
   itemCode            String?
@@ -1880,6 +1902,7 @@ model InventoryItem {
   purchaseRate        Float?
   isUsedInAccounting  Boolean              @default(false)
   accountingUsedNote  String?
+  zone                String?
   warehouseId         Int?
   warehouses          Warehouse?           @relation(fields: [warehouseId], references: [id])
 
@@ -1889,6 +1912,7 @@ model InventoryItem {
   @@index([status], map: "InventoryItem_status_idx")
   @@index([userId], map: "InventoryItem_userId_idx")
   @@index([assignedRoleId], map: "inventoryitem_assignedRoleId_fkey")
+  @@index([warehouseId], map: "InventoryItem_warehouseId_idx")
   @@map("inventoryitem")
 }
 
@@ -2233,6 +2257,12 @@ model Tr069Device {
   createdAt       DateTime  @default(now())
   updatedAt       DateTime @updatedAt
   leadId          Int?
+  wanSnapshot     Json?
+  wanSnapshotAt   DateTime?
+  wifiSnapshot    Json?
+  wifiSnapshotAt  DateTime?
+  lanSnapshot     Json?
+  lanSnapshotAt   DateTime?
 
   @@index([ispId])
   @@index([leadId])
@@ -2863,12 +2893,14 @@ model NotificationEventRule {
   name          String   @db.VarChar(120)
   eventKey      String   @db.VarChar(64)
   daysOffset    Int      @default(0)
-  sendSms       Boolean  @default(true)
-  sendEmail     Boolean  @default(false)
-  smsTemplate   String?  @db.Text
-  emailSubject  String?  @db.VarChar(200)
-  emailTemplate String?  @db.Text
-  isActive      Boolean  @default(false)
+  sendSms          Boolean  @default(true)
+  sendEmail        Boolean  @default(false)
+  sendWhatsApp     Boolean  @default(false)
+  smsTemplate      String?  @db.Text
+  emailSubject     String?  @db.VarChar(200)
+  emailTemplate    String?  @db.Text
+  whatsappTemplate String?  @db.Text
+  isActive         Boolean  @default(false)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
@@ -4707,4 +4739,414 @@ model SmsGatewayMessage {
   @@index([status, ispId, createdAt])
   @@index([deviceId])
   @@map("sms_gateway_messages")
+}
+
+model InventoryUsageRecord {
+  id              Int       @id @default(autoincrement())
+  ispId           Int
+  inventoryItemId Int
+  branchId        Int?
+  submittedById   Int
+  quantity        Int       @default(1)
+  title           String    @db.VarChar(200)
+  description     String?   @db.Text
+  latitude        Float?
+  longitude       Float?
+  locationName    String?   @db.VarChar(255)
+  imageUrl        String?   @db.VarChar(500)
+  status          String    @default("PENDING") @db.VarChar(30)
+  approvedById    Int?
+  approvedAt      DateTime?
+  approvalNote    String?   @db.Text
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([ispId, status], map: "inv_usage_isp_status_idx")
+  @@index([inventoryItemId], map: "inv_usage_item_idx")
+  @@index([branchId], map: "inv_usage_branch_idx")
+  @@index([submittedById], map: "inv_usage_submitter_idx")
+  @@map("inventory_usage_records")
+}
+
+model StockIssue {
+  id             Int       @id @default(autoincrement())
+  ispId          Int
+  issueNo        String    @db.VarChar(80)
+  requisitionId  Int?
+  requisitionNo  String?   @db.VarChar(80)
+  dateAd         String    @db.VarChar(20)
+  dateBs         String    @db.VarChar(20)
+  fromEntityType String    @default("GLOBAL_ADMIN") @db.VarChar(30)
+  fromOrgId      Int?
+  fromBranchId   Int?
+  toEntityType   String    @default("BRANCH") @db.VarChar(30)
+  toOrgId        Int?
+  toBranchId     Int?
+  status         String    @default("InTransit") @db.VarChar(40)
+  remarks        String?   @db.Text
+  issuedById     Int
+  handledById    Int?
+  handledByName  String?   @db.VarChar(150)
+  receivedById   Int?
+  receivedByName String?   @db.VarChar(150)
+  receivedAt     DateTime?
+  receiveRemarks String?   @db.Text
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([ispId, issueNo], map: "si_isp_no_idx")
+  @@index([ispId, status], map: "si_isp_status_idx")
+  @@index([requisitionId], map: "si_req_idx")
+  @@index([toBranchId], map: "si_to_branch_idx")
+  @@map("stock_issues")
+}
+
+model StockIssueItem {
+  id                Int      @id @default(autoincrement())
+  issueId           Int
+  requisitionItemId Int?
+  lineOrder         Int      @default(0)
+  inventoryItemId   Int?
+  itemName          String   @db.VarChar(255)
+  itemCode          String?  @db.VarChar(100)
+  itemGroup         String?  @db.VarChar(120)
+  batchInfo         String?  @db.VarChar(255)
+  accountingBatchId Int?
+  unit              String?  @db.VarChar(60)
+  unitSymbol        String?  @db.VarChar(40)
+  onHandQty         Float    @default(0)
+  requestedQty      Float    @default(0)
+  issueQty          Float    @default(0)
+  receivedQty       Float    @default(0)
+  receiveStatus     String?  @db.VarChar(30)
+  unitPrice         Float    @default(0)
+  createdAt         DateTime @default(now())
+
+  @@index([issueId], map: "sii_issue_idx")
+  @@index([requisitionItemId], map: "sii_req_item_idx")
+  @@index([inventoryItemId], map: "sii_item_idx")
+  @@map("stock_issue_items")
+}
+
+model SoftwareSupportIssue {
+  id               Int       @id @default(autoincrement())
+  ticketNumber     String    @unique @db.VarChar(60)
+  ispId            Int
+  branchId         Int?
+  createdById      Int
+  title            String    @db.VarChar(255)
+  moduleName       String?   @db.VarChar(120)
+  frequency        String?   @db.VarChar(80)
+  referenceContext String?   @db.VarChar(255)
+  description      String    @db.Text
+  scenario         String?   @db.Text
+  expectedBehavior String?   @db.Text
+  actualBehavior   String?   @db.Text
+  issueType        String    @default("CASUAL") @db.VarChar(40)
+  status           String    @default("OPENED") @db.VarChar(40)
+  screenshotsJson String?   @db.Text
+  pageUrl         String?   @db.VarChar(500)
+  environmentInfo String?   @db.Text
+  emailSent       Boolean   @default(false)
+  emailError      String?   @db.Text
+  closedAt        DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  isp       ISP                      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "ssf_isp_fkey")
+  branch    Branch?                  @relation("SoftwareSupportBranch", fields: [branchId], references: [id], onDelete: SetNull, map: "ssf_branch_fkey")
+  createdBy User                     @relation("SoftwareSupportCreator", fields: [createdById], references: [id], onDelete: Cascade, map: "ssf_creator_fkey")
+  comments  SoftwareSupportComment[]
+
+  @@index([ispId, status], map: "ssf_isp_status_idx")
+  @@index([ispId, issueType], map: "ssf_isp_type_idx")
+  @@index([createdById], map: "ssf_creator_idx")
+  @@map("software_support_issues")
+}
+
+model SoftwareSupportComment {
+  id              Int      @id @default(autoincrement())
+  issueId         Int
+  userId          Int
+  comment         String   @db.Text
+  attachmentsJson String?  @db.Text
+  statusFrom      String?  @db.VarChar(40)
+  statusTo        String?  @db.VarChar(40)
+  createdAt       DateTime @default(now())
+
+  issue SoftwareSupportIssue @relation(fields: [issueId], references: [id], onDelete: Cascade, map: "ssfc_issue_fkey")
+  user  User                 @relation("SoftwareSupportCommentAuthor", fields: [userId], references: [id], onDelete: Cascade, map: "ssfc_user_fkey")
+
+  @@index([issueId], map: "ssfc_issue_idx")
+  @@index([userId], map: "ssfc_user_idx")
+  @@map("software_support_comments")
+}
+
+model PlatformCustomization {
+  id                  Int      @id @default(autoincrement())
+  ispId               Int      @unique
+  serviceNameOverride String?  @db.VarChar(255)
+  configJson          String   @db.Text
+  updatedById         Int?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "pc_isp_fkey")
+
+  @@index([ispId], map: "pc_isp_idx")
+  @@map("platform_customizations")
+}
+
+model SoftwareSupportEmailSetting {
+  id            Int      @id @default(autoincrement())
+  configKey     String   @unique @default("SOFTWARE_SUPPORT") @db.VarChar(60)
+  isEnabled     Boolean  @default(true)
+  fromName      String   @default("Simulcast Software Support") @db.VarChar(255)
+  fromEmail     String   @default("support@simulcast.com.np") @db.VarChar(255)
+  replyToEmail  String?  @db.VarChar(255)
+  toEmailsJson  String   @db.Text
+  ccEmailsJson  String?  @db.Text
+  subjectPrefix String?  @default("[Software Support]") @db.VarChar(120)
+  smtpHost      String?  @db.VarChar(255)
+  smtpPort      Int?
+  smtpSecure    Boolean?
+  smtpUser      String?  @db.VarChar(255)
+  smtpPass      String?  @db.VarChar(255)
+  updatedById   Int?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@map("software_support_email_settings")
+}
+
+model CustomReportTemplate {
+  id                   Int      @id @default(autoincrement())
+  ispId                Int
+  name                 String   @db.VarChar(180)
+  description          String?  @db.Text
+  dataSource           String   @db.VarChar(60)
+  conditionsJson       String   @db.Text
+  columnsJson          String   @db.Text
+  dashboardWidgetsJson String?  @db.Text
+  sortField            String?  @db.VarChar(80)
+  sortDirection        String?  @default("desc") @db.VarChar(10)
+  isActive             Boolean  @default(true)
+  isVisibleToIsp       Boolean  @default(true)
+  createdById          Int?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "crt_isp_fkey")
+
+  @@index([ispId, isActive], map: "crt_isp_active_idx")
+  @@map("custom_report_templates")
+}
+
+model InventoryItemBatch {
+  id                 Int      @id @default(autoincrement())
+  ispId              Int
+  inventoryItemId    Int?
+  accountingItemId   String   @db.VarChar(80)
+  accountingBatchId  Int
+  accountingProvider String   @default("NEPURIX") @db.VarChar(40)
+  itemName           String?  @db.VarChar(255)
+  batchNo            String?  @db.VarChar(120)
+  serialNumber       String?  @db.VarChar(120)
+  ponSerialNumber    String?  @db.VarChar(120)
+  stockQty           Float    @default(1)
+  rawAttributesJson  String?  @db.Text
+  status             String   @default("IN_STOCK") @db.VarChar(40)
+  branchId           Int?
+  userId             Int?
+  customerId         Int?
+  lastSyncedAt       DateTime @default(now())
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([ispId, accountingProvider, accountingBatchId], map: "inv_batch_isp_provider_batch_uniq")
+  @@index([ispId, inventoryItemId], map: "inv_batch_isp_item_idx")
+  @@index([ispId, accountingItemId], map: "inv_batch_isp_acc_item_idx")
+  @@index([ispId, status], map: "inv_batch_isp_status_idx")
+  @@index([branchId], map: "inv_batch_branch_idx")
+  @@index([userId], map: "inv_batch_user_idx")
+  @@index([customerId], map: "inv_batch_customer_idx")
+  @@index([batchNo], map: "inv_batch_no_idx")
+  @@index([serialNumber], map: "inv_batch_sno_idx")
+  @@map("inventory_item_batches")
+}
+
+model OauthClient {
+  id               Int      @id @default(autoincrement())
+  clientId         String   @unique(map: "oauth_clients_client_id_key") @map("client_id") @db.VarChar(64)
+  clientSecretHash String   @map("client_secret_hash") @db.VarChar(128)
+  name             String   @db.VarChar(120)
+  description      String?  @db.Text
+  redirectUris     Json     @default("[]") @map("redirect_uris")
+  scopes           Json     @default("[\"openid\", \"profile\", \"email\"]")
+  ispId            Int      @default(1) @map("isp_id")
+  createdBy        Int?     @map("created_by")
+  isActive         Boolean  @default(true) @map("is_active")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  @@map("oauth_clients")
+}
+
+model OauthCode {
+  code                String   @id @db.VarChar(128)
+  clientId            String   @map("client_id") @db.VarChar(64)
+  userId              Int      @map("user_id")
+  ispId               Int      @default(1) @map("isp_id")
+  redirectUri         String   @map("redirect_uri") @db.Text
+  scope               String   @default("openid profile email") @db.Text
+  codeChallenge       String?  @map("code_challenge") @db.Text
+  codeChallengeMethod String?  @map("code_challenge_method") @db.VarChar(16)
+  expiresAt           DateTime @map("expires_at")
+  used                Boolean  @default(false)
+  createdAt           DateTime @default(now()) @map("created_at")
+
+  @@map("oauth_codes")
+}
+
+model UserProfileExtended {
+  userId           Int      @id @map("user_id")
+  details          Json     @default("{}")
+  documents        Json     @default("[]")
+  updatedAt        DateTime @default(now()) @map("updated_at")
+  twoFactorEnabled Boolean  @default(false) @map("two_factor_enabled")
+  twoFactorSecret  String?  @map("two_factor_secret") @db.Text
+
+  @@map("user_profile_extended")
+}
+
+model OntProxyAuditLog {
+  id          Int      @id @default(autoincrement())
+  ispId       Int
+  userId      Int?
+  nodeId      String   @db.VarChar(64)
+  ontId       String   @db.VarChar(128)
+  targetHost  String?  @db.VarChar(255)
+  targetPort  Int?
+  protocol    String?  @db.VarChar(10)
+  action      String   @db.VarChar(32)
+  statusCode  Int?
+  clientIp    String?  @db.VarChar(64)
+  userAgent   String?  @db.VarChar(500)
+  requestPath String?  @db.VarChar(500)
+  method      String?  @db.VarChar(16)
+  reason      String?  @db.VarChar(500)
+  metadata    Json?
+  createdAt   DateTime @default(now())
+
+  isp  ISP   @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "ont_proxy_audit_isp_fkey")
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull, map: "ont_proxy_audit_user_fkey")
+
+  @@index([ispId, createdAt])
+  @@index([nodeId, ontId, createdAt])
+  @@index([action, createdAt])
+  @@index([userId])
+  @@map("ont_proxy_audit_logs")
+}
+
+model FiberGisNode {
+  id            Int      @id @default(autoincrement())
+  ispId         Int
+  name          String   @db.VarChar(191)
+  nodeType      String   @db.VarChar(32) // OLT, SPLITTER, COUPLER, FDB, MDB, ODF, JOINT_BOX, POLE, TOWER, ONT
+  latitude      Float
+  longitude     Float
+  splitterRatio String?  @db.VarChar(32)
+  portCount     Int?
+  usedPorts     Int?     @default(0)
+  oltId         Int?
+  splitterId    Int?
+  ontId         Int?
+  address       String?  @db.VarChar(255)
+  status        String   @default("active") @db.VarChar(32)
+  notes         String?  @db.Text
+  metadata      Json?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "fiber_gis_node_isp_fkey")
+
+  @@index([ispId, nodeType])
+  @@map("fiber_gis_nodes")
+}
+
+model FiberGisRoute {
+  id           Int      @id @default(autoincrement())
+  ispId        Int
+  name         String   @db.VarChar(191)
+  cableType    String   @default("DISTRIBUTION") @db.VarChar(32) // TRUNK, DISTRIBUTION, FEEDER, DROP
+  coreCount    Int      @default(12)
+  usedCores    Int      @default(0)
+  lengthMeters Float    @default(0)
+  color        String?  @db.VarChar(32)
+  status       String   @default("active") @db.VarChar(32)
+  fromNodeId   Int?
+  toNodeId     Int?
+  oltPort      String?  @db.VarChar(120)
+  pathJson     Json     // Array of [lat, lng] coordinates
+  notes        String?  @db.Text
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "fiber_gis_route_isp_fkey")
+
+  @@index([ispId, cableType])
+  @@map("fiber_gis_routes")
+}
+
+model DeviceConfigBackup {
+  id            Int      @id @default(autoincrement())
+  ispId         Int
+  deviceSource  String   @db.VarChar(32) // OLT, MANAGED_DEVICE, NAS
+  deviceId      Int
+  deviceName    String   @db.VarChar(191)
+  vendor        String?  @db.VarChar(80)
+  host          String?  @db.VarChar(191)
+  method        String   @default("SSH") @db.VarChar(32)
+  filename      String   @db.VarChar(255)
+  filePath      String   @db.VarChar(500)
+  sizeBytes     Int      @default(0)
+  checksum      String?  @db.VarChar(64)
+  status        String   @default("SUCCESS") @db.VarChar(24)
+  errorMessage  String?  @db.Text
+  configPreview String?  @db.Text
+  createdById   Int?
+  createdAt     DateTime @default(now())
+
+  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "device_config_backup_isp_fkey")
+
+  @@index([ispId, createdAt])
+  @@index([deviceSource, deviceId])
+  @@map("device_config_backups")
+}
+
+model DeviceMigrationJob {
+  id              Int       @id @default(autoincrement())
+  ispId           Int
+  sourceOltId     Int
+  targetOltId     Int
+  sourceVendor    String    @db.VarChar(80)
+  targetVendor    String    @db.VarChar(80)
+  sourceTech      String    @db.VarChar(24) // EPON, GPON, XGPON
+  targetTech      String    @db.VarChar(24)
+  mode            String    @default("DRY_RUN") @db.VarChar(24) // DRY_RUN, EXECUTE
+  defaultsJson    Json?
+  ontMappingsJson Json?
+  generatedCli    String?   @db.Text
+  executionLog    Json?
+  totalOnts       Int       @default(0)
+  migratedCount   Int       @default(0)
+  failedCount     Int       @default(0)
+  status          String    @default("DRAFT") @db.VarChar(24)
+  createdById     Int?
+  createdAt       DateTime  @default(now())
+  completedAt     DateTime?
+
+  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "device_migration_job_isp_fkey")
+
+  @@index([ispId, createdAt])
+  @@map("device_migration_jobs")
 }

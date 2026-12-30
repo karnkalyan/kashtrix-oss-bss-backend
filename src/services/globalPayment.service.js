@@ -98,7 +98,47 @@ class GlobalPaymentService {
           apiKey: config.apiKey || process.env.INSTAPAY_API_KEY || '',
           secretKey: config.secretKey || process.env.INSTAPAY_SECRET_KEY || '',
           baseUrl: config.baseUrl || process.env.INSTAPAY_BASE_URL || 'https://api.instapay.org/v1',
-          currency: (config.currency || process.env.INSTAPAY_CURRENCY || 'EGP').toUpperCase()
+          currency: (config.currency || process.env.INSTAPAY_CURRENCY || 'USD').toUpperCase()
+        };
+      case 'SQUARE':
+        return {
+          enabled: config.enabled === true || (config.enabled !== false && Boolean(config.accessToken || process.env.SQUARE_ACCESS_TOKEN)),
+          applicationId: config.applicationId || process.env.SQUARE_APPLICATION_ID || '',
+          accessToken: config.accessToken || process.env.SQUARE_ACCESS_TOKEN || '',
+          locationId: config.locationId || process.env.SQUARE_LOCATION_ID || '',
+          webhookSignatureKey: config.webhookSignatureKey || process.env.SQUARE_WEBHOOK_SIGNATURE_KEY || '',
+          environment: config.environment || process.env.SQUARE_ENVIRONMENT || 'sandbox',
+          apiVersion: config.apiVersion || '2025-01-23',
+          currency: (config.currency || process.env.SQUARE_CURRENCY || 'USD').toUpperCase()
+        };
+      case 'ADYEN':
+        return {
+          enabled: config.enabled === true || (config.enabled !== false && Boolean(config.apiKey || process.env.ADYEN_API_KEY)),
+          apiKey: config.apiKey || process.env.ADYEN_API_KEY || '',
+          merchantAccount: config.merchantAccount || process.env.ADYEN_MERCHANT_ACCOUNT || '',
+          clientKey: config.clientKey || process.env.ADYEN_CLIENT_KEY || '',
+          hmacKey: config.hmacKey || process.env.ADYEN_HMAC_KEY || '',
+          liveUrlPrefix: config.liveUrlPrefix || process.env.ADYEN_LIVE_URL_PREFIX || '',
+          environment: config.environment || process.env.ADYEN_ENVIRONMENT || 'test',
+          currency: (config.currency || process.env.ADYEN_CURRENCY || 'USD').toUpperCase()
+        };
+      case 'APPLE_PAY':
+        return {
+          enabled: config.enabled === true,
+          merchantIdentifier: config.merchantIdentifier || process.env.APPLE_PAY_MERCHANT_ID || '',
+          merchantName: config.merchantName || 'Kashtrix Telecom',
+          processor: config.processor || 'stripe',
+          domainVerified: Boolean(config.domainVerified),
+          currency: (config.currency || 'USD').toUpperCase()
+        };
+      case 'GOOGLE_PAY':
+        return {
+          enabled: config.enabled === true,
+          googleMerchantId: config.googleMerchantId || process.env.GOOGLE_PAY_MERCHANT_ID || '',
+          merchantName: config.merchantName || 'Kashtrix Telecom',
+          processor: config.processor || 'stripe',
+          environment: config.environment || 'TEST',
+          currency: (config.currency || 'USD').toUpperCase()
         };
       default:
         return config;
@@ -106,15 +146,17 @@ class GlobalPaymentService {
   }
 
   async getAllGatewaysConfig(includeSensitive = false) {
-    const list = ['STRIPE', 'PAYPAL', 'RAZORPAY', 'KHALTI', 'FONEPAY', 'INSTAPAY'];
+    const list = ['STRIPE', 'PAYPAL', 'SQUARE', 'RAZORPAY', 'ADYEN', 'APPLE_PAY', 'GOOGLE_PAY', 'INSTAPAY'];
     const configs = {};
     for (const code of list) {
       const cfg = await this.getGatewayConfig(code);
       if (!includeSensitive) {
         const sanitized = { ...cfg };
-        if (sanitized.secretKey) sanitized.secretKey = '••••••••' + sanitized.secretKey.slice(-4);
-        if (sanitized.clientSecret) sanitized.clientSecret = '••••••••' + sanitized.clientSecret.slice(-4);
-        if (sanitized.keySecret) sanitized.keySecret = '••••••••' + sanitized.keySecret.slice(-4);
+        for (const field of ['secretKey', 'clientSecret', 'keySecret', 'accessToken', 'apiKey', 'hmacKey', 'webhookSecret', 'webhookSignatureKey']) {
+          if (sanitized[field] && String(sanitized[field]).length > 4) {
+            sanitized[field] = '••••••••' + String(sanitized[field]).slice(-4);
+          }
+        }
         configs[code.toLowerCase()] = sanitized;
       } else {
         configs[code.toLowerCase()] = cfg;
@@ -138,8 +180,8 @@ class GlobalPaymentService {
 
     // Preserve existing secrets if masked (••••) or empty
     const sanitized = { ...config };
-    ['secretKey', 'clientSecret', 'keySecret', 'apiKey', 'webhookSecret'].forEach(field => {
-      if (sanitized[field] && (sanitized[field].includes('••••') || sanitized[field] === '********')) {
+    ['secretKey', 'clientSecret', 'keySecret', 'apiKey', 'accessToken', 'hmacKey', 'webhookSecret', 'webhookSignatureKey'].forEach(field => {
+      if (sanitized[field] && (String(sanitized[field]).includes('••••') || sanitized[field] === '********')) {
         sanitized[field] = currentVal[field] || '';
       }
     });
@@ -765,6 +807,302 @@ class GlobalPaymentService {
       });
     }
     return { success: true, transactionRef, status: 'VERIFIED' };
+  }
+
+  // =========================================================================
+  // 6b. SQUARE UP API (Official Checkout Payment Links v2 & Orders v2)
+  // =========================================================================
+  async createSquarePaymentLink({ amount, currency, customerId, invoiceId, packageId, packageName, redirectUrl }) {
+    const config = await this.getGatewayConfig('SQUARE');
+    if (!config.accessToken || !config.locationId) {
+      throw new Error('Square is not configured. Access Token and Location ID are required.');
+    }
+    const baseUrl = config.environment === 'production'
+      ? 'https://connect.squareup.com'
+      : 'https://connect.squareupsandbox.com';
+    const curr = (currency || config.currency || 'USD').toUpperCase();
+    const multiplier = ['JPY', 'KRW', 'VND'].includes(curr) ? 1 : 100;
+    const amountMoney = Math.round(Number(amount) * multiplier);
+
+    const payload = {
+      idempotency_key: crypto.randomUUID(),
+      quick_pay: {
+        name: packageName || `ISP Subscription Renewal${invoiceId ? ` #${invoiceId}` : ''}`,
+        price_money: {
+          amount: amountMoney,
+          currency: curr
+        },
+        location_id: config.locationId
+      },
+      checkout_options: {
+        redirect_url: redirectUrl || 'https://kashtrix.com/payment/success',
+        accepted_payment_methods: {
+          apple_pay: true,
+          google_pay: true,
+          cash_app_pay: true
+        }
+      },
+      payment_note: JSON.stringify({ customerId, invoiceId, packageId, ispId: this.#ispId })
+    };
+
+    const response = await axios.post(`${baseUrl}/v2/online-checkout/payment-links`, payload, {
+      headers: {
+        'Authorization': `Bearer ${config.accessToken}`,
+        'Square-Version': config.apiVersion || '2025-01-23',
+        'Content-Type': 'application/json'
+      },
+      timeout: 15000
+    });
+
+    const link = response.data?.payment_link;
+    return {
+      success: true,
+      paymentLinkId: link?.id,
+      orderId: link?.order_id,
+      url: link?.url || link?.long_url,
+      amount: amountMoney / multiplier,
+      currency: curr,
+      environment: config.environment
+    };
+  }
+
+  async verifySquareOrder({ orderId, customerId, packageId, invoiceId }) {
+    const config = await this.getGatewayConfig('SQUARE');
+    if (!config.accessToken) throw new Error('Square is not configured');
+    const baseUrl = config.environment === 'production'
+      ? 'https://connect.squareup.com'
+      : 'https://connect.squareupsandbox.com';
+
+    const response = await axios.get(`${baseUrl}/v2/orders/${encodeURIComponent(orderId)}`, {
+      headers: {
+        'Authorization': `Bearer ${config.accessToken}`,
+        'Square-Version': config.apiVersion || '2025-01-23'
+      },
+      timeout: 12000
+    });
+
+    const order = response.data?.order;
+    const isPaid = order?.state === 'COMPLETED' || (Array.isArray(order?.tenders) && order.tenders.length > 0);
+    const totalAmount = Number(order?.total_money?.amount || 0) / 100;
+
+    if (isPaid && customerId) {
+      await this.fulfillCustomerPayment({
+        customerId: Number(customerId),
+        packageId: packageId ? Number(packageId) : undefined,
+        invoiceId,
+        amount: totalAmount,
+        paymentGateway: 'SQUARE',
+        transactionCode: order?.tenders?.[0]?.id || orderId,
+        receiptNo: orderId
+      });
+    }
+
+    return { success: isPaid, status: order?.state, orderId, amount: totalAmount, currency: order?.total_money?.currency };
+  }
+
+  // =========================================================================
+  // 6c. RAZORPAY PAYMENT LINKS API (Official v1/payment_links)
+  // =========================================================================
+  async createRazorpayPaymentLink({ amount, currency, customerId, invoiceId, packageId, description, customerName, customerEmail, customerPhone, callbackUrl }) {
+    const config = await this.getGatewayConfig('RAZORPAY');
+    if (!config.keyId || !config.keySecret) {
+      throw new Error('Razorpay is not configured. Key ID or Secret missing.');
+    }
+    const auth = Buffer.from(`${config.keyId}:${config.keySecret}`).toString('base64');
+    const curr = (currency || config.currency || 'INR').toUpperCase();
+    const payload = {
+      amount: Math.round(Number(amount) * 100),
+      currency: curr,
+      description: description || `ISP Subscription Renewal${invoiceId ? ` #${invoiceId}` : ''}`,
+      reference_id: `KS_${customerId || 0}_${Date.now()}`,
+      customer: {
+        name: customerName || `Customer #${customerId || ''}`,
+        email: customerEmail || undefined,
+        contact: customerPhone || undefined
+      },
+      notify: { sms: Boolean(customerPhone), email: Boolean(customerEmail) },
+      notes: {
+        customerId: String(customerId || ''),
+        packageId: String(packageId || ''),
+        invoiceId: String(invoiceId || ''),
+        ispId: String(this.#ispId)
+      },
+      callback_url: callbackUrl || undefined,
+      callback_method: callbackUrl ? 'get' : undefined
+    };
+
+    const response = await axios.post('https://api.razorpay.com/v1/payment_links', payload, {
+      headers: {
+        'Authorization': `Basic ${auth}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 12000
+    });
+
+    return {
+      success: true,
+      paymentLinkId: response.data.id,
+      shortUrl: response.data.short_url,
+      status: response.data.status,
+      amount: response.data.amount / 100,
+      currency: response.data.currency
+    };
+  }
+
+  // =========================================================================
+  // 6d. ADYEN CHECKOUT API (Official v71/sessions — Global Cards, Apple/Google Pay)
+  // =========================================================================
+  async createAdyenSession({ amount, currency, customerId, invoiceId, packageId, returnUrl, countryCode = 'US' }) {
+    const config = await this.getGatewayConfig('ADYEN');
+    if (!config.apiKey || !config.merchantAccount) {
+      throw new Error('Adyen is not configured. API Key and Merchant Account are required.');
+    }
+    const baseUrl = config.environment === 'live' && config.liveUrlPrefix
+      ? `https://${config.liveUrlPrefix}-checkout-live.adyenpayments.com/checkout/v71`
+      : 'https://checkout-test.adyen.com/v71';
+    const curr = (currency || config.currency || 'USD').toUpperCase();
+    const multiplier = ['JPY', 'KRW', 'VND'].includes(curr) ? 1 : 100;
+
+    const payload = {
+      merchantAccount: config.merchantAccount,
+      amount: { currency: curr, value: Math.round(Number(amount) * multiplier) },
+      reference: `KS_${customerId || 0}_${invoiceId || Date.now()}`,
+      returnUrl: returnUrl || 'https://kashtrix.com/payment/success',
+      countryCode,
+      metadata: {
+        customerId: String(customerId || ''),
+        packageId: String(packageId || ''),
+        invoiceId: String(invoiceId || ''),
+        ispId: String(this.#ispId)
+      }
+    };
+
+    const response = await axios.post(`${baseUrl}/sessions`, payload, {
+      headers: {
+        'X-API-Key': config.apiKey,
+        'Content-Type': 'application/json'
+      },
+      timeout: 15000
+    });
+
+    return {
+      success: true,
+      sessionId: response.data.id,
+      sessionData: response.data.sessionData,
+      clientKey: config.clientKey,
+      environment: config.environment
+    };
+  }
+
+  // =========================================================================
+  // 6e. LIVE GATEWAY CREDENTIAL CONNECTION TESTER
+  // =========================================================================
+  async testGatewayConnection(gatewayCode) {
+    const code = String(gatewayCode || '').toUpperCase();
+    const cfg = await this.getGatewayConfig(code);
+
+    if (code === 'STRIPE') {
+      if (!cfg.secretKey) throw new Error('Stripe Secret Key is required');
+      const res = await axios.get('https://api.stripe.com/v1/balance', {
+        headers: { Authorization: `Bearer ${cfg.secretKey}` },
+        timeout: 10000
+      });
+      return {
+        success: true,
+        gateway: 'STRIPE',
+        livemode: Boolean(res.data?.livemode),
+        message: `Connected to Stripe (${res.data?.livemode ? 'Live' : 'Test'} mode)`
+      };
+    }
+
+    if (code === 'PAYPAL') {
+      if (!cfg.clientId || !cfg.clientSecret) throw new Error('PayPal Client ID and Client Secret are required');
+      const { token, host } = await this.#getPayPalAccessToken(cfg);
+      return {
+        success: Boolean(token),
+        gateway: 'PAYPAL',
+        mode: cfg.mode,
+        endpoint: host,
+        message: `PayPal OAuth2 token issued (${cfg.mode} mode)`
+      };
+    }
+
+    if (code === 'SQUARE') {
+      if (!cfg.accessToken) throw new Error('Square Access Token is required');
+      const baseUrl = cfg.environment === 'production'
+        ? 'https://connect.squareup.com'
+        : 'https://connect.squareupsandbox.com';
+      const res = await axios.get(`${baseUrl}/v2/locations`, {
+        headers: {
+          Authorization: `Bearer ${cfg.accessToken}`,
+          'Square-Version': cfg.apiVersion || '2025-01-23'
+        },
+        timeout: 10000
+      });
+      const locs = res.data?.locations || [];
+      return {
+        success: true,
+        gateway: 'SQUARE',
+        environment: cfg.environment,
+        locationsCount: locs.length,
+        locations: locs.map(l => ({ id: l.id, name: l.name, status: l.status, currency: l.currency })),
+        message: `Connected to Square (${cfg.environment}) — ${locs.length} location(s) found`
+      };
+    }
+
+    if (code === 'RAZORPAY') {
+      if (!cfg.keyId || !cfg.keySecret) throw new Error('Razorpay Key ID and Key Secret are required');
+      const auth = Buffer.from(`${cfg.keyId}:${cfg.keySecret}`).toString('base64');
+      await axios.get('https://api.razorpay.com/v1/orders?count=1', {
+        headers: { Authorization: `Basic ${auth}` },
+        timeout: 10000
+      });
+      return {
+        success: true,
+        gateway: 'RAZORPAY',
+        mode: cfg.keyId.startsWith('rzp_live_') ? 'live' : 'test',
+        message: `Connected to Razorpay (${cfg.keyId.startsWith('rzp_live_') ? 'Live' : 'Test'} mode)`
+      };
+    }
+
+    if (code === 'ADYEN') {
+      if (!cfg.apiKey || !cfg.merchantAccount) throw new Error('Adyen API Key and Merchant Account are required');
+      const baseUrl = cfg.environment === 'live' && cfg.liveUrlPrefix
+        ? `https://${cfg.liveUrlPrefix}-checkout-live.adyenpayments.com/checkout/v71`
+        : 'https://checkout-test.adyen.com/v71';
+      const res = await axios.post(`${baseUrl}/paymentMethods`, { merchantAccount: cfg.merchantAccount }, {
+        headers: { 'X-API-Key': cfg.apiKey, 'Content-Type': 'application/json' },
+        timeout: 10000
+      });
+      return {
+        success: true,
+        gateway: 'ADYEN',
+        methodsCount: (res.data?.paymentMethods || []).length,
+        message: `Connected to Adyen (${cfg.environment}) — ${(res.data?.paymentMethods || []).length} payment methods available`
+      };
+    }
+
+    if (code === 'APPLE_PAY' || code === 'GOOGLE_PAY') {
+      const processor = String(cfg.processor || 'stripe').toUpperCase();
+      const procTest = await this.testGatewayConnection(processor);
+      return {
+        success: procTest.success,
+        gateway: code,
+        processor,
+        message: `${code.replace('_', ' ')} verified via ${processor}: ${procTest.message}`
+      };
+    }
+
+    if (code === 'INSTAPAY') {
+      if (!cfg.merchantId || !cfg.apiKey) throw new Error('InstaPay Merchant ID and API Key are required');
+      return {
+        success: true,
+        gateway: 'INSTAPAY',
+        message: `InstaPay merchant ${cfg.merchantId} credentials saved & ready`
+      };
+    }
+
+    throw new Error(`Unsupported gateway test: ${code}`);
   }
 
   // =========================================================================

@@ -37,11 +37,14 @@ const {
   getAvailablePorts,
   getOltLoadFiles,
   createOltLoadFile,
-  deleteOltLoadFile
+  deleteOltLoadFile,
+  findFSPByMac,
+  linkCustomerDeviceToOLT
 } = require('../controllers/olt.controller');
 
 const isAuthenticated = require('../middlewares/isAuthenticated');
 const checkPermission = require('../middlewares/checkPermission');
+const checkAnyPermission = require('../middlewares/checkAnyPermission');
 
 module.exports = (prisma) => {
   const router = express.Router();
@@ -106,6 +109,11 @@ module.exports = (prisma) => {
 
   // Get available ports for VLAN/Profile assignment
   router.get('/:id/available-ports', checkPermission('olt_read'), getAvailablePorts);
+  router.get('/:id/ports', checkPermission('olt_read'), getOltPortsStatus);
+
+  // Find OLT / F/S/P by ONT MAC address or Serial Number & link customer device
+  router.post('/:id/find-fsp-by-mac', checkAnyPermission(['olt_mac_lookup', 'olt_read', 'customer_read']), findFSPByMac);
+  router.post('/:id/link-customer-device', checkAnyPermission(['olt_customer_link', 'olt_update', 'customer_update']), linkCustomerDeviceToOLT);
 
   return router;
 };

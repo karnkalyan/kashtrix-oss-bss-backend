@@ -19,7 +19,14 @@ async function attachUsersToChallans(prisma, challans) {
         if (c.issuedByUserId) userIds.add(c.issuedByUserId);
     });
 
-    if (userIds.size === 0) return challans;
+    if (userIds.size === 0) {
+        return challans.map(c => ({
+            ...c,
+            toWarehouse: c.targetWarehouse || c.toWarehouse || null,
+            requisition: c.StockRequisition || c.requisition || null,
+            warehouse: c.fromWarehouse || null
+        }));
+    }
 
     const users = await prisma.user.findMany({
         where: { id: { in: Array.from(userIds) } },
@@ -32,6 +39,8 @@ async function attachUsersToChallans(prisma, challans) {
         ...c,
         issuedToUser: userMap.get(c.issuedToUserId) || (c.issuedToUserId ? { id: c.issuedToUserId, name: `User #${c.issuedToUserId}` } : null),
         issuedByUser: userMap.get(c.issuedByUserId) || (c.issuedByUserId ? { id: c.issuedByUserId, name: `User #${c.issuedByUserId}` } : null),
+        toWarehouse: c.targetWarehouse || c.toWarehouse || null,
+        requisition: c.StockRequisition || c.requisition || null,
         warehouse: c.fromWarehouse || null
     }));
 }
@@ -65,10 +74,10 @@ exports.listChallans = async (req, res) => {
                 fromWarehouse: {
                     select: { id: true, name: true, code: true, type: true, address: true, contactPhone: true }
                 },
-                toWarehouse: {
+                targetWarehouse: {
                     select: { id: true, name: true, code: true, type: true }
                 },
-                requisition: {
+                StockRequisition: {
                     select: { id: true, requisitionNumber: true, purpose: true, priority: true }
                 },
                 items: true
@@ -104,8 +113,8 @@ exports.getChallan = async (req, res) => {
             where: { id, ispId },
             include: {
                 fromWarehouse: true,
-                toWarehouse: true,
-                requisition: {
+                targetWarehouse: true,
+                StockRequisition: {
                     include: {
                         targetWarehouse: true
                     }
@@ -125,19 +134,27 @@ exports.getChallan = async (req, res) => {
             where: { id: ispId },
             select: {
                 id: true,
-                name: true,
+                companyName: true,
                 contactPerson: true,
-                contactPhone: true,
-                contactEmail: true,
+                phoneNumber: true,
+                masterEmail: true,
                 address: true,
-                logo: true
+                logoUrl: true
             }
         });
 
         return res.json({
             success: true,
             challan: enriched,
-            company: ispInfo || {
+            company: ispInfo ? {
+                id: ispInfo.id,
+                name: ispInfo.companyName || 'KASHTRIX TELECOM & BROADBAND',
+                contactPerson: ispInfo.contactPerson || null,
+                contactPhone: ispInfo.phoneNumber || '+977-1-4XXXXXX',
+                contactEmail: ispInfo.masterEmail || 'logistics@kashtrix.com',
+                address: ispInfo.address || 'Central Logistics Center',
+                logo: ispInfo.logoUrl || null
+            } : {
                 name: 'KASHTRIX TELECOM & BROADBAND',
                 address: 'Central Logistics Center',
                 contactPhone: '+977-1-4XXXXXX',

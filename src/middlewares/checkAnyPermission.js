@@ -20,6 +20,21 @@ module.exports = function checkAnyPermission(permissionNames = []) {
             return res.status(403).json({ message: 'Access denied: User authentication incomplete or invalid' });
         }
 
+        if (req.user.isPlatformSuperAdmin === true) {
+            return next();
+        }
+
+        const platformDisabledSet = new Set(
+            (Array.isArray(req.user.platformDisabledPermissions) ? req.user.platformDisabledPermissions : []).map((p) => String(p).toLowerCase())
+        );
+        const activeCandidates = permissionNames.filter((p) => !platformDisabledSet.has(String(p || '').toLowerCase()));
+        if (permissionNames.length > 0 && activeCandidates.length === 0) {
+            return res.status(403).json({
+                message: `Access Denied: Required features [${permissionNames.join(', ')}] are disabled by Platform Setup.`,
+                requiredPermissions: permissionNames
+            });
+        }
+
         const rawRole = typeof req.user.role === 'string' ? req.user.role : (req.user.role?.name || '');
         const roleName = String(rawRole).trim().toLowerCase();
         if (

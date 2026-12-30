@@ -135,6 +135,19 @@ async function resolveActiveFiscalYear(prisma, ispId, fiscalYearId) {
     });
 }
 
+function isAdminUser(req) {
+    if (req.user?.isPlatformSuperAdmin) return true;
+    const role = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+    return ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(role);
+}
+
+function userHasPermission(req, permName) {
+    if (isAdminUser(req)) return true;
+    const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+    const denied = Array.isArray(req.user?.deniedPermissions) ? req.user.deniedPermissions : [];
+    return perms.includes(permName) && !denied.includes(permName);
+}
+
 function getMaxAllowedDiscountPercent(req) {
     const role = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
     if (['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(role)) {
@@ -239,7 +252,7 @@ async function validateBranchDiscountLimits(prisma, req, customerId, discountAmo
 async function extendSubscription(req, res, next) {
     const prisma = req.prisma;
     const { customerId, days, extendToDate, type, extensionMode } = req.body; // type: 'grace', 'compensation', 'admin_extension', 'admin_set_expiry'
-    
+
     try {
         console.log('[SUBSCRIPTION EXTENSION] Request received', {
             customerId: Number(customerId),
@@ -256,8 +269,8 @@ async function extendSubscription(req, res, next) {
         const canExtendSubscription = isAdmin || userPerms.includes('sub_extend_subscription');
         const canSpecialGrace = isAdmin || userPerms.includes('sub_special_grace');
         let subscription = await prisma.customerSubscription.findFirst({
-            where: { 
-                customerId: Number(customerId), 
+            where: {
+                customerId: Number(customerId),
                 isActive: true,
                 customer: {
                     ispId: req.ispId,
@@ -324,7 +337,7 @@ async function extendSubscription(req, res, next) {
                 await prisma.customer.update({
                     where: { id: customerRecord.id },
                     data: { subscribedPkgId: Number(pkgId) }
-                }).catch(() => {});
+                }).catch(() => { });
             }
         }
         if (subscription.isTrial && type !== 'special_grace' && !isAdmin && !canSetExpiry) {
@@ -511,22 +524,38 @@ async function extendSubscription(req, res, next) {
 /**
  * Pause / Play functionality
  */
+async function resolveCustomerSubscriptionTable(prisma) {
+    const rows = await prisma.$queryRawUnsafe(
+        `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = 'customersubscription' LIMIT 1`
+    ).catch(() => []);
+    return rows?.[0]?.TABLE_NAME || 'CustomerSubscription';
+}
+
 async function togglePause(req, res, next) {
     const prisma = req.prisma;
     const { customerId, action } = req.body; // action: 'pause' or 'play'
+    const rawComment = req.body?.comment ?? req.body?.reason ?? req.body?.pauseReason ?? '';
+    const pauseComment = String(rawComment || '').trim();
 
     try {
+        const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+        await ensureFinanceSchemaOnce(prisma);
+
         console.log('[SUBSCRIPTION PAUSE/PLAY] Request received', {
             customerId: Number(customerId),
             ispId: req.ispId,
-            action
+            action,
+            hasComment: Boolean(pauseComment)
         });
         if (!['pause', 'play'].includes(action)) {
             return res.status(400).json({ error: "Action must be 'pause' or 'play'" });
         }
+        if (action === 'pause' && !pauseComment) {
+            return res.status(400).json({ error: 'Pause comment is required when pausing service' });
+        }
         const subscription = await prisma.customerSubscription.findFirst({
-            where: { 
-                customerId: Number(customerId), 
+            where: {
+                customerId: Number(customerId),
                 isActive: true,
                 customer: { ispId: req.ispId, ...(req.branchId ? { branchId: req.branchId } : {}) }
             },
@@ -536,12 +565,16 @@ async function togglePause(req, res, next) {
 
         if (!subscription) return res.status(404).json({ error: 'Active subscription not found' });
 
+        const subTable = await resolveCustomerSubscriptionTable(prisma);
+        const actorName = [req.user?.firstName, req.user?.lastName].filter(Boolean).join(' ').trim() || req.user?.name || req.user?.email || null;
+        const actorId = req.user?.id ? Number(req.user.id) : null;
+
         if (action === 'pause') {
             if (!subscription.isPaused && new Date(subscription.planEnd) <= new Date()) {
                 return res.status(400).json({ error: 'Expired subscriptions cannot be paused' });
             }
-            
-            const pausedAt = new Date();
+
+            const pausedAt = subscription.isPaused && subscription.pauseDate ? new Date(subscription.pauseDate) : new Date();
             if (!subscription.isPaused) {
                 await prisma.$transaction(async (tx) => {
                     await tx.customerSubscription.update({
@@ -550,11 +583,30 @@ async function togglePause(req, res, next) {
                     });
                 });
             }
+            await prisma.$executeRawUnsafe(
+                `UPDATE \`${subTable}\` SET \`pauseReason\` = ?, \`pausedById\` = ?, \`pausedByName\` = ? WHERE \`id\` = ?`,
+                pauseComment,
+                actorId,
+                actorName,
+                subscription.id
+            );
+            await prisma.customerNote.create({
+                data: {
+                    customerId: Number(customerId),
+                    title: 'Service Paused',
+                    content: pauseComment,
+                    color: 'amber',
+                    createdById: actorId
+                }
+            }).catch((err) => {
+                console.warn('[SUBSCRIPTION PAUSE/PLAY] CustomerNote create warning:', err.message);
+            });
             await syncRadiusExpirationAndDisconnect(req.ispId, subscription.customer.connectionUsers, pausedAt, 'service pause');
             console.log('[SUBSCRIPTION PAUSE/PLAY] Pause synchronized', {
                 customerId: Number(customerId),
                 subscriptionId: subscription.id,
                 alreadyPaused: subscription.isPaused,
+                pauseComment,
                 radiusExpiration: formatRadiusExpiration(pausedAt),
                 timezone: 'Asia/Kathmandu'
             });
@@ -573,6 +625,10 @@ async function togglePause(req, res, next) {
                     data: { isPaused: false, pauseDate: null, planEnd: newPlanEnd }
                 });
             });
+            await prisma.$executeRawUnsafe(
+                `UPDATE \`${subTable}\` SET \`pauseReason\` = NULL, \`pausedById\` = NULL, \`pausedByName\` = NULL WHERE \`id\` = ?`,
+                subscription.id
+            ).catch(() => { });
             await syncRadiusExpirationAndDisconnect(req.ispId, subscription.customer.connectionUsers, newPlanEnd, 'service resume');
             console.log('[SUBSCRIPTION PAUSE/PLAY] Resume synchronized', {
                 customerId: Number(customerId),
@@ -582,7 +638,13 @@ async function togglePause(req, res, next) {
         }
 
 
-        res.json({ success: true, action, isPaused: action === 'pause' });
+        res.json({
+            success: true,
+            action,
+            isPaused: action === 'pause',
+            pauseReason: action === 'pause' ? pauseComment : null,
+            pausedByName: action === 'pause' ? actorName : null
+        });
     } catch (err) {
         console.error('[SUBSCRIPTION PAUSE/PLAY] Failed', {
             customerId: Number(customerId),
@@ -708,7 +770,7 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
                         rate: line.rate,
                         discountAmount: line.discountAmount
                     }
-                }).catch(() => {});
+                }).catch(() => { });
             }
         }
 
@@ -753,7 +815,7 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
     });
 }
 
-async function resolvePackageLineItemsFromConfig(txOrPrisma, pkgPrice, { isRenewal = false, dropWireMeters = 0, isFree = false } = {}) {
+async function resolvePackageLineItemsFromConfig(txOrPrisma, pkgPrice, { isRenewal = false, dropWireMeters = 0, isFree = false, customerDevices = [] } = {}) {
     if (!pkgPrice || !pkgPrice.id) return [];
     const pkgLinks = await findPackageChargeLinks(txOrPrisma, pkgPrice.id);
     const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
@@ -772,18 +834,21 @@ async function resolvePackageLineItemsFromConfig(txOrPrisma, pkgPrice, { isRenew
                 ? JSON.parse(pkgPrice.addonPricesJson)
                 : pkgPrice.addonPricesJson;
         }
-    } catch {}
+    } catch { }
 
+    const { buildDeviceInventoryLookup, resolveChargeDeviceLine } = require('../utils/deviceChargeResolver');
+    const devInvLookup = customerDevices.length ? await buildDeviceInventoryLookup(txOrPrisma, customerDevices) : null;
     const meters = Number(dropWireMeters || 0);
     return charges.map(c => {
         const unitRate = Number(customPrices[String(c.id)] !== undefined ? customPrices[String(c.id)] : (c.amount || 0));
         const isDw = !isRenewal && meters > 0 && isDropWireCharge(c);
         const qty = isDw ? meters : 1;
         const lineTotal = isFree ? 0 : Math.round(unitRate * qty * 100) / 100;
+        const { itemName: resolvedName, referenceId: resolvedRef } = resolveChargeDeviceLine(c, customerDevices, devInvLookup);
         return {
             id: c.id,
-            itemName: isDw ? `${c.name || 'Drop Wire'} (${meters}m x ${unitRate})` : (c.name || 'Package Charge'),
-            referenceId: c.referenceId || null,
+            itemName: isDw ? `${resolvedName} (${meters}m x ${unitRate})` : resolvedName,
+            referenceId: resolvedRef,
             itemPrice: lineTotal,
             isTaxable: c.isTaxable !== false,
             isTscApplicable: c.isTscApplicable === true
@@ -830,7 +895,7 @@ async function recalculateOrder(req, res, next) {
                 Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
                 Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
                 Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
-                    Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
+                Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
             );
             const isRenewalOrder = Boolean(
                 (firstNonTrialAnyPkg && firstNonTrialAnyPkg.id !== order.id) ||
@@ -853,11 +918,13 @@ async function recalculateOrder(req, res, next) {
                 }
             }
 
+            const customerDevices = await tx.customerDevice.findMany({ where: { customerId: order.customerId } }).catch(() => []);
             const pkgLineItems = targetPkgPrice
                 ? await resolvePackageLineItemsFromConfig(tx, targetPkgPrice, {
                     isRenewal: isRenewalOrder,
                     dropWireMeters,
-                    isFree: Boolean(order.customer?.isFree)
+                    isFree: Boolean(order.customer?.isFree),
+                    customerDevices
                 })
                 : [];
 
@@ -1024,18 +1091,22 @@ async function updateCustomerDropWire(req, res, next) {
 
                 if ((nonTaxItems.length === 0 || isLegacySinglePackageRow) && linkedCharges.length > 0) {
                     const prevDwItem = (targetOrder.items || []).find(it => isDropWireCharge(it));
+                    const { buildDeviceInventoryLookup, resolveChargeDeviceLine } = require('../utils/deviceChargeResolver');
+                    const allCustDevices = await tx.customerDevice.findMany({ where: { customerId: customer.id } }).catch(() => []);
+                    const custDevInvLookup = await buildDeviceInventoryLookup(tx, allCustDevices);
                     await tx.orderDetail.deleteMany({ where: { orderId: targetOrder.id } });
                     for (const c of linkedCharges) {
                         const unitRate = Number(customPrices[String(c.id)] !== undefined ? customPrices[String(c.id)] : (c.amount || 0));
                         const isDw = isDropWireCharge(c);
                         const qty = isDw && effectiveMeters > 0 ? effectiveMeters : 1;
                         const lineTotal = Math.round(unitRate * qty * 100) / 100;
-                        const dwBase = isDw ? resolveDwBaseLabel(prevDwItem, c.name) : (c.name || 'One-Time Charge');
+                        const { itemName: resolvedDevName, referenceId: resolvedDevRef } = resolveChargeDeviceLine(c, allCustDevices, custDevInvLookup);
+                        const dwBase = isDw ? resolveDwBaseLabel(prevDwItem, resolvedDevName) : resolvedDevName;
                         await tx.orderDetail.create({
                             data: {
                                 orderId: targetOrder.id,
                                 itemName: isDw && effectiveMeters > 0 ? `${dwBase} (${effectiveMeters}m x ${unitRate})` : dwBase,
-                                referenceId: c.referenceId || null,
+                                referenceId: resolvedDevRef || null,
                                 itemPrice: lineTotal
                             }
                         });
@@ -1130,7 +1201,10 @@ async function addAdjustmentItem(req, res, next) {
             }
         }
 
-        if (order.isPaid) return res.status(400).json({ error: 'Cannot add adjustment to a paid invoice.' });
+        const canEditPaid = isAdminUser(req) || userHasPermission(req, 'finance_edit_paid_invoice_items');
+        if (order.isPaid && !canEditPaid) {
+            return res.status(403).json({ error: 'Only Admin or users with Edit Paid Invoice Items permission can add items to a paid invoice.' });
+        }
         if (!order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED') {
             return res.status(400).json({ error: 'Cannot adjust a cancelled invoice.' });
         }
@@ -1192,10 +1266,12 @@ async function cancelInvoice(req, res, next) {
         reason,
         releaseInvoiceNumber = true,
         deductionAmount = 0,
+        refundableAmount,
         adjustNextInvoiceDates = true,
         nextOrderId,
         nextPackageStart,
-        nextPackageEnd
+        nextPackageEnd,
+        restoreFromOrderId
     } = req.body || {};
 
     if (!orderId || isNaN(orderId)) {
@@ -1242,7 +1318,10 @@ async function cancelInvoice(req, res, next) {
         const shouldReleaseInvoice = releaseInvoiceNumber === true || releaseInvoiceNumber === 'true';
         const originalInvoiceId = order.invoiceId ? String(order.invoiceId).trim() : null;
         const originalFiscalYearId = order.fiscalYearId || null;
-        const cleanReason = String(reason || '').trim() || 'Cancelled by administrator';
+        const cleanReason = String(reason || '').trim();
+        if (!cleanReason) {
+            return res.status(400).json({ error: 'Cancellation comment/reason is required' });
+        }
 
         const result = await prisma.$transaction(async (tx) => {
             const invoiceStatusTag = originalInvoiceId
@@ -1342,6 +1421,12 @@ async function cancelInvoice(req, res, next) {
                 otherActiveOrders.find(o => o.isPaid && o.packageEnd) ||
                 otherActiveOrders.find(o => o.packageEnd) ||
                 null;
+            const explicitNoRestore = String(restoreFromOrderId || '').trim().toUpperCase() === 'NONE';
+            const selectedPrevOrder = explicitNoRestore
+                ? null
+                : ((restoreFromOrderId
+                    ? (otherActiveOrders.find(o => o.id === Number(restoreFromOrderId)) || prevValidOrder)
+                    : prevValidOrder) || null);
             const nextActiveOrder = (nextOrderId ? newerActiveOrders.find(o => o.id === Number(nextOrderId)) : null)
                 || newerActiveOrders.find(o => o.isPaid)
                 || newerActiveOrders[0]
@@ -1451,8 +1536,49 @@ async function cancelInvoice(req, res, next) {
                         }
                     });
                 }
-            } else if (order.subscriptionId && orderSub && prevSub && orderSub.isActive) {
-                // Case A: Renewal/recharge created a new CustomerSubscription row -> deactivate it and reactivate previous subscription
+            } else if (!explicitNoRestore && selectedPrevOrder && selectedPrevOrder.packageEnd) {
+                // Case A/B unified: Restore from the explicitly selected (or latest prior active) invoice
+                const targetPrevSub = (selectedPrevOrder.subscriptionId
+                    ? allSubs.find(s => s.id === selectedPrevOrder.subscriptionId)
+                    : null) || orderSub || prevSub || activeSub;
+
+                if (orderSub && targetPrevSub && orderSub.id !== targetPrevSub.id && orderSub.isActive) {
+                    await tx.customerSubscription.update({
+                        where: { id: orderSub.id },
+                        data: { isActive: false, isInvoicing: false }
+                    });
+                }
+
+                if (targetPrevSub) {
+                    await tx.customerSubscription.update({
+                        where: { id: targetPrevSub.id },
+                        data: {
+                            ...(selectedPrevOrder.packageStart ? { planStart: selectedPrevOrder.packageStart } : {}),
+                            planEnd: selectedPrevOrder.packageEnd,
+                            isActive: true,
+                            isInvoicing: true,
+                            ...(otherPaidOrdersCount > 0 ? { isTrial: false } : {}),
+                            ...(selectedPrevOrder.package ? { package: selectedPrevOrder.package } : {})
+                        }
+                    });
+                }
+                revertedExpiryDate = selectedPrevOrder.packageEnd;
+                revertedPlanGroupName = selectedPrevOrder.packagePrice?.packagePlanDetails?.planName || targetPrevSub?.packagePrice?.packagePlanDetails?.planName || null;
+
+                const isNowExpired = revertedExpiryDate && new Date(revertedExpiryDate) <= new Date();
+                const nextStatus = isNowExpired
+                    ? 'inactive'
+                    : (otherPaidOrdersCount === 0 && targetPrevSub?.isTrial ? 'trial' : 'active');
+                await tx.customer.update({
+                    where: { id: order.customerId },
+                    data: {
+                        status: nextStatus,
+                        ...(selectedPrevOrder.package ? { subscribedPkgId: selectedPrevOrder.package, assignedPkg: selectedPrevOrder.package } : {}),
+                        ...(otherPaidOrdersCount === 0 ? { isRechargeable: false } : {})
+                    }
+                });
+            } else if (order.subscriptionId && orderSub && prevSub && orderSub.isActive && !explicitNoRestore) {
+                // Case A fallback (no active order packageEnd): deactivate renewal subscription and reactivate previous subscription
                 await tx.customerSubscription.update({
                     where: { id: orderSub.id },
                     data: { isActive: false, isInvoicing: false }
@@ -1477,20 +1603,8 @@ async function cancelInvoice(req, res, next) {
                     }
                 });
             } else if (orderSub) {
-                // Case B: Single subscription row, unlinked order (subscriptionId null), payOrder, or credit/initial order
-                if (prevValidOrder && prevValidOrder.packageEnd) {
-                    revertedExpiryDate = prevValidOrder.packageEnd;
-                    revertedPlanGroupName = prevValidOrder.packagePrice?.packagePlanDetails?.planName || null;
-                    await tx.customerSubscription.update({
-                        where: { id: orderSub.id },
-                        data: {
-                            ...(prevValidOrder.packageStart ? { planStart: prevValidOrder.packageStart } : {}),
-                            planEnd: prevValidOrder.packageEnd,
-                            isActive: true,
-                            ...(prevValidOrder.package ? { package: prevValidOrder.package } : {})
-                        }
-                    });
-                } else if (prevSub && orderSub.isActive) {
+                // Case B fallback: Single subscription row, unlinked order, or explicit no-restore
+                if (!explicitNoRestore && prevSub && orderSub.isActive) {
                     await tx.customerSubscription.update({
                         where: { id: orderSub.id },
                         data: { isActive: false, isInvoicing: false }
@@ -1538,10 +1652,21 @@ async function cancelInvoice(req, res, next) {
                 ispId: req.ispId,
                 order,
                 deductionAmount: Number(deductionAmount || 0),
+                ...(refundableAmount !== undefined ? { refundableAmount } : {}),
                 performedById: req.user?.id || null,
                 performedByName: req.user?.name || req.user?.email || `User #${req.user?.id || 0}`,
                 reason: cleanReason
             });
+
+            await tx.customerNote.create({
+                data: {
+                    customerId: order.customerId,
+                    title: `Invoice Cancelled (#${originalInvoiceId || order.id})`,
+                    content: cancelNote,
+                    color: 'pink',
+                    createdById: req.user?.id ? Number(req.user.id) : null
+                }
+            }).catch(() => {});
 
             await logAudit(tx, req.user?.id, 'INVOICE_CANCELLED', {
                 orderId: order.id,
@@ -1606,6 +1731,7 @@ async function getCancelInvoicePreview(req, res, next) {
         const {
             ensureWalletSchemaBeforeTx,
             findWalletDeductionForOrder,
+            resolveOrderWalletTarget,
             roundMoney
         } = require('../utils/walletHelper');
         await ensureWalletSchemaBeforeTx(prisma);
@@ -1624,7 +1750,10 @@ async function getCancelInvoicePreview(req, res, next) {
         });
         if (!order) return res.status(404).json({ error: 'Invoice not found or access denied' });
 
-        const walletDeduction = await findWalletDeductionForOrder(prisma, { ispId: req.ispId, order });
+        const [walletDeduction, walletTarget] = await Promise.all([
+            findWalletDeductionForOrder(prisma, { ispId: req.ispId, order }),
+            resolveOrderWalletTarget(prisma, { ispId: req.ispId, order })
+        ]);
         const originalDeducted = roundMoney(walletDeduction?.amount || 0);
 
         const startRaw = order.packageStart || order.orderDate;
@@ -1642,7 +1771,7 @@ async function getCancelInvoicePreview(req, res, next) {
             ? Math.max(0, roundMoney(originalDeducted - suggestedDeduction))
             : Math.max(0, roundMoney(Number(order.totalAmount || 0) - suggestedDeduction));
 
-        const [newerActiveOrders, prevActiveOrder] = await Promise.all([
+        const [newerActiveOrders, olderActiveOrders] = await Promise.all([
             prisma.customerOrderManagement.findMany({
                 where: {
                     customerId: order.customerId,
@@ -1659,7 +1788,7 @@ async function getCancelInvoicePreview(req, res, next) {
                 },
                 orderBy: [{ id: 'asc' }]
             }),
-            prisma.customerOrderManagement.findFirst({
+            prisma.customerOrderManagement.findMany({
                 where: {
                     customerId: order.customerId,
                     id: { lt: order.id },
@@ -1667,9 +1796,30 @@ async function getCancelInvoicePreview(req, res, next) {
                     isDeleted: false,
                     packageEnd: { not: null }
                 },
-                orderBy: [{ isPaid: 'desc' }, { id: 'desc' }]
+                include: {
+                    packagePrice: {
+                        include: {
+                            packagePlanDetails: { select: { planName: true } }
+                        }
+                    }
+                },
+                orderBy: [{ id: 'desc' }]
             })
         ]);
+
+        const prevActiveOrder = olderActiveOrders.find(o => o.isPaid) || olderActiveOrders[0] || null;
+        const previousActiveOrders = olderActiveOrders.map(o => ({
+            id: o.id,
+            invoiceId: o.invoiceId,
+            isPaid: o.isPaid,
+            orderDate: o.orderDate,
+            packageStart: o.packageStart,
+            packageEnd: o.packageEnd,
+            totalAmount: o.totalAmount,
+            packageName: o.packagePrice
+                ? `${o.packagePrice.packagePlanDetails?.planName || o.packagePrice.packageName || ''}${o.packagePrice.packageDuration ? ` (${o.packagePrice.packageDuration})` : ''}`.trim()
+                : null
+        }));
 
         const nextActiveOrderRecord = newerActiveOrders.find(o => o.isPaid) || newerActiveOrders[0] || null;
         let nextActiveOrder = null;
@@ -1694,13 +1844,18 @@ async function getCancelInvoicePreview(req, res, next) {
         res.json({
             orderId: order.id,
             originalDeducted,
-            entityType: walletDeduction?.fromEntityType || null,
+            hasLedgerDeduction: Boolean(walletDeduction && originalDeducted > 0),
+            entityType: walletDeduction?.fromEntityType || walletTarget?.entityType || null,
+            branchId: walletDeduction?.fromBranchId || walletTarget?.branchId || null,
+            entityName: walletTarget?.entityName || null,
             usedDays,
             totalDays,
             suggestedDeduction,
             orderTotal: roundMoney(order.totalAmount || 0),
             suggestedRefund,
-            nextActiveOrder
+            nextActiveOrder,
+            previousActiveOrders,
+            defaultPreviousOrderId: prevActiveOrder?.id || null
         });
     } catch (err) {
         next(err);
@@ -1869,7 +2024,10 @@ async function updateAdjustmentItem(req, res, next) {
         });
 
         if (!detail) return res.status(404).json({ error: 'Invoice item not found' });
-        if (detail.order.isPaid) return res.status(400).json({ error: 'Cannot modify items on a paid invoice.' });
+        const canEditPaid = isAdminUser(req) || userHasPermission(req, 'finance_edit_paid_invoice_items');
+        if (detail.order.isPaid && !canEditPaid) {
+            return res.status(403).json({ error: 'Only Admin or users with Edit Paid Invoice Items permission can modify items on a paid invoice.' });
+        }
 
         if (parsedPrice < 0 || Number(detail.itemPrice || 0) < 0) {
             const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
@@ -2002,12 +2160,12 @@ async function applyDiscount(req, res, next) {
                     await tx.customerSubscription.update({
                         where: { id: order.subscriptionId },
                         data: { isActive: true, updatedAt: new Date() }
-                    }).catch(() => {});
+                    }).catch(() => { });
                 }
                 await tx.customer.update({
                     where: { id: order.customerId },
                     data: { status: 'active', onboardStatus: 'fully_onboarded', isRechargeable: true }
-                }).catch(() => {});
+                }).catch(() => { });
                 return settled;
             }
             return recalc;
@@ -2031,7 +2189,10 @@ async function removeAdjustmentItem(req, res, next) {
 
         if (!detail) return res.status(404).json({ error: 'Item not found' });
 
-        if (detail.order.isPaid) return res.status(400).json({ error: 'Cannot remove items from a paid invoice.' });
+        const canEditPaid = isAdminUser(req) || userHasPermission(req, 'finance_edit_paid_invoice_items');
+        if (detail.order.isPaid && !canEditPaid) {
+            return res.status(403).json({ error: 'Only Admin or users with Edit Paid Invoice Items permission can remove items from a paid invoice.' });
+        }
 
         const updatedOrder = await prisma.$transaction(async (tx) => {
             await tx.orderDetail.delete({ where: { id: detail.id } });
@@ -2155,13 +2316,13 @@ async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYe
 
     const activeRanges = candidateBranchIds.length > 0
         ? await prisma.branchInvoiceRange.findMany({
-              where: {
-                  branchId: { in: candidateBranchIds },
-                  fiscalYearId: fiscalYear.id,
-                  isActive: true
-              },
-              orderBy: { id: 'desc' }
-          })
+            where: {
+                branchId: { in: candidateBranchIds },
+                fiscalYearId: fiscalYear.id,
+                isActive: true
+            },
+            orderBy: { id: 'desc' }
+        })
         : [];
 
     // Determine whether invoice number is required for this branch / parent / organization hierarchy.
@@ -2561,7 +2722,7 @@ async function syncOrderBilling(req, res, next) {
             subscriptionId: syncRes.subscription?.id || null,
             planEnd: syncRes.subscription?.planEnd || null,
             planGroupName: syncRes.planGroupName || null
-        }, req).catch(() => {});
+        }, req).catch(() => { });
 
         return res.json({
             success: true,
@@ -2667,7 +2828,7 @@ async function fullSettleFirstInvoice(req, res, next) {
                         createdById: req.user?.id ? Number(req.user.id) : null,
                         content: `[100% First-Invoice Settlement] Invoice #${order.invoiceId || order.id} settled to NPR 0 (Previous Total: NPR ${previousTotal.toLocaleString()}). Not sent to Accounting. Reason: ${reason} — Settled by: ${actorLabel}`
                     }
-                }).catch(() => {});
+                }).catch(() => { });
             }
 
             await logAudit(tx, req.user?.id, 'FIRST_INVOICE_100_PERCENT_SETTLEMENT', {
@@ -2714,7 +2875,7 @@ async function payOrder(req, res, next) {
     const prisma = req.prisma;
     const orderId = req.params.orderId || req.body.orderId;
     const { invoiceId, paymentMethod, amount, fiscalYearId, paymentMethodId } = req.body;
-    
+
     try {
         const order = await prisma.customerOrderManagement.findUnique({
             where: { id: Number(orderId) }
@@ -2724,9 +2885,9 @@ async function payOrder(req, res, next) {
         if (order.isPaid) return res.status(400).json({ error: 'Order already paid' });
 
         const customer = await prisma.customer.findFirst({
-            where: { 
-                id: order.customerId, 
-                ispId: req.ispId, 
+            where: {
+                id: order.customerId,
+                ispId: req.ispId,
                 isDeleted: false,
                 ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
             },
@@ -2762,7 +2923,7 @@ async function payOrder(req, res, next) {
         const fiscalYear = await resolveActiveFiscalYear(prisma, req.ispId, fiscalYearId);
         if (!fiscalYear) return res.status(400).json({ error: 'Select the fiscal year that is active for the current date' });
 
-        const paymentMethodRecord = paymentMethodId 
+        const paymentMethodRecord = paymentMethodId
             ? await prisma.billingPaymentMethod.findUnique({ where: { id: Number(paymentMethodId) } })
             : null;
 
@@ -2815,7 +2976,7 @@ async function payOrder(req, res, next) {
                 await tx.branchInvoiceRange.update({
                     where: { id: invValidation.matchedRange.id },
                     data: { current: invValidation.invoiceNumber + 1, updatedAt: new Date() }
-                }).catch(() => {});
+                }).catch(() => { });
             }
 
             const updatedOrder = await tx.customerOrderManagement.update({
@@ -2858,7 +3019,7 @@ async function renewSubscription(req, res, next) {
     const prisma = req.prisma;
     const { customerId, packageId, invoiceId, amount, fiscalYearId, paymentMethodId, invoiceType, discountType, discountValue, discountReason } = req.body;
     const isCredit = String(invoiceType || 'cash').trim().toLowerCase() === 'credit';
-    
+
     try {
         const subscription = await prisma.customerSubscription.findFirst({
             where: { customerId: Number(customerId), isActive: true }
@@ -2879,9 +3040,9 @@ async function renewSubscription(req, res, next) {
         if (pkgPrice.packagePlanDetails?.allowRenew === false) return res.status(400).json({ error: 'Renewal is disabled (Allow Renew = No) for this internet plan.' });
 
         const customer = await prisma.customer.findFirst({
-            where: { 
-                id: Number(customerId), 
-                ispId: req.ispId, 
+            where: {
+                id: Number(customerId),
+                ispId: req.ispId,
                 isDeleted: false,
                 ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
             },
@@ -3010,7 +3171,7 @@ async function renewSubscription(req, res, next) {
         }
 
         let invoiceRange = invValidation.matchedRange;
-        
+
         const renewalWindow = await getRenewalWindow(prisma, req.ispId, subscription);
         const planStart = renewalWindow.planStart;
         const planEnd = computeExpiryFromBase(planStart, pkgPrice.packageDuration);
@@ -3156,7 +3317,7 @@ async function renewSubscription(req, res, next) {
 
             await tx.customer.update({
                 where: { id: customer.id },
-                data: { 
+                data: {
                     subscribedPkgId: pkgPrice.id,
                     assignedPkg: pkgPrice.id,
                     isRechargeable: true,
@@ -3366,7 +3527,7 @@ async function getBillingStats(req, res, next) {
         // Group by month
         const monthlyStats = {};
         const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        
+
         for (let i = 0; i < 6; i++) {
             const d = new Date();
             d.setMonth(now.getMonth() - i);
@@ -3644,7 +3805,7 @@ async function listInvoices(req, res, next) {
         const formattedInvoices = orders.map(order => {
             const esewaPayment = esewaPaymentByOrderId.get(String(order.id)) || null;
             const accountingInvoice = accountingInvoices.get(order.id) || null;
-            const customerName = order.customer?.lead 
+            const customerName = order.customer?.lead
                 ? `${order.customer.lead.firstName} ${order.customer.lead.lastName || ''}`.trim()
                 : 'Unknown';
 
@@ -3659,10 +3820,10 @@ async function listInvoices(req, res, next) {
                 Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
                 Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
                 Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
-                    Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
+                Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
             );
             const isRenewalInvoice = !isTrialInvoice && Boolean(
-                (firstOrderId && order.id !== firstOrderId) ||
+                (firstOrderId && order.id > firstOrderId) ||
                 matchesRenewPricing ||
                 (order.customer?.isRechargeable && !order.isPaid)
             );
@@ -4214,8 +4375,8 @@ async function updatePaymentMode(req, res, next) {
         });
 
         if (!order) return res.status(404).json({ error: 'Paid invoice not found' });
-        
-        const paymentMethodRecord = paymentMethodId 
+
+        const paymentMethodRecord = paymentMethodId
             ? await prisma.billingPaymentMethod.findFirst({ where: { id: Number(paymentMethodId), ispId: req.ispId, isEnabled: true } })
             : null;
 
@@ -4600,12 +4761,12 @@ module.exports = {
     createInvoiceRange,
     toggleInvoiceRange,
     deleteInvoiceRange
-    ,listFiscalYears
-    ,createFiscalYear
-    ,updateFiscalYear
-    ,listPaymentMethods
-    ,savePaymentMethod
-    ,syncInvoiceToAccounting
-    ,markOrderAsCredit
-    ,getOrderAccountingLogs
+    , listFiscalYears
+    , createFiscalYear
+    , updateFiscalYear
+    , listPaymentMethods
+    , savePaymentMethod
+    , syncInvoiceToAccounting
+    , markOrderAsCredit
+    , getOrderAccountingLogs
 };

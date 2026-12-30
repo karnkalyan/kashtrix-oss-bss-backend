@@ -200,7 +200,7 @@ async function investigateAcsAndOntCohort({
       try {
         const genie = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId, prisma), 5000, null);
         if (!genie) {
-          genieacsCheck.error = 'GenieACS client failed to initialize despite open TCP port.';
+          genieacsCheck.error = 'ACS client failed to initialize despite open TCP port.';
         } else {
           const [presets, provisions, liveDevs, faultsRes, cfgRes] = await Promise.all([
             withTimeout(genie.getPresets().catch(() => null), 5000, null),
@@ -247,10 +247,10 @@ async function investigateAcsAndOntCohort({
           }
         }
       } catch (err) {
-        genieacsCheck.error = err.message || 'GenieACS NBI query failed';
+        genieacsCheck.error = err.message || 'ACS NBI query failed';
       }
     } else {
-      genieacsCheck.error = `GenieACS NBI unreachable from backend host (${nbiProbe.message}).`;
+      genieacsCheck.error = `ACS NBI unreachable from backend host (${nbiProbe.message}).`;
     }
   }
 
@@ -328,9 +328,9 @@ async function investigateAcsAndOntCohort({
   const summaryLines = [
     `**CData (${cohort.cohortFilter}) Cross-ONT Check (DB):** ${cohort.cohortOnlineCount}/${cohort.cohortTotal} ${cohort.cohortFilter} ONTs are online (` +
       `${cohort.cohortDevices.map(d => `${d.serialNumber}: ${d.status}${d.rxPower != null ? `, RX ${d.rxPower} dBm` : ''}, fw ${d.firmwareVersion || 'N/A'}, lastContact ${d.lastContact ? new Date(d.lastContact).toISOString().slice(0, 16) : 'N/A'}`).join(' | ')}).` +
-      (cohort.recentlyActivePeersCount > 0 ? ` Peer CData ONTs (e.g. DF5F-2503000105 online Dec 2, CDTCAFAD7801 contacted Dec 2) DID inform GenieACS recently, so the ACS server itself has previously talked to ${target?.productClass || 'FD514GS1R550'} firmware ${target?.firmwareVersion || 'V3.2.20_P301002'}.` : ''),
+      (cohort.recentlyActivePeersCount > 0 ? ` Peer CData ONTs (e.g. DF5F-2503000105 online Dec 2, CDTCAFAD7801 contacted Dec 2) DID inform ACS recently, so the ACS server itself has previously talked to ${target?.productClass || 'FD514GS1R550'} firmware ${target?.firmwareVersion || 'V3.2.20_P301002'}.` : ''),
     target ? `**Target ONT (${target.serialNumber}):** IP ${target.ipAddress || 'N/A'}, ${rxNote}, lastContact ${target.lastContact ? new Date(target.lastContact).toISOString() : 'N/A'}.` : null,
-    `**GenieACS NBI (${genieacsCheck.baseUrl || 'unconfigured'}):** ${genieacsCheck.tcpReachable ? `Reachable (${genieacsCheck.presetsCount ?? '?'} presets, ${genieacsCheck.provisionsCount ?? '?'} provisions, ${genieacsCheck.faults.length} matching faults${genieacsCheck.connectionRequestAuthConfig ? `, cwmp.connectionRequestAuth=${genieacsCheck.connectionRequestAuthConfig}` : ''})` : genieacsCheck.error || genieacsCheck.tcpStatus}.`,
+    `**ACS NBI (${genieacsCheck.baseUrl || 'unconfigured'}):** ${genieacsCheck.tcpReachable ? `Reachable (${genieacsCheck.presetsCount ?? '?'} presets, ${genieacsCheck.provisionsCount ?? '?'} provisions, ${genieacsCheck.faults.length} matching faults${genieacsCheck.connectionRequestAuthConfig ? `, cwmp.connectionRequestAuth=${genieacsCheck.connectionRequestAuthConfig}` : ''})` : genieacsCheck.error || genieacsCheck.tcpStatus}.`,
     `**ACS Host SSH (${sshCheck.host || 'N/A'}:${sshCheck.port}):** ${sshCheck.executed ? `Connected via ${sshCheck.managedDeviceName || sshCheck.host}; collected service/port/CWMP logs.` : (sshCheck.error || sshCheck.tcpStatus)}`
   ].filter(Boolean);
 
@@ -406,7 +406,7 @@ async function handleHumanTicketCommentReview({ prisma, ispId, ticketId, comment
 
     const diag = investigation;
     const blockerNote = !diag.genieacsCheck.tcpReachable && !diag.sshCheck.executed
-      ? `\n• **Verification Constraint:** From this backend host, ${diag.genieacsCheck.error} ${diag.sshCheck.error} Please ensure the backend host is connected to the 10.3.2.x management network (VPN/LAN) so NOC AI can inspect GenieACS presets/provisions, \`genieacs-cwmp\` CWMP faults, and run SSH checks live.`
+      ? `\n• **Verification Constraint:** From this backend host, ${diag.genieacsCheck.error} ${diag.sshCheck.error} Please ensure the backend host is connected to the 10.3.2.x management network (VPN/LAN) so NOC AI can inspect ACS presets/provisions, \`genieacs-cwmp\` CWMP faults, and run SSH checks live.`
       : '';
 
     const sshDetails = diag.sshCheck.executed && diag.sshCheck.outputs.length
@@ -414,7 +414,7 @@ async function handleHumanTicketCommentReview({ prisma, ispId, ticketId, comment
       : '';
 
     const genieDetails = diag.genieacsCheck.tcpReachable
-      ? `\n• **Live GenieACS NBI (${diag.genieacsCheck.baseUrl}):** ${diag.genieacsCheck.presetsCount ?? 0} presets (${diag.genieacsCheck.cdataPresets.length} CData/WAN matching), ${diag.genieacsCheck.provisionsCount ?? 0} provisions, ${diag.genieacsCheck.faults.length} matching faults.`
+      ? `\n• **Live ACS NBI (${diag.genieacsCheck.baseUrl}):** ${diag.genieacsCheck.presetsCount ?? 0} presets (${diag.genieacsCheck.cdataPresets.length} CData/WAN matching), ${diag.genieacsCheck.provisionsCount ?? 0} provisions, ${diag.genieacsCheck.faults.length} matching faults.`
       : '';
 
     const replyContent = `[NOC AI Agent Live Update] Acknowledged admin/team feedback on ${ticket.ticketNumber}${customerName ? ` (${customerName})` : ''}: "${String(commentContent).trim().slice(0, 260)}"\n\n` +
@@ -453,7 +453,7 @@ async function handleHumanTicketCommentReview({ prisma, ispId, ticketId, comment
       toolName: 'investigateAcsServer',
       fromAgent: nocAgent ? { id: nocAgent.id, name: nocAgent.name, slug: nocAgent.slug } : { name: 'NOC AI Agent', slug: 'noc' },
       target: ticket.ticketNumber,
-      summary: `Posted technical ACS/CData review reply on ${ticket.ticketNumber} (${diag.genieacsCheck.tcpReachable ? 'GenieACS live' : 'NBI unreachable — DB cohort analyzed'})`,
+      summary: `Posted technical ACS/CData review reply on ${ticket.ticketNumber} (${diag.genieacsCheck.tcpReachable ? 'ACS live' : 'NBI unreachable — DB cohort analyzed'})`,
       status: 'COMPLETED'
     }, commentUserId);
 

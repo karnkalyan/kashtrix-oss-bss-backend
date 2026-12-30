@@ -459,6 +459,78 @@ class GlobalPaymentController {
       res.status(400).json({ success: false, error: err.message });
     }
   }
+
+  async testGatewayConnection(req, res) {
+    try {
+      const ispId = req.ispId || 1;
+      const { gateway } = req.params;
+      const service = new GlobalPaymentService(ispId, this.#prisma);
+      const result = await service.testGatewayConnection(gateway);
+      res.json({ success: true, data: result });
+    } catch (err) {
+      const apiMsg = err.response?.data?.error?.message || err.response?.data?.errors?.[0]?.detail || err.response?.data?.message || err.message;
+      res.status(400).json({ success: false, error: apiMsg });
+    }
+  }
+
+  async createSquarePaymentLink(req, res) {
+    try {
+      const ispId = req.ispId || 1;
+      const { amount, currency, customerId, invoiceId, packageId, packageName, redirectUrl } = req.body;
+      if (!amount || Number(amount) <= 0) return res.status(400).json({ success: false, error: 'A valid amount is required' });
+      const service = new GlobalPaymentService(ispId, this.#prisma);
+      const result = await service.createSquarePaymentLink({
+        amount, currency, customerId: customerId || req.user?.customerId, invoiceId, packageId, packageName, redirectUrl
+      });
+      res.json({ success: true, data: result });
+    } catch (err) {
+      const apiMsg = err.response?.data?.errors?.[0]?.detail || err.message;
+      res.status(400).json({ success: false, error: apiMsg });
+    }
+  }
+
+  async verifySquareOrder(req, res) {
+    try {
+      const ispId = req.ispId || 1;
+      const { orderId, customerId, packageId, invoiceId } = req.body;
+      if (!orderId) return res.status(400).json({ success: false, error: 'Square orderId is required' });
+      const service = new GlobalPaymentService(ispId, this.#prisma);
+      const result = await service.verifySquareOrder({ orderId, customerId: customerId || req.user?.customerId, packageId, invoiceId });
+      res.json({ success: true, data: result });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  }
+
+  async createRazorpayPaymentLink(req, res) {
+    try {
+      const ispId = req.ispId || 1;
+      const { amount, currency, customerId, invoiceId, packageId, description, customerName, customerEmail, customerPhone, callbackUrl } = req.body;
+      if (!amount || Number(amount) <= 0) return res.status(400).json({ success: false, error: 'A valid amount is required' });
+      const service = new GlobalPaymentService(ispId, this.#prisma);
+      const result = await service.createRazorpayPaymentLink({
+        amount, currency, customerId: customerId || req.user?.customerId, invoiceId, packageId, description, customerName, customerEmail, customerPhone, callbackUrl
+      });
+      res.json({ success: true, data: result });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.response?.data?.error?.description || err.message });
+    }
+  }
+
+  async createAdyenSession(req, res) {
+    try {
+      const ispId = req.ispId || 1;
+      const { amount, currency, customerId, invoiceId, packageId, returnUrl, countryCode } = req.body;
+      if (!amount || Number(amount) <= 0) return res.status(400).json({ success: false, error: 'A valid amount is required' });
+      const service = new GlobalPaymentService(ispId, this.#prisma);
+      const result = await service.createAdyenSession({
+        amount, currency, customerId: customerId || req.user?.customerId, invoiceId, packageId, returnUrl, countryCode
+      });
+      res.json({ success: true, data: result });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.response?.data?.message || err.message });
+    }
+  }
 }
 
 module.exports = GlobalPaymentController;

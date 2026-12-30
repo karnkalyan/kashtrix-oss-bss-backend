@@ -19,6 +19,7 @@ const {
   uploadCustomerDocuments,
   getCustomerByPhoneNumber,
   getCustomerStatusSummary,
+  getCustomerAnalytics,
   getCustomerProfile,
   uploadCustomerProfilePhoto,
   changeOwnPortalPassword,
@@ -133,6 +134,7 @@ module.exports = (prisma) => {
   router.get('/', checkAnyPermission(['customer_read', 'customers_list', 'tasks_read_self', 'tasks_update']), listCustomers);
   router.get('/check-username', checkAnyPermission(['customer_create', 'customers_create', 'customer_read', 'customers_list', 'customer_change_username', 'customer_edit_profile', 'customer_provision_services']), checkUsernameAvailability);
   router.get('/summary', checkAnyPermission(['customer_read', 'customers_list']), getCustomerStatusSummary); // New endpoint
+  router.get('/analytics', checkAnyPermission(['customer_read', 'customers_list']), getCustomerAnalytics);
   router.post('/bulk-update', checkAnyPermission(['customer_update', 'customer_edit_profile', 'sub_change_package']), bulkUpdateCustomers);
   router.post('/by-phone',
     checkAnyPermission(['customer_read', 'customers_list']),

@@ -86,7 +86,7 @@ async function getFieldStaffLocations(req, res, next) {
                 email: true,
                 role: { select: { name: true } },
                 department: { select: { name: true } },
-                gpsLocations: {
+                user_gps_locations: {
                     take: 1,
                     orderBy: { timestamp: 'desc' }
                 }
@@ -95,7 +95,7 @@ async function getFieldStaffLocations(req, res, next) {
 
         const staleAfterMs = Math.max(60_000, Number(process.env.GPS_STALE_AFTER_MS || 300_000));
         const activeStaff = users.map(u => {
-            const latest = u.gpsLocations[0] || null;
+            const latest = u.user_gps_locations[0] || null;
             const ageMs = latest ? Date.now() - new Date(latest.receivedAt || latest.timestamp).getTime() : null;
             return {
                 userId: u.id,
@@ -120,29 +120,142 @@ async function getFieldStaffLocations(req, res, next) {
     }
 }
 
+function haversineMeters(lat1, lon1, lat2, lon2) {
+    const R = 6371000;
+    const dLat = ((lat2 - lat1) * Math.PI) / 180;
+    const dLon = ((lon2 - lon1) * Math.PI) / 180;
+    const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function summarizeGpsRoute(points = []) {
+    if (!Array.isArray(points) || points.length === 0) {
+        return {
+            totalPoints: 0,
+            totalDistanceMeters: 0,
+            totalDistanceKm: 0,
+            durationMinutes: 0,
+            stops: [],
+            gaps: []
+        };
+    }
+
+    let totalDistanceMeters = 0;
+    const stops = [];
+    const gaps = [];
+
+    let stopStartIdx = 0;
+    for (let i = 1; i < points.length; i += 1) {
+        const prev = points[i - 1];
+        const curr = points[i];
+        const dist = haversineMeters(prev.latitude, prev.longitude, curr.latitude, curr.longitude);
+        const dtMs = new Date(curr.timestamp).getTime() - new Date(prev.timestamp).getTime();
+
+        // Filter wild GPS teleport jitter (> 50km jump in < 60s)
+        if (!(dist > 50000 && dtMs < 60000)) {
+            totalDistanceMeters += dist;
+        }
+
+        if (dtMs >= 15 * 60 * 1000) {
+            gaps.push({
+                from: prev.timestamp,
+                to: curr.timestamp,
+                durationMinutes: Math.round(dtMs / 60000)
+            });
+        }
+
+        const anchor = points[stopStartIdx];
+        const driftFromAnchor = haversineMeters(anchor.latitude, anchor.longitude, curr.latitude, curr.longitude);
+        if (driftFromAnchor > 50) {
+            const dwellMs = new Date(prev.timestamp).getTime() - new Date(anchor.timestamp).getTime();
+            if (dwellMs >= 4 * 60 * 1000) {
+                stops.push({
+                    latitude: anchor.latitude,
+                    longitude: anchor.longitude,
+                    arrivedAt: anchor.timestamp,
+                    departedAt: prev.timestamp,
+                    durationMinutes: Math.round(dwellMs / 60000),
+                    pointIndex: stopStartIdx
+                });
+            }
+            stopStartIdx = i;
+        }
+    }
+
+    // Check trailing stop
+    if (points.length > 1) {
+        const anchor = points[stopStartIdx];
+        const last = points[points.length - 1];
+        const dwellMs = new Date(last.timestamp).getTime() - new Date(anchor.timestamp).getTime();
+        if (dwellMs >= 4 * 60 * 1000 && stopStartIdx < points.length - 1) {
+            stops.push({
+                latitude: anchor.latitude,
+                longitude: anchor.longitude,
+                arrivedAt: anchor.timestamp,
+                departedAt: last.timestamp,
+                durationMinutes: Math.round(dwellMs / 60000),
+                pointIndex: stopStartIdx
+            });
+        }
+    }
+
+    const firstMs = new Date(points[0].timestamp).getTime();
+    const lastMs = new Date(points[points.length - 1].timestamp).getTime();
+    const durationMinutes = Math.max(0, Math.round((lastMs - firstMs) / 60000));
+
+    return {
+        totalPoints: points.length,
+        totalDistanceMeters: Math.round(totalDistanceMeters),
+        totalDistanceKm: Number((totalDistanceMeters / 1000).toFixed(2)),
+        durationMinutes,
+        stops,
+        gaps
+    };
+}
+
 async function getLocationHistory(req, res, next) {
     try {
         const userId = Number(req.params.userId);
-        const { limit = 100 } = req.query;
+        const { limit = 1000, date, from, to } = req.query;
 
         const target = await req.prisma.user.findFirst({ where: {
             id: userId, ispId: Number(req.ispId), isDeleted: false,
             ...(req.branchId ? { branchId: req.branchId } : {}),
             ...(req.user?.resellerId ? { resellerId: req.user.resellerId } : {}),
-        }, select: { id: true } });
+        }, select: { id: true, name: true } });
         if (!target) return res.status(404).json({ success: false, error: 'Field staff user not found' });
-        const history = await req.prisma.userGPSLocation.findMany({
-            where: { userId: target.id },
-            take: Math.min(1000, Math.max(1, Number(limit) || 100)),
-            orderBy: { timestamp: 'desc' }
+
+        const where = { userId: target.id };
+        if (date && /^\d{4}-\d{2}-\d{2}$/.test(String(date).trim())) {
+            const start = new Date(`${String(date).trim()}T00:00:00.000Z`);
+            const end = new Date(`${String(date).trim()}T23:59:59.999Z`);
+            // Broaden window slightly (+/- 6h) to cover local timezone offsets (e.g. UTC+05:45)
+            where.timestamp = {
+                gte: new Date(start.getTime() - 6 * 3600 * 1000),
+                lte: new Date(end.getTime() + 6 * 3600 * 1000)
+            };
+        } else if (from || to) {
+            where.timestamp = {};
+            if (from) where.timestamp.gte = new Date(String(from));
+            if (to) where.timestamp.lte = new Date(String(to));
+        }
+
+        const rawHistory = await req.prisma.userGPSLocation.findMany({
+            where,
+            take: Math.min(2000, Math.max(1, Number(limit) || 1000)),
+            orderBy: { timestamp: 'asc' }
         });
+
+        const summary = summarizeGpsRoute(rawHistory);
 
         await req.prisma.auditLog.create({ data: {
             ispId: Number(req.ispId), branchId: req.branchId || null, userId: req.user.id,
-            action: 'GPS_LOCATION_HISTORY_VIEWED', details: JSON.stringify({ targetUserId: target.id, records: history.length }), ip: req.ip,
+            action: 'GPS_LOCATION_HISTORY_VIEWED', details: JSON.stringify({ targetUserId: target.id, date: date || null, records: rawHistory.length }), ip: req.ip,
         } }).catch(() => {});
 
-        return res.json({ success: true, data: history });
+        return res.json({ success: true, data: rawHistory, summary });
     } catch (err) {
         return next(err);
     }

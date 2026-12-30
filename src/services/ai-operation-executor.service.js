@@ -548,7 +548,7 @@ async function createTicketOperation(prisma, ispId, user, message) {
   return { operation, performed: ['createTicket'], data: { success: true, ticket } };
 }
 
-async function executeOperation({ prisma, ispId, user, message, contextMessage }) {
+async function executeOperation({ prisma, ispId, user, message, contextMessage, conversationId = null, agentId = null }) {
   const operation = inferOperation(message, contextMessage);
   if (!operation) return null;
 
@@ -892,8 +892,12 @@ async function executeOperation({ prisma, ispId, user, message, contextMessage }
     if (!canAny(user, ['asterisk_manage', 'asterisk_read', 'dashboard_view'])) return { operation, approvalRequired: true, error: 'Your role cannot initiate VoIP calls.' };
     const dest = String(message || '').match(/\b(?:ext(?:ension)?\s*)?(\+?\d{3,15})\b/i)?.[1] || '';
     const mode = /\bami|pbx\s*only\b/i.test(message) ? 'ami' : 'auto';
-    const data = await placeVoipCall({ prisma, ispId, user, destination: dest, mode });
-    return { operation: 'makeVoipCall', performed: ['makeVoipCall'], data, error: data.dialed ? null : data.error };
+    const rawMsg = String(message || '');
+    const wantsHuman = /\b(connect\s+(me|karo|kardo)|mujhe\s+(connect|jod)|main\s+(khud\s+)?baat|i'?ll\s+talk|i\s+will\s+talk|let\s+me\s+talk|manual(ly)?\s+call)\b/i.test(rawMsg);
+    const timeFromMsg = rawMsg.match(/\b(\d{1,2}:\d{2}(?:\s*(?:am|pm))?|in\s+\d{1,3}\s*(?:min(?:ute)?s?|hours?|hrs?))\b/i)?.[1] || '';
+    const emailsFromMsg = rawMsg.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+    const data = await placeVoipCall({ prisma, ispId, user, destination: dest, mode, talkMode: wantsHuman ? 'human' : 'ai', objective: rawMsg.slice(0, 400), scheduledTime: timeFromMsg, emailReportTo: emailsFromMsg, conversationId, agentId });
+    return { operation: 'makeVoipCall', performed: ['makeVoipCall'], data, error: (data.dialed || data.scheduled) ? null : data.error };
   }
 
   if (operation === 'getVoipExtensions') {

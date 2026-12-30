@@ -37,19 +37,30 @@ module.exports = (prisma) => {
   // 3. Razorpay
   router.post('/razorpay/order', (req, res) => controller.createRazorpayOrder(req, res));
   router.post('/razorpay/create-order', (req, res) => controller.createRazorpayOrder(req, res));
+  router.post('/razorpay/payment-link', (req, res) => controller.createRazorpayPaymentLink(req, res));
   router.post('/razorpay/verify', (req, res) => controller.verifyRazorpayPayment(req, res));
 
-  // 4. Khalti
+  // 4. Square Up (Checkout Payment Links v2 & Orders v2)
+  router.post('/square/payment-link', (req, res) => controller.createSquarePaymentLink(req, res));
+  router.post('/square/verify', (req, res) => controller.verifySquareOrder(req, res));
+
+  // 5. Adyen (Global Cards / Wallets Checkout v71)
+  router.post('/adyen/session', (req, res) => controller.createAdyenSession(req, res));
+
+  // 6. Khalti (Legacy compatibility)
   router.post('/khalti/initiate', (req, res) => controller.initiateKhaltiPayment(req, res));
   router.post('/khalti/verify', (req, res) => controller.verifyKhaltiPayment(req, res));
 
-  // 5. Fonepay
+  // 7. Fonepay (Legacy compatibility)
   router.post('/fonepay/initiate', (req, res) => controller.initiateFonepayPayment(req, res));
   router.post('/fonepay/verify', (req, res) => controller.verifyFonepayPayment(req, res));
 
-  // 6. InstaPay
+  // 8. InstaPay
   router.post('/instapay/initiate', (req, res) => controller.initiateInstaPay(req, res));
   router.post('/instapay/verify', (req, res) => controller.verifyInstaPay(req, res));
+
+  // Live credential verification
+  router.post('/test/:gateway', auth, checkPermission('settings_read'), (req, res) => controller.testGatewayConnection(req, res));
 
   // Per-gateway configuration
   router.get('/config/:gateway', auth, checkPermission('settings_read'), (req, res) => controller.getGatewayConfig(req, res));

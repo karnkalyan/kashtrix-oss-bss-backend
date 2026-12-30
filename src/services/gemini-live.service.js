@@ -6,10 +6,10 @@ const getOperationExecutor = () => require('./ai-operation-executor.service');
 const { orchestrateTools } = require('./ai-tool-orchestrator.service');
 const { computeEffectivePermissions } = require('../utils/permissionHelper');
 
-const DEFAULT_LIVE_MODEL = 'models/gemini-2.5-flash-native-audio-preview-12-2025';
+const DEFAULT_LIVE_MODEL = 'models/gemini-2.5-flash-native-audio-preview-09-2025';
 const DEFAULT_LIVE_FALLBACK_MODELS = [
-  'models/gemini-2.5-flash-native-audio-preview-12-2025',
   'models/gemini-2.5-flash-native-audio-preview-09-2025',
+  'models/gemini-2.5-flash-native-audio-preview-12-2025',
   'models/gemini-2.0-flash-live-001',
   'models/gemini-2.0-flash-exp'
 ];
@@ -20,34 +20,39 @@ const normalizeModelName = (model) => {
   return raw.startsWith('models/') ? raw : `models/${raw}`;
 };
 
-// Upsample 8kHz Int16 PCM -> 16kHz Int16 PCM (2x linear interpolation)
-function upsample8kTo16k(pcm8kBuf) {
+// Upsample 8kHz Int16 PCM -> 16kHz Int16 PCM (2x linear interpolation with cross-chunk continuity)
+function upsample8kTo16k(pcm8kBuf, prevSampleRef = null) {
   const samples = Math.floor(pcm8kBuf.length / 2);
   if (samples <= 0) return Buffer.alloc(0);
   const out = Buffer.allocUnsafe(samples * 4);
+  let prev = prevSampleRef ? prevSampleRef.value : pcm8kBuf.readInt16LE(0);
   for (let i = 0; i < samples; i += 1) {
-    const s0 = pcm8kBuf.readInt16LE(i * 2);
-    const s1 = i + 1 < samples ? pcm8kBuf.readInt16LE((i + 1) * 2) : s0;
-    const mid = (s0 + s1) >> 1;
-    out.writeInt16LE(s0, i * 4);
-    out.writeInt16LE(mid, i * 4 + 2);
+    const s = pcm8kBuf.readInt16LE(i * 2);
+    const mid = (prev + s) >> 1;
+    out.writeInt16LE(mid, i * 4);
+    out.writeInt16LE(s, i * 4 + 2);
+    prev = s;
   }
+  if (prevSampleRef) prevSampleRef.value = prev;
   return out;
 }
 
-// Downsample 24kHz Int16 PCM -> 8kHz Int16 PCM (3:1 averaged decimation)
+// Downsample 24kHz Int16 PCM -> 8kHz Int16 PCM (3:1 with 5-tap low-pass anti-aliasing filter [1,3,4,3,1]/12)
 function downsample24kTo8k(pcm24kBuf) {
   const samples24 = Math.floor(pcm24kBuf.length / 2);
   const samples8 = Math.floor(samples24 / 3);
   if (samples8 <= 0) return Buffer.alloc(0);
   const out = Buffer.allocUnsafe(samples8 * 2);
+  const readAt = (idx) => {
+    const clamped = Math.max(0, Math.min(samples24 - 1, idx));
+    return pcm24kBuf.readInt16LE(clamped * 2);
+  };
   for (let i = 0; i < samples8; i += 1) {
-    const idx = i * 3 * 2;
-    const a = pcm24kBuf.readInt16LE(idx);
-    const b = pcm24kBuf.readInt16LE(idx + 2);
-    const c = pcm24kBuf.readInt16LE(idx + 4);
-    const avg = Math.max(-32768, Math.min(32767, Math.round((a + b + c) / 3)));
-    out.writeInt16LE(avg, i * 2);
+    const c = i * 3 + 1;
+    const val = Math.round(
+      (readAt(c - 2) + 3 * readAt(c - 1) + 4 * readAt(c) + 3 * readAt(c + 1) + readAt(c + 2)) / 12
+    );
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, val)), i * 2);
   }
   return out;
 }
@@ -110,6 +115,34 @@ const LIVE_TOOL_DECLARATIONS = [
             }
           },
           required: ['reason', 'intentSummary']
+        }
+      },
+      {
+        name: 'record_call_outcome',
+        description:
+          'OUTBOUND CALLS ONLY: Save the verified result of this phone conversation for the staff member who requested the call. Call this as soon as the customer has answered the purpose of the call (e.g. whether their internet is working), BEFORE saying goodbye.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            objectiveAnswered: { type: 'BOOLEAN', description: 'True if the customer actually answered the call objective.' },
+            internetWorking: { type: 'STRING', description: 'yes, no, partially, or unknown (only if the call was about internet/service status).' },
+            customerFeedback: { type: 'STRING', description: 'What the customer actually said, in English, faithful to their words.' },
+            summary: { type: 'STRING', description: 'One or two sentence English summary of the conversation for the staff member.' },
+            followUpNeeded: { type: 'BOOLEAN', description: 'True if a ticket, technician visit, callback, or other follow-up is required.' },
+            followUpNote: { type: 'STRING', description: 'What follow-up is needed, if any.' }
+          },
+          required: ['summary']
+        }
+      },
+      {
+        name: 'end_phone_call',
+        description:
+          'Hang up the live phone call after you have said a short goodbye. Use it when the conversation is complete, the customer asks to end, or nobody is responding.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            reason: { type: 'STRING', description: 'Short reason for ending the call.' }
+          }
         }
       }
     ]
@@ -399,6 +432,27 @@ class GeminiLiveService {
         };
       }
 
+      if (name === 'record_call_outcome') {
+        const outcome = {
+          objectiveAnswered: args.objectiveAnswered === undefined ? null : Boolean(args.objectiveAnswered),
+          internetWorking: String(args.internetWorking || 'unknown').trim().toLowerCase(),
+          customerFeedback: String(args.customerFeedback || '').trim(),
+          summary: String(args.summary || '').trim(),
+          followUpNeeded: Boolean(args.followUpNeeded),
+          followUpNote: String(args.followUpNote || '').trim(),
+          recordedAt: new Date().toISOString()
+        };
+        session.onEvent?.('outcome', outcome);
+        return { ok: true, status: 'outcome_saved', message: 'Outcome saved. Thank the customer briefly, say goodbye, then call end_phone_call.' };
+      }
+
+      if (name === 'end_phone_call') {
+        const reason = String(args.reason || 'Conversation complete').trim();
+        // Let the goodbye audio finish playing before hanging up
+        setTimeout(() => session.onEvent?.('endCall', { reason }), 3500);
+        return { ok: true, status: 'ending_call', message: 'The call will be disconnected now. Do not say anything else.' };
+      }
+
       if (name === 'escalate_to_human_agent') {
         const reason = String(args.reason || 'Human assistance required').trim();
         const intentSummary = String(args.intentSummary || '').trim();
@@ -660,7 +714,7 @@ class GeminiLiveService {
    * Headless Gemini Live bridge for inbound SIP Softphone calls.
    * Accepts 8kHz Int16 PCM from RTP and emits 8kHz Int16 PCM back to RTP.
    */
-  async startSipBridge({ ispId, call, model, voice, language, onAudio8k, onInterrupted, onTranscript, onHandoff, onStatus, onError }) {
+  async startSipBridge({ ispId, call, model, voice, language, outbound = null, onAudio8k, onInterrupted, onTranscript, onHandoff, onOutcome, onEndCall, onStatus, onError }) {
     const bridgeId = `sip_${ispId}_${call?.callId || Date.now()}`;
     this.stopSession(bridgeId, 'Restarting SIP AI bridge', true);
 
@@ -703,7 +757,29 @@ class GeminiLiveService {
       ? `Matched Customer Record: Name="${callerCustomer.name}", CustomerID="${callerCustomer.customerUniqueId || callerCustomer.id}", Username="${callerCustomer.username || 'N/A'}", Phone="${callerCustomer.phone}", Plan="${callerCustomer.planName || 'N/A'}", Active=${callerCustomer.isActive}, Address="${callerCustomer.address || 'N/A'}".`
       : `No pre-matched customer record found for "${callerNum}". Ask for their username/name/phone if they need account-specific checks.`;
 
-    const systemInstruction = await this.buildSystemInstruction(
+    const isOutbound = Boolean(outbound);
+    const objective = String(outbound?.objective || '').trim() || 'Check with the customer whether their internet and services are working properly and collect their feedback.';
+    const requestedBy = String(outbound?.requestedBy || 'the support team').trim();
+    const outboundInstruction = isOutbound
+      ? [
+          `This is an OUTBOUND phone call that YOU placed on behalf of ${requestedBy} to "${callerName}" (${callerNum}). The customer has just picked up.`,
+          callerContextNote,
+          `CALL OBJECTIVE: ${objective}`,
+          outbound?.context ? `Background known to staff: ${String(outbound.context).slice(0, 1200)}` : '',
+          `IMPORTANT OUTBOUND CALL TIMING (PSTN/GSM EARLY-ANSWER HANDLING): The phone trunk may connect while the customer's phone is still ringing (you might hear ringback tones "tuuu... tuuu..." or silence for 5–20 seconds before the human picks up). DO NOT speak your main greeting into ringback tones! Wait until you hear a human voice (like "Hello", "Haan", "Namaste", "Ji"). The moment a human speaks, IMMEDIATELY greet them by name in ${defaultLanguage} (under 15 words), introduce yourself from the ISP, and ask the objective question directly. If they say "Hello?" again, answer them immediately and naturally.`,
+          `STRICT LANGUAGE RULE: Speak in ${defaultLanguage} (or match Hindi/Nepali/English if the customer speaks in one of those). Keep every spoken turn short (1–2 sentences max, natural phone pace). IMPORTANT: Do NOT call lookup_customer_or_caller unless you genuinely lack information not already in the Matched Customer Record above. Listen carefully to their feedback, confirm you understood, then call record_call_outcome, thank them, and call end_phone_call.`,
+          'As soon as you have their answer, call record_call_outcome with what they actually said (never invent an answer). Then thank them, say a short goodbye, and call end_phone_call.',
+          'If they ask to speak to a person, call escalate_to_human_agent. If nobody responds after you speak twice, call record_call_outcome with objectiveAnswered=false and then end_phone_call.'
+        ].filter(Boolean).join(' ')
+      : '';
+
+    const systemInstruction = isOutbound
+      ? await this.buildSystemInstruction(
+          { ispId, userName: `${callerName} (${callerNum})`, role: 'Customer (outbound call)' },
+          outboundInstruction,
+          defaultLanguage
+        )
+      : await this.buildSystemInstruction(
       { ispId, userName: `${callerName} (${callerNum})`, role: 'Phone Caller' },
       `This is a live incoming SIP phone call from phone number "${callerNum}". ${callerContextNote} Greet the caller briefly in one short sentence in ${defaultLanguage} (use their name if known) and ask how you can help. When they ask about their account, internet, billing, or any issue, use lookup_customer_or_caller or consult_kashtrix_agents to get real answers from Kashtrix agents.`,
       defaultLanguage
@@ -730,15 +806,35 @@ class GeminiLiveService {
       ws: null,
       toolUser: null,
       isSipBridge: true,
+      transcriptHistory: [],
       onEvent: (eventName, payload) => {
         if (eventName === 'status') {
           console.log(`🤖 [GeminiLive SIP ${ispId}] status=${payload?.status} model=${payload?.model || ''}`);
           onStatus?.(payload);
           if (payload?.status === 'ready' && !session.greetedOnce) {
             session.greetedOnce = true;
-            // Trigger initial greeting on answered SIP call only once
+            if (!isOutbound) {
+              // Inbound call: caller is already on the line, greet immediately
+              this.pushText(bridgeId, {
+                text: `[Phone call connected from ${callerName} (${callerNum}). Greet the caller briefly in ${defaultLanguage} and ask how you can help.]`
+              });
+            } else {
+              // Outbound call: wait briefly for human "Hello" (avoids speaking into PSTN ringback tone before pickup!).
+              // If no speech arrives within 7s (e.g. direct SIP extension that answered silently), say a brief "Hello?" prompt.
+              session.outboundWaitTimer = setTimeout(() => {
+                if (!session.closed && session.ready && !(session.transcriptHistory || []).length) {
+                  this.pushText(bridgeId, {
+                    text: `[Outbound line to ${callerName} (${callerNum}) is connected. If nobody has spoken yet, say a short "Hello, ${callerName} ji?" in ${defaultLanguage} and wait for them to respond before stating the full message.]`
+                  });
+                }
+              }, 7000);
+              if (typeof session.outboundWaitTimer.unref === 'function') session.outboundWaitTimer.unref();
+            }
+          } else if (payload?.status === 'ready' && session.greetedOnce && session.reconnectCount > 0) {
+            // Seamlessly resume mid-call without repeating the greeting
+            const recentLines = (session.transcriptHistory || []).slice(-8).map(t => `${t.role}: ${t.text}`).join(' | ');
             this.pushText(bridgeId, {
-              text: `[Phone call connected from ${callerName} (${callerNum}). Greet the caller briefly in ${defaultLanguage} and ask how you can help.]`
+              text: `[Audio stream reconnected mid-call. DO NOT greet or introduce yourself again. Already discussed: ${recentLines || 'already greeted'}. Continue naturally in ${defaultLanguage} from where the conversation left off.]`
             });
           }
         } else if (eventName === 'audio' && payload?.pcmBase64) {
@@ -750,12 +846,28 @@ class GeminiLiveService {
           onInterrupted?.();
         } else if (eventName === 'transcript') {
           if (payload?.text?.trim()) {
-            console.log(`💬 [GeminiLive SIP ${ispId}] ${payload.role}: ${payload.text.trim()}`);
+            const clean = payload.text.trim();
+            if (clean !== '<noise>') {
+              const last = session.transcriptHistory[session.transcriptHistory.length - 1];
+              if (last && last.role === payload.role) {
+                last.text = `${last.text} ${clean}`.slice(-300);
+              } else {
+                session.transcriptHistory.push({ role: payload.role, text: clean });
+                if (session.transcriptHistory.length > 20) session.transcriptHistory = session.transcriptHistory.slice(-20);
+              }
+            }
+            console.log(`💬 [GeminiLive SIP ${ispId}] ${payload.role}: ${clean}`);
           }
           onTranscript?.(payload);
         } else if (eventName === 'handoff') {
           console.log(`🙋 [GeminiLive SIP ${ispId}] Human handoff requested: ${payload?.reason}`);
           onHandoff?.(payload);
+        } else if (eventName === 'outcome') {
+          console.log(`📝 [GeminiLive SIP ${ispId}] Call outcome recorded: ${payload?.summary}`);
+          onOutcome?.(payload);
+        } else if (eventName === 'endCall') {
+          console.log(`📴 [GeminiLive SIP ${ispId}] AI ended call: ${payload?.reason}`);
+          onEndCall?.(payload);
         } else if (eventName === 'error') {
           console.error(`❌ [GeminiLive SIP ${ispId}] error:`, payload?.message || 'SIP AI error');
           onError?.(payload?.message || 'SIP AI error');
@@ -766,17 +878,18 @@ class GeminiLiveService {
     this.sessions.set(bridgeId, session);
     this.connectNextModel(session);
 
-    // Batch 20ms RTP frames into 100ms (1600 bytes @ 8kHz) chunks for reliable Gemini VAD & low WS overhead
+    // Batch 20ms RTP frames into 60ms (960 bytes @ 8kHz) chunks for low-latency, click-free Gemini VAD
     let rxAccum = Buffer.alloc(0);
+    const prevSampleRef = { value: 0 };
     return {
       bridgeId,
       pushCallerAudio8k: (pcm8kBuf) => {
         if (!pcm8kBuf?.length || session.closed || !session.ready) return;
         rxAccum = Buffer.concat([rxAccum, pcm8kBuf]);
-        if (rxAccum.length >= 1600) {
+        if (rxAccum.length >= 960) {
           const chunk = rxAccum;
           rxAccum = Buffer.alloc(0);
-          const pcm16 = upsample8kTo16k(chunk);
+          const pcm16 = upsample8kTo16k(chunk, prevSampleRef);
           if (pcm16.length) {
             this.pushAudio(bridgeId, { pcmBase64: pcm16.toString('base64'), sampleRate: 16000 });
           }
@@ -809,6 +922,11 @@ class GeminiLiveService {
 
     geminiWs.on('open', () => {
       if (session.closed || session.ws !== geminiWs) return;
+      const activeSystemInstruction =
+        session.reconnectCount > 0 && Array.isArray(session.transcriptHistory) && session.transcriptHistory.length > 0
+          ? `${session.systemInstruction} [IMPORTANT RECONNECT CONTEXT: You ALREADY greeted the caller and are mid-conversation. NEVER repeat the greeting or re-introduce yourself. Previous transcript: ${session.transcriptHistory.slice(-8).map(t => `${t.role}: ${t.text}`).join(' | ')}]`
+          : session.systemInstruction;
+
       const setupPayload = {
         setup: {
           model,
@@ -823,7 +941,7 @@ class GeminiLiveService {
             }
           },
           systemInstruction: {
-            parts: [{ text: session.systemInstruction }]
+            parts: [{ text: activeSystemInstruction }]
           },
           ...(session.includeTools ? { tools: LIVE_TOOL_DECLARATIONS } : {}),
           ...(session.includeVadConfig
@@ -880,6 +998,8 @@ class GeminiLiveService {
           }
           if (!session.closed && session.ws === geminiWs && geminiWs.readyState === WebSocket.OPEN) {
             geminiWs.send(JSON.stringify({ toolResponse: { functionResponses } }));
+            // Brief settle pause before resuming audio streaming so Gemini Live doesn't race audio vs toolResponse
+            await new Promise((r) => setTimeout(r, 180));
           }
         } finally {
           session.pendingToolCall = false;
@@ -970,7 +1090,7 @@ class GeminiLiveService {
         // Reconnect mid-call if Gemini WS drops unexpectedly while SIP call is still active
         session.reconnectCount = (session.reconnectCount || 0) + 1;
         session.pendingToolCall = false;
-        if (code === 1007 && session.modelIndex + 1 < session.candidateModels.length) {
+        if ((code === 1007 || code === 1011) && session.modelIndex + 1 < session.candidateModels.length) {
           session.modelIndex += 1;
         }
         console.warn(`🔄 [GeminiLive SIP] Reconnecting live session (attempt ${session.reconnectCount}/3, model=${session.candidateModels[session.modelIndex]})...`);
@@ -1039,6 +1159,10 @@ class GeminiLiveService {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     session.closed = true;
+    if (session.outboundWaitTimer) {
+      clearTimeout(session.outboundWaitTimer);
+      session.outboundWaitTimer = null;
+    }
     this.sessions.delete(sessionId);
 
     if (session.ws) {

@@ -736,18 +736,31 @@ register({
   riskLevel: 'MEDIUM',
   requiresApproval: false,
   timeoutMs: 20000,
-  async execute({ prisma, ispId, user, input = {}, message = '' }) {
+  async execute({ prisma, ispId, user, agent, conversationId, input = {}, message = '' }) {
+    const rawMsg = String(message || '');
     const destFromInput = input.destination || input.number || input.extension || input.to;
-    const destFromMsg = String(message || '').match(/\b(?:ext(?:ension)?\s*)?(\+?\d{3,15})\b/i)?.[1] || '';
+    const destFromMsg = rawMsg.match(/\b(?:ext(?:ension)?\s*)?(\+?\d{7,15}|\d{3,5})\b/i)?.[1] || '';
+    const wantsHuman = /\b(connect\s+(me|karo|kardo)|mujhe\s+(connect|jod)|main\s+(khud\s+)?baat|i'?ll\s+talk|i\s+will\s+talk|let\s+me\s+talk|manual(ly)?\s+call)\b/i.test(rawMsg);
+    const timeFromMsg = rawMsg.match(/\b(\d{1,2}:\d{2}(?:\s*(?:am|pm))?|in\s+\d{1,3}\s*(?:min(?:ute)?s?|hours?|hrs?))\b/i)?.[1] || '';
+    const emailsFromMsg = rawMsg.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
     const res = await placeVoipCall({
       prisma,
       ispId,
       user,
       destination: destFromInput || destFromMsg,
       mode: input.mode || 'auto',
-      callerExtension: input.callerExtension || null
+      callerExtension: input.callerExtension || null,
+      talkMode: input.talkMode || (wantsHuman ? 'human' : 'ai'),
+      objective: input.objective || input.purpose || '',
+      customerName: input.customerName || '',
+      context: input.context || '',
+      language: input.language || '',
+      scheduledTime: input.scheduledTime || input.scheduleAt || timeFromMsg,
+      emailReportTo: input.emailReportTo || input.emailTo || emailsFromMsg,
+      conversationId: conversationId || null,
+      agentId: agent?.id || null
     });
-    return { operation: 'makeVoipCall', performed: ['makeVoipCall'], data: res, error: res.dialed ? null : res.error };
+    return { operation: 'makeVoipCall', performed: ['makeVoipCall'], data: res, error: (res.dialed || res.scheduled) ? null : res.error };
   }
 });
 
@@ -826,7 +839,7 @@ register({
 
 register({
   name: 'applyGenieAcsMultiVendorAuth',
-  displayName: 'Configure GenieACS Multi-Vendor Connection Request Auth',
+  displayName: 'Configure ACS Multi-Vendor Connection Request Auth',
   category: 'NETWORK',
   riskLevel: 'HIGH',
   requiresApproval: false,
@@ -851,7 +864,7 @@ register({
         user,
         requestedBySlug: String(agent?.slug || 'noc').toLowerCase(),
         targetHost: '10.3.2.6',
-        actionTitle: 'Update GenieACS cwmp.connectionRequestAuth for Nokia + Huawei + CData ONTs',
+        actionTitle: 'Update ACS cwmp.connectionRequestAuth for Nokia + Huawei + CData ONTs',
         actionDetails: 'Change cwmp.connectionRequestAuth from single AUTH("itms","") to multi-vendor AUTH(username, password) OR AUTH("itms", "") OR AUTH("admin", "admin") and declare ConnectionRequestUsername/Password in inform provision.',
         requireEmailApproval: true,
         actionKind: 'GENIEACS_MULTI_VENDOR_AUTH'
@@ -1441,7 +1454,7 @@ register({
       fromAgent: agent,
       toAgentSlug: approverSlug,
       actionTitle: `Remote TR-069 Reboot of ONT ${serial}${input.customerName ? ` (${input.customerName})` : ''}`,
-      actionDetails: `Reason: ${reason}. Will execute GenieACS rebootDevice("${serial}") and verify response.`,
+      actionDetails: `Reason: ${reason}. Will execute ACS rebootDevice("${serial}") and verify response.`,
       actionType: 'TR069_REMOTE_REBOOT',
       riskLevel: 'HIGH',
       provider
@@ -1471,7 +1484,7 @@ register({
       toolName: 'rebootTr069Device',
       fromAgent: { id: agent?.id, name: agent?.name || 'NOC AI Agent', slug: agent?.slug || 'noc' },
       target: serial,
-      summary: `Approval #${approval.approvalId || 'OK'} granted — sending TR-069 Reboot command to ONT ${serial} via GenieACS`,
+      summary: `Approval #${approval.approvalId || 'OK'} granted — sending TR-069 Reboot command to ONT ${serial} via ACS`,
       status: 'WORKING'
     }, user?.id);
 
@@ -1479,10 +1492,10 @@ register({
     let rebootError = null;
     try {
       const genie = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId, prisma);
-      if (!genie) throw new Error('GenieACS client is not configured or unreachable.');
+      if (!genie) throw new Error('ACS client is not configured or unreachable.');
       rebootResult = await Promise.race([
         genie.rebootDevice(serial),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('GenieACS reboot request timed out (8s)')), 8000))
+        new Promise((_, reject) => setTimeout(() => reject(new Error('ACS reboot request timed out (8s)')), 8000))
       ]);
     } catch (err) {
       rebootError = err?.message || 'TR-069 reboot failed';
@@ -1511,7 +1524,7 @@ register({
         customer: input.customer || (input.customerName ? { fullName: input.customerName } : null),
         serialNumber: serial,
         title: `TR-069 Remote Reboot Failed — ONT ${serial}${input.customerName ? ` (${input.customerName})` : ''}`,
-        description: `Automated NOC workflow approved remote reboot (#${approval.approvalId || 'N/A'}) for ONT ${serial}, but GenieACS returned: ${rebootError}. Human NOC/Field technician follow-up is required.`,
+        description: `Automated NOC workflow approved remote reboot (#${approval.approvalId || 'N/A'}) for ONT ${serial}, but ACS returned: ${rebootError}. Human NOC/Field technician follow-up is required.`,
         priority: 'HIGH'
       });
     }
@@ -1536,7 +1549,7 @@ register({
 
 register({
   name: 'getOntConnectedDevices',
-  displayName: 'ONT Connected Clients & Optical Health (GenieACS)',
+  displayName: 'ONT Connected Clients & Optical Health (ACS)',
   category: 'TR069',
   riskLevel: 'LOW',
   requiresApproval: false,
@@ -1593,7 +1606,7 @@ register({
     try {
       const genie = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId, prisma);
       if (!genie) {
-        genieError = 'GenieACS client is not configured or disabled for this ISP.';
+        genieError = 'ACS client is not configured or disabled for this ISP.';
       } else {
         [clientsRes, deviceDetails] = await Promise.all([
           genie.getConnectedClients(serial),
@@ -1636,7 +1649,7 @@ register({
           fromAgent: agent || { id: 0, name: 'NOC AI Agent', slug: 'noc', role: 'Senior Virtual NOC Engineer', department: 'Network Operations' },
           toAgentSlug: supervisorSlug,
           actionTitle: `Weak Optical Signal (${rxNum} dBm) Ticket for ${customer.fullName} (ONT ${serial})`,
-          actionDetails: `Live GenieACS telemetry shows weak optical RX power (${rxNum} dBm) on ${serial} (IP ${ont?.ipAddress || deviceDetails?.ipAddress || 'N/A'}). Requesting CEO AI approval to create and assign a Field/Optical Remediation ticket.`,
+          actionDetails: `Live ACS telemetry shows weak optical RX power (${rxNum} dBm) on ${serial} (IP ${ont?.ipAddress || deviceDetails?.ipAddress || 'N/A'}). Requesting CEO AI approval to create and assign a Field/Optical Remediation ticket.`,
           actionType: 'AUTONOMOUS_TICKET_CREATE',
           riskLevel: 'MEDIUM',
           provider
@@ -1657,7 +1670,7 @@ register({
           title: `Weak Optical Signal (${rxNum} dBm) — ${customer.fullName} (ONT ${serial})`,
           description: `NOC AI detected weak optical RX power (${rxNum} dBm) on ONT ${serial} (${ont?.modelName || 'CPE'}, IP ${ont?.ipAddress || 'N/A'}).\nCEO AI Approval: #${approval?.approvalId || 'Auto'} (${weakSignalApproval.approver}).\nAssigned autonomously to NOC/Field for fiber attenuation inspection.`,
           priority: rxNum <= -29 ? 'URGENT' : 'HIGH',
-          nocUpdate: `Approved by ${weakSignalApproval.approver}${approval?.approvalId ? ` (#${approval.approvalId})` : ''}. Weak optical RX signal detected (${rxNum} dBm) during live GenieACS check on ${serial}.`
+          nocUpdate: `Approved by ${weakSignalApproval.approver}${approval?.approvalId ? ` (#${approval.approvalId})` : ''}. Weak optical RX signal detected (${rxNum} dBm) during live ACS check on ${serial}.`
         }).catch(() => null);
       }
     }
@@ -1809,7 +1822,7 @@ register({
         user,
         fromAgent: agent,
         targetIdentifier: 'noc',
-        requestText: `Run full 4-layer NOC diagnostic (OLT, Splitter, GenieACS connected clients & WAN, ONT-side TR-069 ping to 8.8.8.8, and RADIUS) for customer ${customer.fullName} (username: ${customer.username || 'N/A'}, ONT serial: ${primaryOnt?.serialNumber || 'none'}) reporting: ${issueDescription}`,
+        requestText: `Run full 4-layer NOC diagnostic (OLT, Splitter, ACS connected clients & WAN, ONT-side TR-069 ping to 8.8.8.8, and RADIUS) for customer ${customer.fullName} (username: ${customer.username || 'N/A'}, ONT serial: ${primaryOnt?.serialNumber || 'none'}) reporting: ${issueDescription}`,
         provider
       });
       if (nocRes?.dialogue?.length) dialogue.push(...nocRes.dialogue);
@@ -1865,7 +1878,7 @@ register({
       if (Array.isArray(rb.data?.agentDialogue)) dialogue.push(...rb.data.agentDialogue);
       if (rb.data?.rebooted) {
         actionTaken = 'REMOTE_TR069_REBOOT_EXECUTED';
-        steps.push({ stage: 'TR069_REMOTE_REBOOT', status: 'COMPLETED', detail: `Approved (#${rb.data.approvalId || 'OK'}) and rebooted ONT ${primaryOnt.serialNumber} via GenieACS (Task: ${rb.data.genieacsTaskId || 'queued'}).` });
+        steps.push({ stage: 'TR069_REMOTE_REBOOT', status: 'COMPLETED', detail: `Approved (#${rb.data.approvalId || 'OK'}) and rebooted ONT ${primaryOnt.serialNumber} via ACS (Task: ${rb.data.genieacsTaskId || 'queued'}).` });
       } else {
         escalationTicket = rb.data?.escalationTicket || null;
         actionTaken = escalationTicket?.id ? 'AUTONOMOUS_NOC_TICKET_ACTIVE' : 'REBOOT_FAILED';

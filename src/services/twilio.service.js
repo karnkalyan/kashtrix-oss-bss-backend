@@ -1,47 +1,87 @@
 const axios = require('axios');
+const defaultPrisma = require('../../prisma/client');
 
 /**
- * Twilio Communication Service
- * Official API Integrations for:
- * 1. Twilio Programmable SMS (Messages.json API)
- * 2. Twilio Programmable Voice Calls (Calls.json API)
- * 3. Two-Factor Authentication / OTP SMS
- * 4. Call / SMS Status Webhooks
+ * Twilio Communication Service (3rd-Party Service Integration)
+ * Official Twilio REST API 2010-04-01 Integrations for:
+ * 1. Twilio Programmable SMS (POST /2010-04-01/Accounts/{AccountSid}/Messages.json)
+ * 2. Twilio Programmable Voice Calls (POST /2010-04-01/Accounts/{AccountSid}/Calls.json)
+ * 3. Account & Balance Verification (GET /2010-04-01/Accounts/{AccountSid}.json & Balance.json)
  */
 class TwilioService {
   #prisma = null;
   #ispId = null;
 
-  constructor(ispId, prisma) {
+  constructor(ispId, prisma = defaultPrisma) {
     this.#ispId = Number(ispId) || 1;
-    this.#prisma = prisma;
+    this.#prisma = prisma || defaultPrisma;
   }
 
-  static create(ispId, prisma) {
-    return new TwilioService(ispId, prisma);
+  static async create(ispId, prisma = defaultPrisma) {
+    return new TwilioService(ispId, prisma || defaultPrisma);
+  }
+
+  static async getServiceStatus(ispId, prisma = defaultPrisma) {
+    const svc = new TwilioService(ispId, prisma || defaultPrisma);
+    const info = await svc.getAccountInfo();
+    return {
+      enabled: Boolean(info.configured),
+      configured: Boolean(info.configured),
+      connected: info.status === 'active',
+      message: info.configured
+        ? `Connected: ${info.friendlyName || info.accountSid} (${info.status})`
+        : (info.error || 'Twilio Account SID & Auth Token not configured'),
+      ...info
+    };
   }
 
   async getConfig() {
-    const settingKey = 'COMMUNICATION_TWILIO_CONFIG';
-    const setting = await this.#prisma.branchSetting.findFirst({
-      where: { key: settingKey }
-    });
-
-    let config = {};
-    if (setting && setting.value) {
-      try {
-        config = JSON.parse(setting.value);
-      } catch (e) {
-        config = {};
+    // 1. Prefer 3rd-party Service Catalog (ISPService code = 'TWILIO')
+    let svcCreds = {};
+    let svcActive = false;
+    try {
+      const ispService = await this.#prisma.iSPService.findFirst({
+        where: {
+          ispId: this.#ispId,
+          service: { code: 'TWILIO' },
+          isDeleted: false
+        },
+        include: {
+          credentials: { where: { isActive: true, isDeleted: false } }
+        }
+      });
+      if (ispService) {
+        svcActive = Boolean(ispService.isActive && ispService.isEnabled);
+        for (const c of ispService.credentials || []) {
+          svcCreds[c.key] = c.value;
+        }
       }
-    }
+    } catch (_) {}
+
+    // 2. Fallback to legacy branchSetting
+    let config = {};
+    try {
+      const setting = await this.#prisma.branchSetting.findFirst({
+        where: { key: 'COMMUNICATION_TWILIO_CONFIG' }
+      });
+      if (setting && setting.value) {
+        config = JSON.parse(setting.value);
+      }
+    } catch (_) {}
+
+    const accountSid = svcCreds.account_sid || config.accountSid || process.env.TWILIO_ACCOUNT_SID || '';
+    const authToken = svcCreds.auth_token || config.authToken || process.env.TWILIO_AUTH_TOKEN || '';
+    const fromNumber = svcCreds.from_number || config.fromNumber || process.env.TWILIO_PHONE_NUMBER || '';
+    const messagingServiceSid = svcCreds.messaging_service_sid || config.messagingServiceSid || process.env.TWILIO_MESSAGING_SERVICE_SID || '';
+    const voiceTwimlUrl = svcCreds.voice_twiml_url || config.voiceTwimlUrl || '';
 
     return {
-      accountSid: config.accountSid || process.env.TWILIO_ACCOUNT_SID || '',
-      authToken: config.authToken || process.env.TWILIO_AUTH_TOKEN || '',
-      fromNumber: config.fromNumber || process.env.TWILIO_PHONE_NUMBER || '',
-      messagingServiceSid: config.messagingServiceSid || process.env.TWILIO_MESSAGING_SERVICE_SID || '',
-      enabled: config.enabled !== false && Boolean(config.accountSid || process.env.TWILIO_ACCOUNT_SID)
+      accountSid,
+      authToken,
+      fromNumber,
+      messagingServiceSid,
+      voiceTwimlUrl,
+      enabled: (svcActive || config.enabled !== false) && Boolean(accountSid && authToken)
     };
   }
 
@@ -73,9 +113,13 @@ class TwilioService {
   }
 
   /**
-   * Send SMS via Twilio Messages API
+   * Compatible sendSms(to, text) / sendSms({ to, message, from })
    */
-  async sendSms({ to, message, from }) {
+  async sendSms(toOrOpts, textArg, extraOpts = {}) {
+    const opts = typeof toOrOpts === 'object' && toOrOpts !== null
+      ? toOrOpts
+      : { to: toOrOpts, message: textArg, ...extraOpts };
+    const { to, message, from } = opts;
     const config = await this.getConfig();
     if (!config.accountSid || !config.authToken) {
       throw new Error('Twilio is not configured. Account SID or Auth Token missing.');
@@ -103,16 +147,61 @@ class TwilioService {
         'Authorization': `Basic ${auth}`,
         'Content-Type': 'application/x-www-form-urlencoded'
       },
-      timeout: 10000
+      timeout: 12000
     });
 
     return {
       success: true,
+      provider: 'TWILIO',
       messageSid: response.data.sid,
       status: response.data.status,
       to: response.data.to,
       from: response.data.from,
       dateSent: response.data.date_created
+    };
+  }
+
+  async sendBulkSms(phones = [], text = '') {
+    const list = Array.isArray(phones) ? phones : [phones];
+    const results = [];
+    for (const phone of list) {
+      const to = typeof phone === 'string' ? phone.trim() : (phone?.to || phone?.phone || '');
+      const body = typeof phone === 'object' ? (phone?.text || phone?.message || text) : text;
+      if (!to || !body) continue;
+      results.push(await this.sendSms({ to, message: body }));
+    }
+    return {
+      success: true,
+      provider: 'TWILIO',
+      count: results.length,
+      messages: results
+    };
+  }
+
+  async testConnection() {
+    const info = await this.getAccountInfo();
+    if (!info.configured || info.status === 'error') {
+      throw new Error(info.error || 'Twilio credentials invalid or not configured');
+    }
+    return { success: true, ...info };
+  }
+
+  async getCredit() {
+    const config = await this.getConfig();
+    if (!config.accountSid || !config.authToken) {
+      return { provider: 'TWILIO', available_credit: 0, balance: 0, configured: false };
+    }
+    const auth = Buffer.from(`${config.accountSid}:${config.authToken}`).toString('base64');
+    const res = await axios.get(
+      `https://api.twilio.com/2010-04-01/Accounts/${config.accountSid}/Balance.json`,
+      { headers: { Authorization: `Basic ${auth}` }, timeout: 8000 }
+    );
+    return {
+      provider: 'TWILIO',
+      available_credit: Number(res.data?.balance || 0),
+      balance: Number(res.data?.balance || 0),
+      currency: res.data?.currency || 'USD',
+      credit: `${res.data?.balance || '0'} ${res.data?.currency || 'USD'}`
     };
   }
 

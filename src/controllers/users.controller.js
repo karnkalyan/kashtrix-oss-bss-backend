@@ -242,6 +242,7 @@ async function getAllUsers(req, res, next) {
 
     const where = {
       isDeleted: false,
+      isPlatformSuperAdmin: false,
       ispId: authenticatedIspId,
       ...branchFilter,
       ...(isStaffOnly ? {
@@ -389,10 +390,11 @@ async function getUserById(req, res, next) {
       return res.status(403).json({ error: 'Access denied: User not associated with an ISP.' });
     }
 
-    const user = await req.prisma.user.findUnique({
+    const user = await req.prisma.user.findFirst({
       where: {
         id,
         isDeleted: false,
+        isPlatformSuperAdmin: false,
         ispId: authenticatedIspId // Ensure the requested user belongs to the authenticated user's ISP
       },
       select: {
@@ -452,9 +454,11 @@ async function updateUser(req, res, next) {
 
     const existingUser = await req.prisma.user.findFirst({
       where: { id, ispId: req.ispId, isDeleted: false },
-      select: { id: true, email: true }
+      select: { id: true, email: true, isPlatformSuperAdmin: true }
     });
-    if (!existingUser) return res.status(404).json({ error: 'User not found.' });
+    if (!existingUser || (existingUser.isPlatformSuperAdmin && !req.user?.isPlatformSuperAdmin)) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
 
     // Removed: const authenticatedIspId = req.ispId;
 
@@ -538,6 +542,14 @@ async function deleteUser(req, res, next) {
       return res.status(403).json({ error: 'You cannot delete your own account.' });
     }
 
+    const target = await req.prisma.user.findUnique({
+      where: { id },
+      select: { id: true, isPlatformSuperAdmin: true }
+    });
+    if (!target || target.isPlatformSuperAdmin) {
+      return res.status(403).json({ error: 'This system account cannot be deleted.' });
+    }
+
     await req.prisma.user.update({
       where: { id }, // No ispId filter here
       data: { isDeleted: true }
@@ -559,6 +571,7 @@ async function getUserPermissions(req, res, next) {
       where: {
         id,
         isDeleted: false,
+        isPlatformSuperAdmin: false,
         ...(req.ispId ? { ispId: req.ispId } : {}),
       },
       select: {
@@ -620,6 +633,7 @@ async function updateUserPermissions(req, res, next) {
       where: {
         id,
         isDeleted: false,
+        isPlatformSuperAdmin: false,
         ...(req.ispId ? { ispId: req.ispId } : {}),
       },
       select: {

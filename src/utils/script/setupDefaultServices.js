@@ -129,7 +129,7 @@ const DEFAULT_SERVICES = [
     //     iconUrl: "/icons/email.svg"
     // },
     {
-        name: "GenieACS",
+        name: "TR-069 ACS",
         code: "GENIEACS",
         description: "Auto Configuration Server for TR-069 devices",
         category: "ACS",

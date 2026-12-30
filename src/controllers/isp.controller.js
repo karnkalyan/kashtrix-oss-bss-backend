@@ -295,6 +295,13 @@ async function activeIsp(req, res, next) {
 
 async function updateActiveIspBranding(req, res, next) {
   try {
+    if (!req.user?.isPlatformSuperAdmin) {
+      cleanUpFiles(req.files);
+      return res.status(403).json({
+        success: false,
+        error: 'Only Super Admin can change sidebar branding and brand logos.'
+      });
+    }
     const ispId = req.ispId;
     if (!ispId) {
       cleanUpFiles(req.files);
@@ -390,6 +397,9 @@ async function updateActiveIsp(req, res, next) {
 
     const data = {};
     allowedFields.forEach((field) => {
+      if (field === 'companyName' && !req.user?.isPlatformSuperAdmin) {
+        return;
+      }
       if (Object.prototype.hasOwnProperty.call(req.body, field)) {
         const value = req.body[field];
         data[field] = typeof value === 'string' && value.trim() === '' ? null : value;

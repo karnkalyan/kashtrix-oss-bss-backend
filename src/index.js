@@ -82,6 +82,10 @@ const themeRouter = require('./routes/theme.routes');
 const twilioRouter = require('./routes/twilio.routes');
 const warehouseRouter = require('./routes/warehouse.routes');
 const smsGatewayRoutes = require('./routes/smsGateway.routes');
+const ontProxyRoutes = require('./routes/ontProxy.routes');
+const hardwareBackupRouter = require('./routes/hardwareBackup.routes');
+const deviceMigrationRouter = require('./routes/deviceMigration.routes');
+const networkAnalyticsRouter = require('./routes/networkAnalytics.routes');
 const taskLogger = require('./middlewares/taskLogger');
 const createRateLimit = require('./middlewares/rateLimit');
 const systemLogger = require('./middlewares/systemLogger');
@@ -90,6 +94,11 @@ const { installConsoleSystemLogger } = require('./utils/systemLogger');
 
 installConsoleSystemLogger(prisma);
 require('./utils/initExternalPaymentDb')(prisma).catch(err => console.warn('[initExternalPaymentDb] Warning:', err.message));
+
+// Dynamic ONT Web UI Reverse Proxy MUST be mounted BEFORE JSON/urlencoded body parsers
+// so router login POST requests stream raw bytes without hanging.
+app.use(ontProxyRoutes.subdomainProxyMiddleware(prisma));
+app.use('/router-proxy', ontProxyRoutes.proxyRouter(prisma));
 
 app.use(systemLogger(prisma));
 app.use(express.json({ limit: '50mb' }));
@@ -211,6 +220,7 @@ app.use('/settings', settingsRouter(prisma));
 app.use('/fiber-map', fiberMapRouter(prisma));
 app.use('/billing', billingRouter(prisma));
 app.use('/wallet', walletRouter(prisma));
+app.use('/wallets', walletRouter(prisma));
 app.use('/billing/requests', require('./routes/branchRequest.routes')(prisma));
 app.use('/tickets', ticketRouter(prisma));
 app.use('/notifications', notificationRouter(prisma));
@@ -223,18 +233,26 @@ app.use('/customer-types', require('./routes/customertype.routes')(prisma));
 app.use('/bulk-inventory', require('./routes/bulkinventory.routes')(prisma));
 app.use('/drums', require('./routes/drum.routes')(prisma));
 app.use('/audit-logs', require('./routes/audit.routes')(prisma));
+app.use('/system-logs', require('./routes/systemLog.routes')(prisma));
+app.use('/system_logs', require('./routes/systemLog.routes')(prisma));
 app.use('/reports', require('./routes/report.routes')(prisma));
 app.use('/import', importRouter(prisma));
+app.use('/software-support', require('./routes/softwareSupport.routes')(prisma));
+app.use('/platform-customization', require('./routes/platformCustomization.routes')(prisma));
+app.use('/custom-reports', require('./routes/dynamicReports.routes')(prisma));
 app.use('/ai-agents', aiAgentRouter(prisma));
 app.use('/ai-agent-approvals', aiAgentApprovalRouter(prisma));
 app.use('/ai-agent-conversations', aiAgentConversationRouter(prisma));
 app.use('/api-tokens', apiTokenRouter(prisma));
 app.use('/external-api', externalApiRouter(prisma));
 app.use('/external/v1', externalApiRouter(prisma));
+app.use('/api/v1', externalApiRouter(prisma));
+app.use('/external-payment', externalPaymentRouter(prisma));
 app.use('/oauth', oauthRouter(prisma));
 app.get('/.well-known/openid-configuration', (req, res) => res.json(oauthRouter.buildDiscoveryDoc(req)));
 app.use('/global-payment', globalPaymentRouter(prisma));
 app.use('/global-payments', globalPaymentRouter(prisma));
+app.use('/payment', globalPaymentRouter(prisma));
 app.use('/gps', gpsRouter(prisma));
 app.use('/devices', managedDeviceRouter(prisma));
 app.use('/managed-devices', managedDeviceRouter(prisma));
@@ -246,6 +264,10 @@ app.use('/resellers', resellerRouter(prisma));
 app.use('/themes', themeRouter(prisma));
 app.use('/twilio', twilioRouter(prisma));
 app.use('/warehouses', warehouseRouter(prisma));
+app.use('/ont-proxy', ontProxyRoutes.apiRouter(prisma));
+app.use('/hardware-backups', hardwareBackupRouter(prisma));
+app.use('/device-migrations', deviceMigrationRouter(prisma));
+app.use('/network-analytics', networkAnalyticsRouter(prisma));
 
 app.use('/api/users', usersRouter(prisma));
 app.use('/api/auth', authRouter(prisma));
@@ -273,6 +295,7 @@ app.use('/api/nepalpay', nepalpayRouter(prisma));
 app.use('/api/nchl', nepalpayRouter(prisma));
 app.use('/api/secure-settings', secureSettingsRouter(prisma));
 app.use('/api/externalpayment', externalPaymentRouter(prisma));
+app.use('/api/external-payment', externalPaymentRouter(prisma));
 app.use('/api/paymentgateway', paymentGatewayRouter(prisma));
 app.use('/api/olt', oltRouter(prisma));
 app.use('/api/splitters', splitterRouter(prisma));
@@ -300,6 +323,7 @@ app.use('/api/settings', settingsRouter(prisma));
 app.use('/api/fiber-map', fiberMapRouter(prisma));
 app.use('/api/billing', billingRouter(prisma));
 app.use('/api/wallet', walletRouter(prisma));
+app.use('/api/wallets', walletRouter(prisma));
 app.use('/api/billing/requests', require('./routes/branchRequest.routes')(prisma));
 app.use('/api/tickets', ticketRouter(prisma));
 app.use('/api/notifications', notificationRouter(prisma));
@@ -316,6 +340,9 @@ app.use('/api/system-logs', require('./routes/systemLog.routes')(prisma));
 app.use('/api/system_logs', require('./routes/systemLog.routes')(prisma));
 app.use('/api/reports', require('./routes/report.routes')(prisma));
 app.use('/api/import', importRouter(prisma));
+app.use('/api/software-support', require('./routes/softwareSupport.routes')(prisma));
+app.use('/api/platform-customization', require('./routes/platformCustomization.routes')(prisma));
+app.use('/api/custom-reports', require('./routes/dynamicReports.routes')(prisma));
 app.use('/api/ai-agents', aiAgentRouter(prisma));
 app.use('/api/ai-agent-approvals', aiAgentApprovalRouter(prisma));
 app.use('/api/ai-agent-conversations', aiAgentConversationRouter(prisma));
@@ -325,6 +352,7 @@ app.use('/api/external/v1', externalApiRouter(prisma));
 app.use('/api/oauth', oauthRouter(prisma));
 app.use('/api/global-payment', globalPaymentRouter(prisma));
 app.use('/api/global-payments', globalPaymentRouter(prisma));
+app.use('/api/payment', globalPaymentRouter(prisma));
 app.use('/api/gps', gpsRouter(prisma));
 app.use('/api/devices', managedDeviceRouter(prisma));
 app.use('/api/managed-devices', managedDeviceRouter(prisma));
@@ -336,6 +364,10 @@ app.use('/api/resellers', resellerRouter(prisma));
 app.use('/api/themes', themeRouter(prisma));
 app.use('/api/twilio', twilioRouter(prisma));
 app.use('/api/warehouses', warehouseRouter(prisma));
+app.use('/api/ont-proxy', ontProxyRoutes.apiRouter(prisma));
+app.use('/api/hardware-backups', hardwareBackupRouter(prisma));
+app.use('/api/device-migrations', deviceMigrationRouter(prisma));
+app.use('/api/network-analytics', networkAnalyticsRouter(prisma));
 
 
 // JSON 404 handler for unmatched API routes
@@ -348,9 +380,32 @@ app.use((req, res) => {
 // Error handling middleware
 app.use((err, req, res, next) => {
     console.error(err.stack);
+    if (err?.code === 'P2002') {
+        const target = Array.isArray(err?.meta?.target) ? err.meta.target.join(', ') : String(err?.meta?.target || '');
+        let friendly = 'An item with this identifier already exists.';
+        if (/macAddress/i.test(target)) {
+            friendly = 'This MAC address is already assigned to an existing device. Please select a different device or batch.';
+        } else if (/serialNumber/i.test(target)) {
+            friendly = 'This Serial Number is already assigned to an existing device. Please select a different device or batch.';
+        } else if (/ponSerial/i.test(target)) {
+            friendly = 'This PON Serial Number is already assigned to an existing device.';
+        } else if (/email/i.test(target)) {
+            friendly = 'This email address is already registered.';
+        } else if (/username/i.test(target)) {
+            friendly = 'This username is already taken.';
+        } else if (target) {
+            friendly = `Duplicate entry already exists (${target.replace(/_key$/i, '').replace(/_/g, ' ')}).`;
+        }
+        return res.status(409).json({ success: false, error: friendly });
+    }
     const status = err.status || err.statusCode || 500;
+    const rawMsg = String(err.message || '');
+    const safeMsg = rawMsg.includes('Invalid `prisma.')
+        ? 'Could not save record due to a duplicate or invalid value. Please check your input and try again.'
+        : (rawMsg || (status >= 500 ? 'Internal Server Error' : 'Request failed'));
     res.status(status).json({
-        error: err.message || (status >= 500 ? 'Internal Server Error' : 'Request failed'),
+        success: false,
+        error: safeMsg,
         details: process.env.NODE_ENV === 'development' ? err : {},
     });
 });
@@ -373,17 +428,20 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log(`CORS Client Origin: ${process.env.CLIENT_ORIGIN}`);
 
     // Seed default message templates for all ISPs
-    // Ensure MySQL inventory status ENUM columns include DAMAGED and REFURBISHED
-    (async () => {
-        try {
-            const enumVals = "'IN_STOCK','ASSIGNED_TO_BRANCH','ASSIGNED_TO_USER','ASSIGNED_TO_CUSTOMER','ASSIGNED_TO_ROLE','RETURNED','FAULTY','DAMAGED','REFURBISHED','SCRAPPED'";
-            await prisma.$executeRawUnsafe(`ALTER TABLE inventoryitem MODIFY COLUMN status ENUM(${enumVals}) NOT NULL DEFAULT 'IN_STOCK'`);
-            await prisma.$executeRawUnsafe(`ALTER TABLE inventorylog MODIFY COLUMN fromStatus ENUM(${enumVals}) NULL`);
-            await prisma.$executeRawUnsafe(`ALTER TABLE inventorylog MODIFY COLUMN toStatus ENUM(${enumVals}) NOT NULL`);
-        } catch (e) {
-            console.warn('[STARTUP] Inventory status ENUM sync skipped/warning:', e.message);
-        }
-    })();
+    // Ensure MySQL inventory status ENUM columns include DAMAGED and REFURBISHED (skip on PostgreSQL)
+    const dbUrl = String(process.env.DATABASE_URL || '').toLowerCase();
+    if (dbUrl.startsWith('mysql')) {
+        (async () => {
+            try {
+                const enumVals = "'IN_STOCK','ASSIGNED_TO_BRANCH','ASSIGNED_TO_USER','ASSIGNED_TO_CUSTOMER','ASSIGNED_TO_ROLE','RETURNED','FAULTY','DAMAGED','REFURBISHED','SCRAPPED'";
+                await prisma.$executeRawUnsafe(`ALTER TABLE inventoryitem MODIFY COLUMN status ENUM(${enumVals}) NOT NULL DEFAULT 'IN_STOCK'`);
+                await prisma.$executeRawUnsafe(`ALTER TABLE inventorylog MODIFY COLUMN fromStatus ENUM(${enumVals}) NULL`);
+                await prisma.$executeRawUnsafe(`ALTER TABLE inventorylog MODIFY COLUMN toStatus ENUM(${enumVals}) NOT NULL`);
+            } catch (e) {
+                console.warn('[STARTUP] Inventory status ENUM sync skipped/warning:', e.message);
+            }
+        })();
+    }
 
     prisma.iSP.findMany({ select: { id: true } })
         .then(async (isps) => {
@@ -435,6 +493,12 @@ server.listen(PORT, '0.0.0.0', () => {
         runOltSnmpAutoSync(prisma).catch(err => console.error('[OLT SNMP AUTO-SYNC] Timer error:', err.message));
     }, 5 * 60 * 1000);
     oltSnmpTimer.unref();
+
+    const { runGlobalBootstrapDaemonTick } = require('./services/tr069Bootstrap.service');
+    const tr069BootstrapTimer = setInterval(() => {
+        runGlobalBootstrapDaemonTick(prisma).catch(err => console.error('[TR-069 BOOTSTRAP] Timer error:', err.message));
+    }, 60 * 1000);
+    tr069BootstrapTimer.unref();
 
     const { startAutoRadiusPasswordPoller } = require('./services/radiusAutoPassword.service');
     startAutoRadiusPasswordPoller(prisma, 15000);

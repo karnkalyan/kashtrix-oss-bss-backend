@@ -4,7 +4,7 @@ const { SERVICE_CODES } = require('../lib/serviceConstants');
 class GenieACSClient {
     constructor(config) {
         if (!config.baseUrl) {
-            throw new Error('GenieACS baseUrl is required');
+            throw new Error('ACS baseUrl is required');
         }
 
         this.config = config;
@@ -52,7 +52,7 @@ class GenieACSClient {
             });
 
             if (!ispService) {
-                throw new Error('GenieACS service not configured for this ISP');
+                throw new Error('ACS service not configured for this ISP');
             }
 
             // Extract credentials
@@ -68,7 +68,7 @@ class GenieACSClient {
             const baseUrl = ispService.baseUrl || credentials.base_url;
 
             if (!baseUrl) {
-                throw new Error('GenieACS base URL is required');
+                throw new Error('ACS base URL is required');
             }
 
             const config = {
@@ -80,7 +80,7 @@ class GenieACSClient {
             return new GenieACSClient(config);
         } catch (error) {
             console.error('Error creating GenieACS client:', error);
-            throw new Error(`Failed to create GenieACS client: ${error.message}`);
+            throw new Error(`Failed to create ACS client: ${error.message}`);
         }
     }
 
@@ -101,7 +101,7 @@ class GenieACSClient {
             });
 
             if (!response.data || !Array.isArray(response.data)) {
-                throw new Error('Invalid response from GenieACS');
+                throw new Error('Invalid response from ACS');
             }
 
             // Format device info
@@ -116,9 +116,9 @@ class GenieACSClient {
 
             return {
                 connected: true,
-                message: 'Successfully connected to GenieACS server',
+                message: 'Successfully connected to ACS server',
                 data: {
-                    serverInfo: 'GenieACS API is responding',
+                    serverInfo: 'ACS API is responding',
                     deviceCount: response.data.length,
                     sampleDevice: deviceInfo,
                     timestamp: new Date().toISOString()
@@ -130,7 +130,7 @@ class GenieACSClient {
             if (error.code === 'ECONNREFUSED') {
                 return {
                     connected: false,
-                    message: `Cannot connect to GenieACS server at ${this.baseURL}`,
+                    message: `Cannot connect to ACS server at ${this.baseURL}`,
                     timestamp: new Date().toISOString()
                 };
             } else if (error.code === 'ETIMEDOUT') {
@@ -172,7 +172,7 @@ class GenieACSClient {
                 return {
                     enabled: false,
                     configured: false,
-                    message: 'GenieACS service not configured'
+                    message: 'ACS service not configured'
                 };
             }
 
@@ -244,7 +244,7 @@ class GenieACSClient {
             const response = await this.client.get("/devices", { params });
 
             if (!Array.isArray(response.data)) {
-                throw new Error("Invalid response from GenieACS");
+                throw new Error("Invalid response from ACS");
             }
 
             return response.data; // IMPORTANT: return ARRAY only
@@ -427,7 +427,7 @@ class GenieACSClient {
             // console.log("DEBUG: Found Device Object:", device);
 
             if (!device || !device.id) {
-                throw new Error(`Device with serial ${serialNumber} not found in GenieACS`);
+                throw new Error(`Device with serial ${serialNumber} not found in ACS`);
             }
 
             // IMPORTANT: Ensure deviceId is URL encoded
@@ -476,7 +476,7 @@ class GenieACSClient {
         try {
             const device = await this.getDeviceBySerial(serialNumber);
             if (!device || !device.id) {
-                throw new Error(`Device with serial ${serialNumber} not found in GenieACS`);
+                throw new Error(`Device with serial ${serialNumber} not found in ACS`);
             }
 
             const deviceId = encodeURIComponent(device.id);
@@ -1162,9 +1162,9 @@ class GenieACSClient {
             const deviceId = device?.id || device?._id;
             if (deviceId) {
                 await this.client.delete(`/devices/${encodeURIComponent(deviceId)}`);
-                return { success: true, message: `Device ${deviceId} deleted from GenieACS` };
+                return { success: true, message: `Device ${deviceId} deleted from ACS` };
             }
-            return { success: false, message: 'Device not found in GenieACS' };
+            return { success: false, message: 'Device not found in ACS' };
         } catch (error) {
             console.warn(`[GenieACS] Failed to delete device ${serialNumber}: ${error.message}`);
             return { success: false, message: error.message };
@@ -1246,6 +1246,128 @@ class GenieACSClient {
             };
         } catch (error) {
             throw new Error(`Failed to get connected clients: ${error.message}`);
+        }
+    }
+
+    // ==================== GENIEACS ADMIN OPERATIONS (Provisions, Virtual Params, Presets, Files) ====================
+    async getProvisions() {
+        try {
+            const response = await this.client.get('/provisions');
+            return response.data || [];
+        } catch (error) {
+            if (error.response?.status === 404) return [];
+            throw new Error(`Failed to get provisions: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
+        }
+    }
+
+    async uploadProvision(name, scriptText) {
+        try {
+            const response = await this.client.put(`/provisions/${encodeURIComponent(name)}`, scriptText, {
+                headers: { 'Content-Type': 'text/plain' }
+            });
+            return response.data;
+        } catch (error) {
+            throw new Error(`Failed to save provision: ${error.response?.data || error.message}`);
+        }
+    }
+
+    async deleteProvision(name) {
+        try {
+            const response = await this.client.delete(`/provisions/${encodeURIComponent(name)}`);
+            return response.data;
+        } catch (error) {
+            throw new Error(`Failed to delete provision: ${error.response?.data || error.message}`);
+        }
+    }
+
+    async getVirtualParameters() {
+        try {
+            const response = await this.client.get('/virtual_parameters');
+            return response.data || [];
+        } catch (error) {
+            if (error.response?.status === 404) return [];
+            throw new Error(`Failed to get virtual parameters: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
+        }
+    }
+
+    async uploadVirtualParameter(name, scriptText) {
+        try {
+            const response = await this.client.put(`/virtual_parameters/${encodeURIComponent(name)}`, scriptText, {
+                headers: { 'Content-Type': 'text/plain' }
+            });
+            return response.data;
+        } catch (error) {
+            throw new Error(`Failed to save virtual parameter: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
+        }
+    }
+
+    async deleteVirtualParameter(name) {
+        try {
+            const response = await this.client.delete(`/virtual_parameters/${encodeURIComponent(name)}`);
+            return response.data;
+        } catch (error) {
+            throw new Error(`Failed to delete virtual parameter: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
+        }
+    }
+
+    async getPresets() {
+        try {
+            const response = await this.client.get('/presets');
+            return response.data || [];
+        } catch (error) {
+            if (error.response?.status === 404) return [];
+            throw new Error(`Failed to get presets: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
+        }
+    }
+
+    async uploadPreset(name, presetJson) {
+        try {
+            const response = await this.client.put(`/presets/${encodeURIComponent(name)}`, presetJson);
+            return response.data;
+        } catch (error) {
+            throw new Error(`Failed to save preset: ${error.response?.data || error.message}`);
+        }
+    }
+
+    async deletePreset(name) {
+        try {
+            const response = await this.client.delete(`/presets/${encodeURIComponent(name)}`);
+            return response.data;
+        } catch (error) {
+            throw new Error(`Failed to delete preset: ${error.response?.data || error.message}`);
+        }
+    }
+
+    async getFiles() {
+        try {
+            const response = await this.client.get('/files');
+            return response.data || [];
+        } catch (error) {
+            if (error.response?.status === 404) return [];
+            throw new Error(`Failed to get files: ${error.response?.status || ''} ${error.response?.statusText || error.message}`);
+        }
+    }
+
+    async uploadFile(name, fileData, metadata = {}) {
+        try {
+            const response = await this.client.put(`/files/${encodeURIComponent(name)}`, fileData, {
+                headers: {
+                    'Content-Type': metadata.contentType || 'application/octet-stream',
+                    'ch-options': JSON.stringify(metadata)
+                }
+            });
+            return response.data;
+        } catch (error) {
+            throw new Error(`Failed to upload file: ${error.response?.data || error.message}`);
+        }
+    }
+
+    async deleteFile(name) {
+        try {
+            const response = await this.client.delete(`/files/${encodeURIComponent(name)}`);
+            return response.data;
+        } catch (error) {
+            throw new Error(`Failed to delete file: ${error.response?.data || error.message}`);
         }
     }
 }

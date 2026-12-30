@@ -1718,6 +1718,45 @@ class RadiusClient {
       };
     }
   }
+
+  #editableTable(table) {
+    const normalized = String(table || '').trim().toLowerCase();
+    const editable = new Set(['radcheck', 'radreply', 'radusergroup', 'radgroupreply', 'radgroupcheck', 'nas']);
+    if (!editable.has(normalized)) {
+      const error = new Error(`Table '${table}' is not editable`);
+      error.statusCode = 400;
+      throw error;
+    }
+    return normalized;
+  }
+
+  async createTableRow(table, data) {
+    const normalized = this.#editableTable(table);
+    return this.#apiRequest('post', `/api/${normalized}`, { ...(data || {}), ispId: this.#config.ispId });
+  }
+
+  async updateTableRow(table, id, data) {
+    const normalized = this.#editableTable(table);
+    await this.#assertTableRowOwned(normalized, id);
+    return this.#apiRequest('put', `/api/${normalized}/${encodeURIComponent(id)}`, { ...(data || {}), ispId: this.#config.ispId });
+  }
+
+  async deleteTableRow(table, id) {
+    const normalized = this.#editableTable(table);
+    await this.#assertTableRowOwned(normalized, id);
+    return this.#apiRequest('delete', `/api/${normalized}/${encodeURIComponent(id)}`);
+  }
+
+  async #assertTableRowOwned(table, id) {
+    const result = await this.getTable(table, 2000, 0);
+    const rows = Array.isArray(result?.rows) ? result.rows : Array.isArray(result) ? result : [];
+    const owned = rows.some((row) => String(row.id ?? row.ID) === String(id));
+    if (!owned) {
+      const error = new Error('Radius record was not found for the authenticated ISP');
+      error.statusCode = 404;
+      throw error;
+    }
+  }
 }
 
 module.exports = { RadiusClient };

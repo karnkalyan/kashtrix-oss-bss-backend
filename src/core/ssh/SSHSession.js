@@ -19,14 +19,25 @@ class SSHSession {
             keepaliveCountMax: config.keepaliveCountMax || 3,
             // Allow overriding the generic prompt detection per device if needed
             promptRegex: config.promptRegex || /([>#]|\]:|:)\s?$/,
-            algorithms: config.algorithms,
+            // Prefer CTR/CBC ciphers by default to avoid Node/OpenSSL AES-GCM
+            // `setAuthTag` / `Unsupported state` errors on Huawei MA56xx/MA58xx OLTs
+            algorithms: config.algorithms || {
+                cipher: [
+                    'aes128-ctr',
+                    'aes192-ctr',
+                    'aes256-ctr',
+                    'aes128-cbc',
+                    'aes192-cbc',
+                    'aes256-cbc',
+                    '3des-cbc'
+                ]
+            },
             tryKeyboard: Boolean(config.tryKeyboard),
             compress: Boolean(config.compression),
             hostHash: 'sha256',
             hostVerifier: fingerprint => { this.diagnostics.deviceFingerprint = fingerprint; return config.hostVerifier ? config.hostVerifier(fingerprint) : true; },
             debug: message => this.captureDebug(message)
         };
-        if (!this.config.algorithms) delete this.config.algorithms;
         this.client = new Client();
         this.stream = null;
         this.commandTimeout = config.commandTimeout || 20000;
@@ -49,6 +60,8 @@ class SSHSession {
 
     async connect() {
         let kbAttempts = 0;
+        let settled = false;
+        let postErrorLogged = false;
         return new Promise((resolve, reject) => {
             this.client
                 .on('banner', banner => { this.diagnostics.sshBanner=String(banner||'').slice(0,500); })
@@ -61,10 +74,26 @@ class SSHSession {
                     finish((prompts||[]).map(() => this.config.password || ''));
                 })
                 .on('ready', () => {
+                    settled = true;
                     resolve(this.client);
                 })
                 .on('error', (err) => {
-                    reject(err);
+                    const msg = String(err?.message || err || '');
+                    if (!settled) {
+                        settled = true;
+                        reject(err);
+                    } else {
+                        const isDisconnect = /SSH_Main_Disconnect|closed by SSH Server|ECONNRESET/i.test(msg);
+                        const isFatalCrypto = /Unsupported state|setAuthTag|unable to authenticate data/i.test(msg);
+                        if (!isDisconnect && !postErrorLogged) {
+                            postErrorLogged = true;
+                            console.warn(`[SSHSession] Post-connect error on ${this.config.host}:`, msg);
+                        }
+                        if (isFatalCrypto) {
+                            // Terminate broken transport immediately so ssh2 doesn't spam setAuthTag errors
+                            try { this.client.destroy(); } catch {}
+                        }
+                    }
                 })
                 .connect(this.config);
         });

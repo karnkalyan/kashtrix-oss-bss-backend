@@ -3,14 +3,79 @@ const { getBranchFilter } = require('../utils/branchHelper');
 
 function parseServicePort(servicePort) {
   if (!servicePort) return null;
-  const parts = servicePort.split('/');
-  if (parts.length !== 3) return null;
+  const cleanPort = String(servicePort).split(':')[0].trim();
+  const parts = cleanPort.split('/').map(p => Number(p.trim()));
+  if (parts.some(n => Number.isNaN(n))) return null;
+  if (parts.length === 3) {
+    return { frame: parts[0], slot: parts[1], port: parts[2] };
+  }
+  if (parts.length === 2) {
+    return { frame: 0, slot: parts[0], port: parts[1] };
+  }
+  return null;
+}
 
-  return {
-    frame: Number(parts[0]), // ignored
-    slot: Number(parts[1]),  // service board slot
-    port: Number(parts[2])   // physical PON port
-  };
+/**
+ * Recompute OLT & serviceBoard physical PON port usage from unique PON ports (NOT ONT/subscriber count).
+ */
+async function recalculateOltPortUsage(prisma, oltId) {
+  const numericOltId = Number(oltId);
+  if (!numericOltId) return null;
+
+  const [oltRecord, onts] = await Promise.all([
+    prisma.oLT.findUnique({
+      where: { id: numericOltId },
+      include: { serviceBoards: { where: { status: 'active' } } }
+    }),
+    prisma.oNT.findMany({
+      where: { oltId: numericOltId, isDeleted: false },
+      select: { servicePort: true, status: true, ontDetails: { select: { fsp: true } } }
+    })
+  ]);
+  if (!oltRecord) return null;
+
+  const uniqueOltPorts = new Set();
+  const slotPortSets = new Map();
+  let activeOntsCount = 0;
+
+  for (const o of onts) {
+    if (String(o.status || '').toLowerCase() === 'online') activeOntsCount++;
+    const rawPort = o.ontDetails?.fsp || o.servicePort || '';
+    const parsed = parseServicePort(rawPort);
+    if (!parsed) continue;
+    uniqueOltPorts.add(`${parsed.frame}/${parsed.slot}/${parsed.port}`);
+    if (!slotPortSets.has(parsed.slot)) slotPortSets.set(parsed.slot, new Set());
+    slotPortSets.get(parsed.slot).add(`${parsed.slot}/${parsed.port}`);
+  }
+
+  for (const board of (oltRecord.serviceBoards || [])) {
+    const usedBoardPorts = Math.min(board.portCount || 0, (slotPortSets.get(board.slot) || new Set()).size);
+    const availBoardPorts = Math.max(0, (board.portCount || 0) - usedBoardPorts);
+    await prisma.serviceBoard.update({
+      where: { id: board.id },
+      data: { usedPorts: usedBoardPorts, availablePorts: availBoardPorts }
+    }).catch(() => {});
+  }
+
+  const totalPorts = Number(oltRecord.totalPorts || 0) ||
+    (oltRecord.serviceBoards || []).reduce((s, b) => s + Number(b.portCount || 0), 0);
+  const usedPorts = totalPorts > 0 ? Math.min(totalPorts, uniqueOltPorts.size) : uniqueOltPorts.size;
+  const availablePorts = Math.max(0, totalPorts - usedPorts);
+
+  await prisma.oLT.update({
+    where: { id: numericOltId },
+    data: {
+      usedPorts,
+      availablePorts,
+      totalSubscribers: onts.length,
+      activeSubscribers: activeOntsCount,
+      lastSeen: new Date(),
+      status: 'online',
+      updatedAt: new Date()
+    }
+  });
+
+  return { usedPorts, availablePorts, totalPorts, totalSubscribers: onts.length, activeSubscribers: activeOntsCount };
 }
 
 
@@ -1559,7 +1624,15 @@ async function syncOntsFromOlt(req, res, next) {
       return res.status(404).json({ error: "OLT not found" });
     }
 
-    if (String(req.body?.protocol || olt.defaultTransport || '').toLowerCase() === 'snmp') {
+    const requestedProtocol = String(req.body?.protocol || req.query?.protocol || '').toLowerCase();
+    const snmpEnabled = Boolean(olt.snmpConfig && typeof olt.snmpConfig === 'object' && olt.snmpConfig.enabled);
+    if (
+      requestedProtocol === 'snmp' ||
+      (requestedProtocol !== 'ssh' &&
+        requestedProtocol !== 'telnet' &&
+        (String(olt.defaultTransport || '').toLowerCase() === 'snmp' || snmpEnabled))
+    ) {
+      console.log(`[OLT SYNC] Using SNMP as default sync transport for ${olt.name}`);
       return syncOntsViaSnmp(req, res, next);
     }
 
@@ -1977,24 +2050,7 @@ async function syncOntsFromOlt(req, res, next) {
         }
       }
 
-      const activeOntsCount = await prisma.oNT.count({
-        where: {
-          oltId,
-          isDeleted: false,
-          status: 'online'
-        }
-      });
-
-      await prisma.oLT.update({
-        where: { id: oltId },
-        data: {
-          usedPorts: activeOntsCount,
-          availablePorts: Math.max(0, (olt.totalPorts || 0) - activeOntsCount),
-          lastSeen: new Date(),
-          status: 'online',
-          updatedAt: new Date()
-        }
-      });
+      await recalculateOltPortUsage(prisma, oltId);
 
       return {
         onts: updatedOnts,
@@ -2069,7 +2125,15 @@ async function syncOntsBasicFromOlt(req, res, next) {
       return res.status(404).json({ error: "OLT not found" });
     }
 
-    if (String(req.body?.protocol || olt.defaultTransport || '').toLowerCase() === 'snmp') {
+    const requestedProtocol = String(req.body?.protocol || req.query?.protocol || '').toLowerCase();
+    const snmpEnabled = Boolean(olt.snmpConfig && typeof olt.snmpConfig === 'object' && olt.snmpConfig.enabled);
+    if (
+      requestedProtocol === 'snmp' ||
+      (requestedProtocol !== 'ssh' &&
+        requestedProtocol !== 'telnet' &&
+        (String(olt.defaultTransport || '').toLowerCase() === 'snmp' || snmpEnabled))
+    ) {
+      console.log(`[OLT SYNC] Using SNMP as default sync transport for ${olt.name}`);
       return syncOntsViaSnmp(req, res, next);
     }
 
@@ -2240,27 +2304,10 @@ async function syncOntsBasicFromOlt(req, res, next) {
           }
         }
 
-        // Update OLT port usage based on active ONTs
-        const activeOntsCount = await prisma.oNT.count({
-          where: {
-            oltId,
-            isDeleted: false,
-            status: 'online'
-          }
-        });
+        // Recompute OLT physical PON port usage and subscriber counters cleanly
+        const summary = await recalculateOltPortUsage(prisma, oltId);
 
-        await prisma.oLT.update({
-          where: { id: oltId },
-          data: {
-            usedPorts: activeOntsCount,
-            availablePorts: Math.max(0, (olt.totalPorts || 0) - activeOntsCount),
-            lastSeen: new Date(),
-            status: 'online',
-            updatedAt: new Date()
-          }
-        });
-
-        console.log(`Updated ${updatedOnts.length} ONTs, ${activeOntsCount} active`);
+        console.log(`Updated ${updatedOnts.length} ONTs, ${summary?.activeSubscribers ?? 0} active, usedPorts=${summary?.usedPorts ?? 0}`);
         return {
           onts: updatedOnts
         };
@@ -3357,7 +3404,15 @@ async function getOltSystemInfo(req, res, next) {
       return res.status(404).json({ error: "OLT not found" });
     }
 
-    if (String(req.body?.protocol || olt.defaultTransport || '').toLowerCase() === 'snmp') {
+    const requestedProtocol = String(req.body?.protocol || req.query?.protocol || '').toLowerCase();
+    const snmpEnabled = Boolean(olt.snmpConfig && typeof olt.snmpConfig === 'object' && olt.snmpConfig.enabled);
+    if (
+      requestedProtocol === 'snmp' ||
+      (requestedProtocol !== 'ssh' &&
+        requestedProtocol !== 'telnet' &&
+        (String(olt.defaultTransport || '').toLowerCase() === 'snmp' || snmpEnabled))
+    ) {
+      console.log(`[OLT SYNC] Using SNMP as default sync transport for ${olt.name}`);
       return syncOntsViaSnmp(req, res, next);
     }
 
@@ -3505,7 +3560,15 @@ async function executeBatchCommands(req, res, next) {
       return res.status(404).json({ error: "OLT not found" });
     }
 
-    if (String(req.body?.protocol || olt.defaultTransport || '').toLowerCase() === 'snmp') {
+    const requestedProtocol = String(req.body?.protocol || req.query?.protocol || '').toLowerCase();
+    const snmpEnabled = Boolean(olt.snmpConfig && typeof olt.snmpConfig === 'object' && olt.snmpConfig.enabled);
+    if (
+      requestedProtocol === 'snmp' ||
+      (requestedProtocol !== 'ssh' &&
+        requestedProtocol !== 'telnet' &&
+        (String(olt.defaultTransport || '').toLowerCase() === 'snmp' || snmpEnabled))
+    ) {
+      console.log(`[OLT SYNC] Using SNMP as default sync transport for ${olt.name}`);
       return syncOntsViaSnmp(req, res, next);
     }
 
@@ -4667,13 +4730,12 @@ async function syncOntsViaSnmp(req, res, next) {
       }
     }
 
+    await recalculateOltPortUsage(req.prisma, olt.id).catch(() => {});
     await req.prisma.oLT.update({
       where: { id: olt.id },
       data: {
         status: "online",
-        lastConnected: now,
-        totalSubscribers: discovered.length,
-        activeSubscribers: discovered.filter(d => d.status === "online").length
+        lastConnected: now
       }
     }).catch((err) => {
       console.warn('[syncOntsViaSnmp] OLT update warning:', err.message);
@@ -4838,6 +4900,294 @@ async function syncProfilesFromOlt(req, res, next) {
   }
 }
 
+function expandOntSerialVariants(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return [];
+  const compact = raw.replace(/[:\-.\s]/g, '').toUpperCase();
+  const variants = new Set([raw, raw.toUpperCase(), compact]);
+  // 12-char ASCII vendor prefix + 8 hex (e.g. ALCLB2C821B2 -> 414C434CB2C821B2)
+  if (/^[A-Z0-9]{4}[0-9A-F]{8}$/.test(compact)) {
+    const hexPrefix = Buffer.from(compact.slice(0, 4), 'ascii').toString('hex').toUpperCase();
+    variants.add(hexPrefix + compact.slice(4));
+  }
+  // 16-char hex -> 4 ASCII + 8 hex (e.g. 414C434CB2C821B2 -> ALCLB2C821B2)
+  if (/^[0-9A-F]{16}$/.test(compact)) {
+    try {
+      const asciiPrefix = Buffer.from(compact.slice(0, 8), 'hex').toString('ascii');
+      if (/^[A-Z0-9]{4}$/.test(asciiPrefix)) {
+        variants.add(asciiPrefix + compact.slice(8));
+      }
+    } catch {}
+  }
+  return Array.from(variants);
+}
+
+async function findFSPByMac(req, res, next) {
+  try {
+    const rawQuery = String(req.body?.query || req.body?.macAddress || req.body?.serialNumber || '').trim();
+    if (!rawQuery) {
+      return res.status(400).json({ success: false, error: 'MAC address or ONT serial number is required' });
+    }
+
+    const { normalizeMac } = require('../utils/macAddress');
+    const compact = rawQuery.replace(/[:\-.\s]/g, '');
+    const isLikelyMac = /^[0-9a-fA-F]{12}$/.test(compact);
+    let canonicalMac = null;
+    if (isLikelyMac) {
+      try { canonicalMac = normalizeMac(rawQuery, 'colon'); } catch { canonicalMac = null; }
+    }
+    const serialVariants = expandOntSerialVariants(rawQuery);
+    const macFormats = canonicalMac ? [
+      canonicalMac,
+      canonicalMac.toUpperCase(),
+      compact.toLowerCase(),
+      compact.toUpperCase(),
+      `${compact.slice(0, 4)}-${compact.slice(4, 8)}-${compact.slice(8, 12)}`.toLowerCase(),
+      `${compact.slice(0, 4)}.${compact.slice(4, 8)}.${compact.slice(8, 12)}`.toLowerCase(),
+      `${compact.slice(0, 4)}.${compact.slice(4, 8)}.${compact.slice(8, 12)}`.toUpperCase(),
+    ] : [];
+
+    const oltIdParam = String(req.params.id || 'all');
+    const isSearchAll = oltIdParam === 'all';
+
+    let oltsToSearch = [];
+    if (isSearchAll) {
+      oltsToSearch = await req.prisma.oLT.findMany({
+        where: { ispId: req.ispId, isDeleted: false, isActive: true }
+      });
+    } else {
+      const olt = await req.prisma.oLT.findFirst({
+        where: { id: Number(oltIdParam), ispId: req.ispId, isDeleted: false }
+      });
+      if (!olt) return res.status(404).json({ success: false, error: 'OLT not found' });
+      oltsToSearch = [olt];
+    }
+
+    const oltIds = oltsToSearch.map((o) => o.id);
+    const oltById = new Map(oltsToSearch.map((o) => [o.id, o]));
+    const resultMap = new Map();
+
+    const pushMatch = (olt, match) => {
+      if (!olt) return;
+      if (!resultMap.has(olt.id)) {
+        resultMap.set(olt.id, {
+          oltId: olt.id,
+          oltName: olt.name,
+          oltIp: olt.ipAddress,
+          oltVendor: olt.vendor,
+          oltModel: olt.model || null,
+          matches: []
+        });
+      }
+      const bucket = resultMap.get(olt.id);
+      const dedupeKey = `${match.fsp || ''}|${match.ontId ?? ''}|${match.serialNumber || ''}|${match.macAddress || ''}`.toLowerCase();
+      if (!bucket.matches.some((m) => `${m.fsp || ''}|${m.ontId ?? ''}|${m.serialNumber || ''}|${m.macAddress || ''}`.toLowerCase() === dedupeKey)) {
+        bucket.matches.push(match);
+      }
+    };
+
+    // 1) Fast Database lookup across synced ONT table by Serial Number (ASCII & HEX) OR MAC Address
+    // Also cross-resolve MAC -> Serial via CustomerDevice or Tr069Device so searching a MAC finds its GPON ONT even when SSH is slow/offline!
+    const linkedSerials = new Set(serialVariants);
+    if (macFormats.length > 0) {
+      const [custDevs, trDevs] = await Promise.all([
+        req.prisma.customerDevice.findMany({
+          where: {
+            customer: { ispId: req.ispId, isDeleted: false },
+            OR: macFormats.map((m) => ({ macAddress: { equals: m, mode: 'insensitive' } }))
+          },
+          select: { serialNumber: true, ponSerial: true, macAddress: true }
+        }).catch(() => []),
+        req.prisma.tr069Device.findMany({
+          where: {
+            ispId: req.ispId,
+            OR: macFormats.map((m) => ({ macAddress: { equals: m, mode: 'insensitive' } }))
+          },
+          select: { serialNumber: true, macAddress: true }
+        }).catch(() => [])
+      ]);
+      for (const d of [...custDevs, ...trDevs]) {
+        for (const s of expandOntSerialVariants(d.serialNumber || d.ponSerial || '')) {
+          linkedSerials.add(s);
+        }
+      }
+    }
+
+    const dbOr = [];
+    for (const s of linkedSerials) {
+      dbOr.push({ serialNumber: { equals: s, mode: 'insensitive' } });
+      if (s.length >= 6) dbOr.push({ serialNumber: { contains: s, mode: 'insensitive' } });
+    }
+    for (const m of macFormats) {
+      dbOr.push({ macAddress: { equals: m, mode: 'insensitive' } });
+    }
+
+    if (oltIds.length > 0 && dbOr.length > 0) {
+      const dbOnts = await req.prisma.oNT.findMany({
+        where: {
+          ispId: req.ispId,
+          isDeleted: false,
+          oltId: { in: oltIds },
+          OR: dbOr
+        },
+        include: { ontDetails: true },
+        take: 25
+      });
+
+      for (const ont of dbOnts) {
+        const olt = oltById.get(ont.oltId);
+        const fsp = ont.servicePort || '0/0/0';
+        const parts = String(fsp).split('/').map((n) => Number(n));
+        const frame = Number.isFinite(parts[0]) ? parts[0] : 0;
+        const slot = Number.isFinite(parts[1]) ? parts[1] : 0;
+        const port = Number.isFinite(parts[2]) ? parts[2] : 0;
+        pushMatch(olt, {
+          source: 'database',
+          macAddress: ont.macAddress || canonicalMac || rawQuery,
+          serialNumber: ont.serialNumber,
+          portType: ont.vendor || olt?.vendor || 'GPON',
+          macType: 'ONT_SYNC',
+          frame,
+          slot,
+          port,
+          fsp,
+          ontId: Number.isFinite(Number(ont.ontId)) ? Number(ont.ontId) : ont.ontId,
+          vlan: ont.vlan || null,
+          status: ont.status || 'unknown',
+          rxPower: ont.rxPower ?? null,
+          txPower: ont.txPower ?? null,
+          distance: ont.distance ?? null,
+          description: ont.description || null,
+          oltId: olt?.id,
+          oltName: olt?.name,
+          oltHost: olt?.ipAddress,
+          vendor: olt?.vendor
+        });
+      }
+    }
+
+    // 2) Live OLT SSH MAC lookup when input is a MAC address
+    const errors = [];
+    if (canonicalMac) {
+      const outcomes = await Promise.all(oltsToSearch.map(async (olt) => {
+        let driver;
+        try {
+          driver = getDriver(olt);
+          if (!driver || typeof driver.findFSPByMac !== 'function') {
+            return { oltId: olt.id, oltName: olt.name, skipped: true };
+          }
+          await driver.connect();
+          const results = await driver.findFSPByMac(canonicalMac);
+          for (const match of (results || [])) {
+            pushMatch(olt, {
+              ...match,
+              source: 'live-olt',
+              oltId: olt.id,
+              oltName: olt.name,
+              oltHost: olt.ipAddress,
+              vendor: olt.vendor,
+              originalMac: rawQuery,
+              normalizedMac: match.normalizedMac || canonicalMac,
+            });
+          }
+          return { oltId: olt.id, ok: true };
+        } catch (err) {
+          return {
+            oltId: olt.id,
+            oltName: olt.name,
+            error: {
+              code: err.code || (/auth|password|permission|privilege/i.test(err.message) ? 'OLT_AUTHORIZATION_FAILED' : 'OLT_LOOKUP_FAILED'),
+              message: /auth|password|permission|privilege/i.test(err.message)
+                ? 'OLT authentication or privilege check failed'
+                : 'OLT live lookup timed out (DB matches still shown if found)',
+            },
+          };
+        } finally {
+          try {
+            if (typeof driver?.ssh?.disconnect === 'function') await driver.ssh.disconnect();
+            else driver?.ssh?.close?.();
+          } catch { /* best effort */ }
+        }
+      }));
+      for (const o of outcomes) {
+        if (o?.error) errors.push(o);
+      }
+    }
+
+    const allResults = Array.from(resultMap.values()).filter((r) => r.matches.length > 0);
+    const totalMatches = allResults.reduce((sum, r) => sum + r.matches.length, 0);
+
+    return res.json({
+      success: true,
+      query: rawQuery,
+      macAddress: canonicalMac || rawQuery,
+      totalMatches,
+      multipleMatches: totalMatches > 1,
+      results: allResults,
+      errors,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function linkCustomerDeviceToOLT(req, res, next) {
+  try {
+    const oltId = Number(req.params.id);
+    const customerId = Number(req.body.customerId);
+    const customerDeviceId = req.body.customerDeviceId ? Number(req.body.customerDeviceId) : null;
+    const { fsp, vlan, ontId, macAddress, serialNumber, replaceExisting = false } = req.body;
+    if (!customerId || !/^\d+\/\d+\/\d+$/.test(String(fsp || ''))) {
+      return res.status(400).json({ success: false, error: 'customerId and a valid frame/slot/port are required' });
+    }
+    const [olt, customer, selectedDevice] = await Promise.all([
+      req.prisma.oLT.findFirst({ where: { id: oltId, ispId: Number(req.ispId), isDeleted: false } }),
+      req.prisma.customer.findFirst({ where: { id: customerId, ispId: Number(req.ispId), isDeleted: false } }),
+      customerDeviceId ? req.prisma.customerDevice.findFirst({ where: { id: customerDeviceId, customerId } }) : Promise.resolve(null),
+    ]);
+    if (!olt || !customer || (customerDeviceId && !selectedDevice)) {
+      return res.status(404).json({ success: false, error: 'OLT, customer, or customer device not found' });
+    }
+    const existing = await req.prisma.customerServiceConnection.findFirst({
+      where: { customerId, status: { not: 'deleted' } }, orderBy: { updatedAt: 'desc' },
+    });
+    const conflict = existing && (existing.oltId !== oltId || existing.oltPort !== String(fsp));
+    if (conflict && !replaceExisting) {
+      return res.status(409).json({
+        success: false,
+        error: 'Customer already has a different OLT mapping. Confirm replacement explicitly.',
+        code: 'OLT_MAPPING_CONFLICT',
+        existing: { id: existing.id, oltId: existing.oltId, oltPort: existing.oltPort, vlanId: existing.vlanId },
+      });
+    }
+    const mapping = await req.prisma.$transaction(async tx => {
+      const saved = existing
+        ? await tx.customerServiceConnection.update({ where: { id: existing.id }, data: {
+          oltId, oltPort: String(fsp), vlanId: vlan == null ? null : String(vlan),
+          status: 'active', provisioningNotes: `Discovered from ${serialNumber || macAddress || 'OLT'}; ONT ID ${ontId ?? 'unknown'}`,
+        } })
+        : await tx.customerServiceConnection.create({ data: {
+          customerId, oltId, oltPort: String(fsp), vlanId: vlan == null ? null : String(vlan),
+          status: 'active', connectionType: 'fiber',
+          provisioningNotes: `Discovered from ${serialNumber || macAddress || 'OLT'}; ONT ID ${ontId ?? 'unknown'}`,
+        } });
+      if (selectedDevice) await tx.customerDevice.update({ where: { id: selectedDevice.id }, data: {
+        macAddress: macAddress || selectedDevice.macAddress,
+        ponSerial: selectedDevice.ponSerial || serialNumber || (ontId == null ? null : String(ontId)),
+        provisioningStatus: 'active',
+      } });
+      await tx.auditLog.create({ data: {
+        ispId: Number(req.ispId), branchId: req.branchId || null, userId: req.user.id,
+        action: 'CUSTOMER_OLT_MAPPING_CHANGED',
+        details: JSON.stringify({ customerId, customerDeviceId, before: existing, after: saved, discoveredMac: macAddress, discoveredSerial: serialNumber }),
+        ip: req.ip,
+      } });
+      return saved;
+    });
+    return res.json({ success: true, data: mapping });
+  } catch (error) { return next(error); }
+}
+
 module.exports = {
   testSnmpConnection,
   getOltSnmpInfo,
@@ -4876,5 +5226,9 @@ module.exports = {
   getActiveSessions,
   getOltLoadFiles,
   createOltLoadFile,
-  deleteOltLoadFile
+  deleteOltLoadFile,
+  recalculateOltPortUsage,
+  parseServicePort,
+  findFSPByMac,
+  linkCustomerDeviceToOLT
 };

@@ -16,7 +16,7 @@ async function syncDevices(req, res, next) {
       console.warn("GenieACS client not configured for this ISP:", err.message);
       return res.json({
         success: true,
-        message: 'GenieACS service is not configured for this ISP. Device sync skipped.',
+        message: 'ACS service is not configured for this ISP. Device sync skipped.',
         stats: {
           total: 0,
           created: 0,
@@ -26,7 +26,7 @@ async function syncDevices(req, res, next) {
     }
 
     if (!genieClient) {
-      return res.status(400).json({ error: 'GenieACS service not configured' });
+      return res.status(400).json({ error: 'ACS service not configured' });
     }
 
     // Fetch devices from GenieACS with enough WAN data to list IP and PPPoE credentials.
@@ -35,7 +35,7 @@ async function syncDevices(req, res, next) {
     });
 
     if (!Array.isArray(devices)) {
-      return res.status(500).json({ error: 'Invalid response from GenieACS' });
+      return res.status(500).json({ error: 'Invalid response from ACS' });
     }
 
     const syncRadiusPassword = req.body?.syncRadiusPassword === true ||
@@ -412,7 +412,7 @@ async function syncDeviceRadiusPassword(req, res, next) {
 
     if (!username || !password || password === 'N/A') {
       return res.status(400).json({
-        error: `Could not retrieve PPP username and password for device ${serialNumber}. Make sure the device has WAN PPP credentials configured in GenieACS.`
+        error: `Could not retrieve PPP username and password for device ${serialNumber}. Make sure the device has WAN PPP credentials configured in ACS.`
       });
     }
 
@@ -753,10 +753,19 @@ async function listDevices(req, res, next) {
 
           if (matchedOnt) {
             const diag = matchedOnt.ontDetails?.opticalDiagnostics;
-            const oltRx = diag?.olt_rx_power || null;
+            const parseOpt = (val) => {
+              if (val === null || val === undefined || val === '') return null;
+              if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+              const m = String(val).match(/-?\d+(?:\.\d+)?/);
+              if (!m) return null;
+              const n = parseFloat(m[0]);
+              return Number.isFinite(n) ? n : null;
+            };
+            const oltRx = parseOpt(diag?.olt_rx_power ?? diag?.oltRxPower);
+            const ontRxFromOlt = parseOpt(matchedOnt.rxPower ?? diag?.rx_power ?? diag?.ontRxPower);
             oltRxPowerMap.set(sn, {
               oltRxPower: oltRx,
-              ontRxPowerFromOlt: matchedOnt.rxPower !== null ? formatRxPower(matchedOnt.rxPower) : null,
+              ontRxPowerFromOlt: ontRxFromOlt,
               oltName: matchedOnt.olt?.name || null,
               oltId: matchedOnt.olt?.id || null
             });
@@ -768,15 +777,26 @@ async function listDevices(req, res, next) {
     }
 
     // Map to frontend expected structure (PascalCase for hardware identification fields)
+    const parseOpticalNum = (val) => {
+      if (val === null || val === undefined || val === '') return null;
+      if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+      const m = String(val).match(/-?\d+(?:\.\d+)?/);
+      if (!m) return null;
+      const n = parseFloat(m[0]);
+      return Number.isFinite(n) ? n : null;
+    };
     const formattedDevices = devices.map(d => {
       const oltData = oltRxPowerMap.get(d.serialNumber);
+      const rawOntRx = parseOpticalNum(d.rxPower) ?? parseOpticalNum(oltData?.ontRxPowerFromOlt);
+      const rawOltRx = parseOpticalNum(oltData?.oltRxPower);
       return {
         id: d.id,
         device: d.modelName || d.productClass || 'Unknown Device',
         ipAddress: d.ipAddress || 'N/A',
         username: parseDeviceNotes(d.notes).username || 'N/A',
         status: d.status,
-        signal: formatRxPower(d.rxPower),
+        signal: formatRxPower(rawOntRx ?? d.rxPower),
+        rxPower: rawOntRx,
         lastContact: d.lastContact,
         uptime: formatUptime(d.uptime),
         ProductClass: d.productClass,
@@ -785,7 +805,7 @@ async function listDevices(req, res, next) {
         OUI: d.oui,
         leadId: d.leadId,
         lead: d.leadId ? leadById.get(d.leadId) || null : null,
-        oltRxPower: oltData?.oltRxPower || null,
+        oltRxPower: rawOltRx,
         oltName: oltData?.oltName || null,
         matchedBy: parseDeviceNotes(d.notes).matchedBy || (d.leadId ? 'assigned' : null)
       };
@@ -1122,14 +1142,35 @@ async function getOltPowerBySerial(req, res, next) {
   }
 }
 
+// Per-OLT serialization lock & short TTL cache to prevent parallel SSH VTY exhaustion
+const oltOpticalQueue = new Map();
+const oltOpticalCache = new Map();
+const OLT_OPTICAL_CACHE_TTL_MS = 60 * 1000;
+
+function runSerializedForOlt(oltId, taskFn) {
+  const key = String(oltId || 'default');
+  const prev = oltOpticalQueue.get(key) || Promise.resolve();
+  const next = prev.then(taskFn, taskFn);
+  oltOpticalQueue.set(key, next.catch(() => {}));
+  return next;
+}
+
 /**
  * Live Fetch/Refresh OLT RX Power directly from OLT via Driver
+ * Strictly updates optical power only — never overrides ACS online/offline status.
  */
 async function refreshOltPowerBySerial(req, res, next) {
   try {
     const { serial } = req.params;
     if (!serial) {
       return res.status(400).json({ success: false, error: 'Serial number is required' });
+    }
+
+    const forceLive = String(req.query?.force || req.body?.force || '').toLowerCase() === 'true';
+    const cacheKey = `${req.ispId || 1}:${String(serial).trim().toUpperCase()}`;
+    const cached = !forceLive ? oltOpticalCache.get(cacheKey) : null;
+    if (cached && Date.now() - cached.ts < OLT_OPTICAL_CACHE_TTL_MS) {
+      return res.json(cached.payload);
     }
 
     const ont = await findOntForSerial(req.prisma, serial);
@@ -1140,129 +1181,162 @@ async function refreshOltPowerBySerial(req, res, next) {
       });
     }
 
-    const getDriver = require('../drivers');
-    let driver;
-    try {
-      driver = getDriver(ont.olt);
-      await driver.connect();
-
-      console.log(`Live fetching optical info from OLT ${ont.olt.name} for ONT SN: ${ont.serialNumber}`);
-
-      let detailedInfo = null;
-      const snVariations = getSnVariations(ont.serialNumber || serial);
-      for (const snVar of snVariations) {
-        try {
-          detailedInfo = await driver.getOntInfoBySN(snVar);
-          if (detailedInfo && detailedInfo.fsp && detailedInfo.fsp !== "N/A") {
-            break;
-          }
-        } catch (e) {
-          console.warn(`getOntInfoBySN failed for variation ${snVar}:`, e.message);
-        }
+    const resultPayload = await runSerializedForOlt(ont.olt.id, async () => {
+      // Re-check cache in case a queued request just fetched the same serial
+      const innerCached = !forceLive ? oltOpticalCache.get(cacheKey) : null;
+      if (innerCached && Date.now() - innerCached.ts < OLT_OPTICAL_CACHE_TTL_MS) {
+        return innerCached.payload;
       }
 
-      if (driver && driver.ssh) {
-        driver.ssh.close();
-      }
+      const getDriver = require('../drivers');
+      let driver;
+      try {
+        driver = getDriver(ont.olt);
+        await driver.connect();
 
-      if (detailedInfo) {
-        const diagnostics = detailedInfo.optical_diagnostics || {};
+        console.log(`Live fetching optical info from OLT ${ont.olt.name} for ONT SN: ${ont.serialNumber}`);
 
-        let targetOntId = ont.id;
-        if (!targetOntId || targetOntId === 0) {
-          const existingOnt = await req.prisma.oNT.findFirst({
-            where: {
-              oltId: ont.olt.id,
-              serialNumber: ont.serialNumber || serial,
-              isDeleted: false
+        let detailedInfo = null;
+        const snVariations = getSnVariations(ont.serialNumber || serial);
+        for (const snVar of snVariations) {
+          try {
+            detailedInfo = await driver.getOntInfoBySN(snVar);
+            if (detailedInfo && detailedInfo.fsp && detailedInfo.fsp !== "N/A") {
+              break;
             }
-          });
-          if (existingOnt) {
-            targetOntId = existingOnt.id;
-          } else {
-            const createdOnt = await req.prisma.oNT.create({
-              data: {
+          } catch (e) {
+            console.warn(`getOntInfoBySN failed for variation ${snVar}:`, e.message);
+          }
+        }
+
+        if (driver && driver.ssh) {
+          driver.ssh.close();
+        }
+
+        if (detailedInfo) {
+          const diagnostics = detailedInfo.optical_diagnostics || {};
+
+          let targetOntId = ont.id;
+          if (!targetOntId || targetOntId === 0) {
+            const existingOnt = await req.prisma.oNT.findFirst({
+              where: {
                 oltId: ont.olt.id,
-                ontId: detailedInfo.ont_id?.toString() || "0",
-                servicePort: detailedInfo.fsp || "0/0/0",
                 serialNumber: ont.serialNumber || serial,
-                status: "online",
-                serviceState: detailedInfo.control_flag || "active",
-                lastSync: new Date()
+                isDeleted: false
               }
             });
-            targetOntId = createdOnt.id;
+            if (existingOnt) {
+              targetOntId = existingOnt.id;
+            } else {
+              const createdOnt = await req.prisma.oNT.create({
+                data: {
+                  oltId: ont.olt.id,
+                  ontId: detailedInfo.ont_id?.toString() || "0",
+                  servicePort: detailedInfo.fsp || "0/0/0",
+                  serialNumber: ont.serialNumber || serial,
+                  status: "online",
+                  serviceState: detailedInfo.control_flag || "active",
+                  lastSync: new Date()
+                }
+              });
+              targetOntId = createdOnt.id;
+            }
           }
+
+          // Upsert ONTDetails record in DB
+          await req.prisma.oNTDetails.upsert({
+            where: { ontIdRef: targetOntId },
+            update: {
+              opticalDiagnostics: JSON.parse(JSON.stringify(diagnostics)),
+              lastSync: new Date()
+            },
+            create: {
+              ontIdRef: targetOntId,
+              ontId: detailedInfo.ont_id?.toString() || ont.ontId || "0",
+              fsp: detailedInfo.fsp || ont.servicePort || "0/0/0",
+              serialNumber: ont.serialNumber || serial,
+              controlFlag: "active",
+              runState: ont.status || "online",
+              configState: "normal",
+              matchState: "match",
+              opticalDiagnostics: JSON.parse(JSON.stringify(diagnostics)),
+              lastSync: new Date()
+            }
+          });
+
+          // Also update ONT table rxPower if available
+          if (diagnostics.rx_power) {
+            const cleaned = parseFloat(diagnostics.rx_power.replace(/[^0-9.-]/g, ''));
+            if (!isNaN(cleaned) && targetOntId > 0) {
+              await req.prisma.oNT.update({
+                where: { id: targetOntId },
+                data: { rxPower: cleaned }
+              }).catch(e => console.error("Error updating ONT rxPower:", e.message));
+            }
+          }
+
+          const parseOptVal = (val) => {
+            if (val === null || val === undefined || val === '') return null;
+            if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+            const m = String(val).match(/-?\d+(?:\.\d+)?/);
+            if (!m) return null;
+            const n = parseFloat(m[0]);
+            return Number.isFinite(n) ? n : null;
+          };
+          const numericOltRx = parseOptVal(diagnostics.olt_rx_power);
+          const numericOntRx = parseOptVal(diagnostics.rx_power);
+
+          const payload = {
+            success: true,
+            message: 'Live OLT signal power fetched successfully',
+            found: true,
+            oltRxPower: numericOltRx,
+            ontRxPower: numericOntRx,
+            rxPower: numericOntRx,
+            txPower: diagnostics.tx_power || null,
+            temperature: diagnostics.temperature || null,
+            voltage: diagnostics.voltage || null,
+            current: diagnostics.current || null,
+            oltName: ont.olt.name,
+            lastSync: new Date().toISOString(),
+            data: {
+              rxPower: numericOntRx,
+              oltRxPower: numericOltRx,
+              oltName: ont.olt.name,
+              signal: numericOntRx !== null ? `${numericOntRx.toFixed(2)} dBm` : 'N/A'
+            }
+          };
+          oltOpticalCache.set(cacheKey, { ts: Date.now(), payload });
+          return payload;
         }
-
-        // Upsert ONTDetails record in DB
-        await req.prisma.oNTDetails.upsert({
-          where: { ontIdRef: targetOntId },
-          update: {
-            opticalDiagnostics: JSON.parse(JSON.stringify(diagnostics)),
-            lastSync: new Date()
-          },
-          create: {
-            ontIdRef: targetOntId,
-            ontId: detailedInfo.ont_id?.toString() || ont.ontId || "0",
-            fsp: detailedInfo.fsp || ont.servicePort || "0/0/0",
-            serialNumber: ont.serialNumber || serial,
-            controlFlag: "active",
-            runState: ont.status || "online",
-            configState: "normal",
-            matchState: "match",
-            opticalDiagnostics: JSON.parse(JSON.stringify(diagnostics)),
-            lastSync: new Date()
-          }
-        });
-
-        // Also update ONT table rxPower if available
-        if (diagnostics.rx_power) {
-          const cleaned = parseFloat(diagnostics.rx_power.replace(/[^0-9.-]/g, ''));
-          if (!isNaN(cleaned) && targetOntId > 0) {
-            await req.prisma.oNT.update({
-              where: { id: targetOntId },
-              data: { rxPower: cleaned }
-            }).catch(e => console.error("Error updating ONT rxPower:", e.message));
-          }
+        return null;
+      } catch (driverErr) {
+        console.error(`Driver error fetching live OLT signal:`, driverErr?.message || driverErr);
+        if (driver && driver.ssh) {
+          try { driver.ssh.close(); } catch {}
         }
-
-        return res.json({
-          success: true,
-          message: 'Live OLT signal power fetched successfully',
-          found: true,
-          oltRxPower: diagnostics.olt_rx_power || null,
-          ontRxPower: diagnostics.rx_power || null,
-          txPower: diagnostics.tx_power || null,
-          temperature: diagnostics.temperature || null,
-          voltage: diagnostics.voltage || null,
-          current: diagnostics.current || null,
-          oltName: ont.olt.name,
-          lastSync: new Date().toISOString()
-        });
+        throw driverErr;
       }
-    } catch (driverErr) {
-      console.error(`Driver error fetching live OLT signal:`, driverErr);
-      if (driver && driver.ssh) driver.ssh.close();
-      return res.status(500).json({
-        success: false,
-        error: `Failed to connect to OLT: ${driverErr.message}`
-      });
-    }
+    });
 
+    if (resultPayload) {
+      return res.json(resultPayload);
+    }
     return res.status(500).json({ success: false, error: 'Could not retrieve live OLT signal' });
   } catch (err) {
-    console.error('refreshOltPowerBySerial error:', err);
-    return res.status(500).json({ success: false, error: err.message || 'Failed to refresh OLT power' });
+    console.error('refreshOltPowerBySerial error:', err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to refresh OLT power' });
   }
 }
 
-// Helper: check if device is online (informed in last 5 minutes)
-function isOnline(lastInform) {
+// Helper: check if device is online in ACS based on GenieACS _lastInform
+// (ACS status always takes priority; allow 15 min window or 2.5x periodic inform interval)
+function isOnline(lastInform, periodicIntervalSeconds = 0) {
   if (!lastInform) return false;
   const lastTime = new Date(lastInform).getTime();
-  const fiveMinAgo = Date.now() - (5 * 60 * 1000);
-  return lastTime > fiveMinAgo;
+  if (!Number.isFinite(lastTime)) return false;
+  const windowMs = Math.max(15 * 60 * 1000, Number(periodicIntervalSeconds || 0) * 2500);
+  return lastTime > (Date.now() - windowMs);
 }
 
 // Helper: extract nested GenieACS parameter value

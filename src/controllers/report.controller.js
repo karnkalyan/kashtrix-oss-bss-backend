@@ -192,20 +192,40 @@ function sendPDFResponse(res, title, data, headers, isp) {
 
     const keys = Object.keys(headers || {});
     const colCount = Math.max(1, keys.length);
-    const colWidth = tableWidth / colCount;
     const cellPadding = colCount >= 13 ? 3 : 5;
-    const cellWidth = Math.max(16, colWidth - cellPadding);
 
     // Responsive font sizing so wide tables (14-18 columns) stay crisp and readable without overlap
-    const headerFontSize = colCount >= 14 ? 7 : (colCount >= 10 ? 8 : 9);
-    const bodyFontSize = colCount >= 14 ? 6.5 : (colCount >= 10 ? 7.5 : 8);
+    const headerFontSize = colCount >= 14 ? 7 : (colCount >= 10 ? 7.5 : 9);
+    const bodyFontSize = colCount >= 14 ? 6.5 : (colCount >= 10 ? 7 : 8);
+
+    // Proportional column widths based on header & sample values
+    const sampleRows = (data || []).slice(0, 60);
+    const weights = keys.map((key) => {
+        const headerLen = String(headers[key] ?? key).length;
+        let maxValLen = 0;
+        for (const row of sampleRows) {
+            const valStr = row && row[key] !== null && row[key] !== undefined ? String(row[key]) : '';
+            if (valStr.length > maxValLen) maxValLen = valStr.length;
+        }
+        const effectiveLen = Math.max(headerLen * 0.9, Math.min(34, maxValLen * 0.85));
+        return Math.max(6, Math.min(36, effectiveLen));
+    });
+    const totalWeight = weights.reduce((a, b) => a + b, 0) || colCount;
+    const colWidths = weights.map((w) => (w / totalWeight) * tableWidth);
+    const colOffsets = [];
+    let runningX = margin;
+    for (let i = 0; i < colWidths.length; i++) {
+        colOffsets.push(runningX);
+        runningX += colWidths[i];
+    }
+    const cellWidths = colWidths.map((w) => Math.max(16, w - cellPadding));
 
     const drawTableHeader = (yPos) => {
         doc.font('Helvetica-Bold').fontSize(headerFontSize);
         let maxHeaderHeight = headerFontSize + 4;
-        keys.forEach((key) => {
-            const label = String(headers[key] ?? key);
-            const h = doc.heightOfString(label, { width: cellWidth });
+        keys.forEach((key, i) => {
+            const label = String(headers[key] ?? key).replace(/\u2192/g, '->');
+            const h = doc.heightOfString(label, { width: cellWidths[i] });
             if (h > maxHeaderHeight) maxHeaderHeight = h;
         });
 
@@ -216,9 +236,9 @@ function sendPDFResponse(res, title, data, headers, isp) {
 
         doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(headerFontSize);
         keys.forEach((key, i) => {
-            const label = String(headers[key] ?? key);
-            doc.text(label, margin + i * colWidth + 2, yPos + 4, {
-                width: cellWidth,
+            const label = String(headers[key] ?? key).replace(/\u2192/g, '->');
+            doc.text(label, colOffsets[i] + 2, yPos + 4, {
+                width: cellWidths[i],
                 lineBreak: true
             });
         });
@@ -238,9 +258,10 @@ function sendPDFResponse(res, title, data, headers, isp) {
     (data || []).forEach((item) => {
         doc.font('Helvetica').fontSize(bodyFontSize);
         let maxHeight = bodyFontSize + 4;
-        const values = keys.map((key) => {
-            const val = item && item[key] !== null && item[key] !== undefined ? String(item[key]) : '';
-            const h = doc.heightOfString(val, { width: cellWidth });
+        const values = keys.map((key, i) => {
+            const rawVal = item && item[key] !== null && item[key] !== undefined ? String(item[key]) : '';
+            const val = rawVal.replace(/\u2192/g, '->');
+            const h = doc.heightOfString(val, { width: cellWidths[i] });
             if (h > maxHeight) maxHeight = h;
             return val;
         });
@@ -248,7 +269,7 @@ function sendPDFResponse(res, title, data, headers, isp) {
         if (doc.y + maxHeight + 8 > pageBottomY) {
             doc.addPage({ margin, size: 'A4', layout: 'landscape' });
             if (isp) {
-                doc.fillColor('#0f172a').fontSize(10).font('Helvetica-Bold').text(`${isp.companyName || isp.name || 'ISP'} — ${title}`, { align: 'center' });
+                doc.fillColor('#0f172a').fontSize(10).font('Helvetica-Bold').text(`${isp.companyName || isp.name || 'ISP'} - ${title}`, { align: 'center' });
                 doc.moveDown(0.4);
             }
             drawTableHeader(doc.y);
@@ -257,8 +278,8 @@ function sendPDFResponse(res, title, data, headers, isp) {
 
         const currentY = doc.y;
         keys.forEach((key, i) => {
-            doc.text(values[i], margin + i * colWidth + 2, currentY, {
-                width: cellWidth,
+            doc.text(values[i], colOffsets[i] + 2, currentY, {
+                width: cellWidths[i],
                 lineBreak: true
             });
         });
@@ -334,19 +355,7 @@ async function getTasksReport(req, res, next) {
             createdAt: 'Created Date'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="tasks_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'tasks_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'Tasks Enhancement Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'Tasks Enhancement Report', 'tasks_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -411,19 +420,7 @@ async function getTicketsReport(req, res, next) {
             resolvedAt: 'Resolved At'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="tickets_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'tickets_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'Tickets Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'Tickets Report', 'tickets_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -465,19 +462,7 @@ async function getInventoryReport(req, res, next) {
             usedQuantity: 'Used Qty'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="inventory_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'inventory_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'Bulk Stock Inventory Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'Bulk Stock Inventory Report', 'inventory_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -532,19 +517,7 @@ async function getDrumsReport(req, res, next) {
             manufacturer: 'Manufacturer'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="drums_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'drums_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'Fiber Cable Drums Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'Fiber Cable Drums Report', 'drums_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -613,19 +586,7 @@ async function getUsersPerformanceReport(req, res, next) {
             ticketsResolved: 'Tickets Resolved'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="users_performance_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'users_performance_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'User Productivity Performance Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'User Productivity Performance Report', 'users_performance_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -668,19 +629,7 @@ async function getBranchesReport(req, res, next) {
             ticketsClosed: 'Tickets Closed/Resolved'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="branches_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'branches_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'Branch Performance Statistics Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'Branch Performance Statistics Report', 'branches_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -721,20 +670,47 @@ async function getOverviewReport(req, res, next) {
 }
 
 function isSuperAdminRole(req) {
+    if (req.user?.isPlatformSuperAdmin) return true;
     const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
     return ['super_admin', 'super admin', 'superadmin'].includes(roleStr);
+}
+
+function getPermittedReportColumns(req, reportKeyOverride = null) {
+    if (req.user?.isPlatformSuperAdmin) return null;
+    const reportKey = reportKeyOverride || req.reportKey;
+    const cols = req.platformCustomization?.reportColumns?.[reportKey];
+    return Array.isArray(cols) && cols.length > 0 ? cols : null;
 }
 
 async function exportRows(req, res, title, filename, reportData, headers) {
     const isp = await getIspInfo(req);
     const format = req.query.format;
-    let safeHeaders = headers;
-    let safeData = reportData;
+    let safeHeaders = headers || {};
+    let safeData = Array.isArray(reportData) ? reportData : [];
+
+    const allowedCols = getPermittedReportColumns(req);
+    if (allowedCols) {
+        const allowedSet = new Set(allowedCols);
+        const filteredEntries = Object.entries(safeHeaders).filter(([k]) => allowedSet.has(k));
+        if (filteredEntries.length > 0) {
+            safeHeaders = Object.fromEntries(filteredEntries);
+            const activeKeys = new Set(Object.keys(safeHeaders));
+            safeData = safeData.map((row) => {
+                if (!row || typeof row !== 'object') return row;
+                const copy = {};
+                for (const key of activeKeys) {
+                    if (Object.prototype.hasOwnProperty.call(row, key)) copy[key] = row[key];
+                }
+                return copy;
+            });
+        }
+    }
+
     if (format && format !== 'json' && !isSuperAdminRole(req)) {
         safeHeaders = Object.fromEntries(
-            Object.entries(headers || {}).filter(([k]) => !['phone', 'phoneNumber', 'mobile', 'primaryMobile'].includes(k))
+            Object.entries(safeHeaders).filter(([k]) => !['phone', 'phoneNumber', 'mobile', 'primaryMobile'].includes(k))
         );
-        safeData = (reportData || []).map(row => {
+        safeData = safeData.map(row => {
             if (!row || typeof row !== 'object') return row;
             const copy = { ...row };
             delete copy.phone;
@@ -756,7 +732,7 @@ async function exportRows(req, res, title, filename, reportData, headers) {
     if (format === 'pdf') {
         return sendPDFResponse(res, title, safeData, safeHeaders, isp);
     }
-    return res.json({ isp, data: reportData });
+    return res.json({ isp, data: safeData, allowedColumns: allowedCols });
 }
 
 async function getLeadsReport(req, res, next) {
@@ -1236,10 +1212,13 @@ async function getCollectionsReport(req, res, next) {
 
         const exportFormat = String(format || 'json').trim().toLowerCase();
         if (exportFormat !== 'json') {
-            const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
-            const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin'].includes(roleStr);
+            const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+            const isAdmin = Boolean(req.user?.isPlatformSuperAdmin) || ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
             const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
-            const canExport = isAdmin || (perms.includes('export_data') && !perms.includes('customer_disable_excel_export_report'));
+            const platformDisabled = new Set((Array.isArray(req.user?.platformDisabledPermissions) ? req.user.platformDisabledPermissions : []).map((p) => String(p).toLowerCase()));
+            const canExport =
+                Boolean(req.user?.isPlatformSuperAdmin) ||
+                (!platformDisabled.has('export_data') && (isAdmin || (perms.includes('export_data') && !perms.includes('customer_disable_excel_export_report'))));
             if (!canExport) {
                 return res.status(403).json({ error: 'You do not have permission to export reports.' });
             }
@@ -1772,6 +1751,7 @@ async function getCollectionsReport(req, res, next) {
             success: true,
             data: {
                 isGlobal: !req.branchId,
+                allowedColumns: getPermittedReportColumns(req, 'collections'),
                 summary,
                 rows: paginatedRows,
                 pagination: {
@@ -1831,10 +1811,13 @@ async function getInvoicesReport(req, res, next) {
 
         const exportFormat = String(format || 'json').trim().toLowerCase();
         if (exportFormat !== 'json') {
-            const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
-            const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
+            const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+            const isAdmin = Boolean(req.user?.isPlatformSuperAdmin) || ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
             const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
-            const canExport = isAdmin || (perms.includes('export_data') && !perms.includes('customer_disable_excel_export_report'));
+            const platformDisabled = new Set((Array.isArray(req.user?.platformDisabledPermissions) ? req.user.platformDisabledPermissions : []).map((p) => String(p).toLowerCase()));
+            const canExport =
+                Boolean(req.user?.isPlatformSuperAdmin) ||
+                (!platformDisabled.has('export_data') && (isAdmin || (perms.includes('export_data') && !perms.includes('customer_disable_excel_export_report'))));
             if (!canExport) {
                 return res.status(403).json({ error: 'You do not have permission to export reports.' });
             }
@@ -2319,6 +2302,7 @@ async function getInvoicesReport(req, res, next) {
             success: true,
             data: {
                 isGlobal: !req.branchId,
+                allowedColumns: getPermittedReportColumns(req, 'invoices'),
                 summary,
                 rows: paginatedRows,
                 pagination: { page: safePage, limit: pageSize, total, totalPages },
@@ -2835,6 +2819,265 @@ async function getFullSettlementsReport(req, res, next) {
     }
 }
 
+async function getWalletTransactionsReport(req, res, next) {
+    try {
+        const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+        const prisma = req.prisma;
+        const ispId = Number(req.ispId);
+        await ensureFinanceSchemaOnce(prisma);
+
+        const {
+            startDate,
+            endDate,
+            branchId,
+            organizationId,
+            status,
+            transactionType,
+            paymentMode,
+            userId,
+            search
+        } = req.query;
+
+        const txTypeFilter = String(transactionType || status || 'ALL').trim().toUpperCase();
+        const payModeFilter = String(paymentMode || 'ALL').trim().toUpperCase();
+        const filterUserId = userId && userId !== 'ALL' && !isNaN(Number(userId)) ? Number(userId) : null;
+        const searchLower = String(search || '').trim().toLowerCase();
+
+        // Branch isolation
+        const roleLower = String(req.user?.role || '').trim().toLowerCase();
+        const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+        const canSeeCompany = !req.branchId && (
+            ['administrator', 'admin', 'super admin', 'superadmin', 'isp_admin', 'isp admin', 'global manager', 'global finance', 'finance', 'account', 'accounts', 'accountant'].includes(roleLower) ||
+            perms.includes('nav_finance_company_wallet')
+        );
+
+        const branches = await prisma.branch.findMany({
+            where: { ispId, isDeleted: false },
+            select: { id: true, name: true, code: true, parentId: true }
+        });
+        const branchById = new Map(branches.map(b => [b.id, b]));
+
+        const collectDescendants = (rootId) => {
+            const set = new Set([Number(rootId)]);
+            let changed = true;
+            while (changed) {
+                changed = false;
+                for (const b of branches) {
+                    if (b.parentId && set.has(b.parentId) && !set.has(b.id)) {
+                        set.add(b.id);
+                        changed = true;
+                    }
+                }
+            }
+            return set;
+        };
+
+        let allowedBranchIds = null;
+        if (req.branchId) {
+            allowedBranchIds = collectDescendants(req.branchId);
+        }
+
+        const effectiveBranchId = (branchId && branchId !== 'ALL' && !isNaN(Number(branchId)))
+            ? Number(branchId)
+            : null;
+        const effectiveOrgId = (organizationId && organizationId !== 'ALL' && !isNaN(Number(organizationId)))
+            ? Number(organizationId)
+            : null;
+
+        const whereClauses = ['ispId = ?'];
+        const params = [ispId];
+
+        if (startDate) {
+            whereClauses.push('createdAt >= ?');
+            params.push(new Date(`${String(startDate).slice(0, 10)}T00:00:00+05:45`));
+        }
+        if (endDate) {
+            whereClauses.push('createdAt <= ?');
+            params.push(new Date(`${String(endDate).slice(0, 10)}T23:59:59.999+05:45`));
+        }
+        if (txTypeFilter !== 'ALL') {
+            whereClauses.push('transactionType = ?');
+            params.push(txTypeFilter);
+        }
+        if (payModeFilter !== 'ALL') {
+            whereClauses.push('UPPER(paymentMethod) = ?');
+            params.push(payModeFilter);
+        }
+        if (filterUserId) {
+            whereClauses.push('performedById = ?');
+            params.push(filterUserId);
+        }
+
+        const rawTx = await prisma.$queryRawUnsafe(
+            `SELECT * FROM \`wallet_transactions\` WHERE ${whereClauses.join(' AND ')} ORDER BY createdAt DESC, id DESC LIMIT 10000`,
+            ...params
+        );
+
+        const orderIds = [...new Set((Array.isArray(rawTx) ? rawTx : []).map(t => Number(t.orderId)).filter(id => !isNaN(id) && id > 0))];
+        const orders = orderIds.length
+            ? await prisma.customerOrderManagement.findMany({
+                where: { id: { in: orderIds } },
+                select: {
+                    id: true,
+                    invoiceId: true,
+                    totalAmount: true,
+                    paymentId: true,
+                    customer: {
+                        select: {
+                            id: true,
+                            customerUniqueId: true,
+                            lead: { select: { firstName: true, middleName: true, lastName: true } },
+                            connectionUsers: { where: { isDeleted: false }, take: 1, select: { username: true } }
+                        }
+                    }
+                }
+            })
+            : [];
+        const orderById = new Map(orders.map(o => [o.id, o]));
+
+        const orgScopeSet = effectiveOrgId ? collectDescendants(effectiveOrgId) : null;
+        const branchScopeSet = effectiveBranchId ? collectDescendants(effectiveBranchId) : null;
+
+        const round2 = (v) => (v === null || v === undefined ? '' : Math.round(Number(v) * 100) / 100);
+
+        const reportData = (Array.isArray(rawTx) ? rawTx : [])
+            .map((tx) => {
+                if (!canSeeCompany && tx.transactionType === 'COMPANY_DEPOSIT') return null;
+
+                const fromBId = tx.fromBranchId ? Number(tx.fromBranchId) : null;
+                const toBId = tx.toBranchId ? Number(tx.toBranchId) : null;
+
+                if (allowedBranchIds) {
+                    const touchesAllowed = (fromBId && allowedBranchIds.has(fromBId)) || (toBId && allowedBranchIds.has(toBId));
+                    if (!touchesAllowed) return null;
+                }
+                if (orgScopeSet) {
+                    const touchesOrg = (fromBId && orgScopeSet.has(fromBId)) || (toBId && orgScopeSet.has(toBId));
+                    if (!touchesOrg) return null;
+                }
+                if (branchScopeSet) {
+                    const touchesBranch = (fromBId && branchScopeSet.has(fromBId)) || (toBId && branchScopeSet.has(toBId));
+                    if (!touchesBranch) return null;
+                }
+
+                const fromBranch = fromBId ? branchById.get(fromBId) : null;
+                const toBranch = toBId ? branchById.get(toBId) : null;
+                const fromLabel = tx.fromEntityType === 'COMPANY'
+                    ? (canSeeCompany ? 'Company Main Account' : 'Head Office')
+                    : tx.fromEntityType === 'EXTERNAL_GATEWAY'
+                        ? (String(tx.paymentMethod || '').toUpperCase() === 'NEPALPAY_QR'
+                            ? 'NEPALPAY QR'
+                            : (tx.paymentMethod ? `${tx.paymentMethod} Gateway` : 'Payment Gateway'))
+                        : tx.fromEntityType === 'EXTERNAL'
+                            ? 'External Deposit'
+                            : tx.fromEntityType === 'CUSTOMER'
+                                ? 'Customer'
+                                : (fromBranch?.name || (fromBId ? `Branch #${fromBId}` : (tx.paymentMethod || '-')));
+                const toLabel = (tx.toEntityType === 'COMPANY' || tx.toEntityType === 'ISP')
+                    ? 'Company Main Account'
+                    : tx.toEntityType === 'CUSTOMER'
+                        ? 'Customer'
+                        : (toBranch?.name || (toBId ? `Branch #${toBId}` : '-'));
+
+                const order = tx.orderId ? orderById.get(Number(tx.orderId)) : null;
+                const lead = order?.customer?.lead;
+                const custName = [lead?.firstName, lead?.middleName, lead?.lastName].filter(Boolean).join(' ').trim();
+                const custUsername = order?.customer?.connectionUsers?.[0]?.username || order?.customer?.customerUniqueId || '';
+                const customerDisplay = custName ? (custUsername ? `${custName} / ${custUsername}` : custName) : (custUsername || 'N/A');
+
+                const invRef = order?.invoiceId ? String(order.invoiceId) : (tx.orderId ? `#${tx.orderId}` : '');
+                const tType = String(tx.transactionType || '').toUpperCase();
+                let typeDisplay = tType;
+                let creditAmt = 0;
+                let debitAmt = 0;
+                let balBefore = '';
+                let balAfter = '';
+
+                if (tType === 'COMPANY_DEPOSIT') {
+                    typeDisplay = 'Company Deposit';
+                    creditAmt = round2(tx.amount);
+                    balBefore = round2(tx.toBalanceBefore);
+                    balAfter = round2(tx.toBalanceAfter);
+                } else if (tType === 'COMPANY_TO_ORG' || tType === 'ORG_TO_BRANCH') {
+                    typeDisplay = tType === 'COMPANY_TO_ORG' ? 'Balance Load (Company -> Org)' : 'Balance Load (Org -> Branch)';
+                    creditAmt = round2(tx.amount);
+                    // For branch/org view, show receiver balance; if filtering by sender, show sender balance
+                    const viewingSender = branchScopeSet && fromBId && branchScopeSet.has(fromBId) && (!toBId || !branchScopeSet.has(toBId));
+                    if (viewingSender) {
+                        creditAmt = 0;
+                        debitAmt = -round2(tx.amount);
+                        balBefore = tx.fromEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.fromBalanceBefore);
+                        balAfter = tx.fromEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.fromBalanceAfter);
+                    } else {
+                        balBefore = round2(tx.toBalanceBefore);
+                        balAfter = round2(tx.toBalanceAfter);
+                    }
+                } else if (tType === 'RECHARGE_DEDUCTION') {
+                    typeDisplay = invRef ? `Invoice - ${invRef}` : 'Customer Recharge';
+                    debitAmt = -round2(tx.amount);
+                    balBefore = tx.fromEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.fromBalanceBefore);
+                    balAfter = tx.fromEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.fromBalanceAfter);
+                } else if (tType === 'INVOICE_CANCEL_REFUND' || tType.includes('REFUND')) {
+                    typeDisplay = invRef ? `Refund - Invoice ${invRef}` : 'Refund';
+                    creditAmt = round2(tx.amount);
+                    balBefore = tx.toEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.toBalanceBefore);
+                    balAfter = tx.toEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.toBalanceAfter);
+                } else {
+                    creditAmt = round2(tx.amount);
+                    balBefore = round2(tx.toBalanceBefore ?? tx.fromBalanceBefore);
+                    balAfter = round2(tx.toBalanceAfter ?? tx.fromBalanceAfter);
+                }
+
+                const sourceLabel = order?.paymentId
+                    ? `${order.paymentId}`
+                    : (tx.paymentMethod || 'CASH');
+
+                const row = {
+                    dateTime: tx.createdAt ? new Date(tx.createdAt).toLocaleString('en-GB', { timeZone: 'Asia/Kathmandu' }) : '',
+                    transactionType: typeDisplay,
+                    customer: customerDisplay,
+                    walletFlow: `${fromLabel} -> ${toLabel}`,
+                    creditAmount: creditAmt || '',
+                    debitAmount: debitAmt || '',
+                    balanceBefore: balBefore,
+                    balanceAfter: balAfter,
+                    invoiceAmount: order ? round2(order.totalAmount) : '',
+                    paymentSource: sourceLabel,
+                    referenceNumber: tx.referenceNumber || '',
+                    performedBy: tx.performedByName || 'System',
+                    notes: tx.notes || ''
+                };
+
+                if (searchLower) {
+                    const hay = `${row.dateTime} ${row.transactionType} ${row.customer} ${row.walletFlow} ${row.paymentSource} ${row.referenceNumber} ${row.performedBy} ${row.notes}`.toLowerCase();
+                    if (!hay.includes(searchLower)) return null;
+                }
+                return row;
+            })
+            .filter(Boolean);
+
+        const headers = {
+            dateTime: 'Date & Time',
+            transactionType: 'Particulars',
+            customer: 'Customer / Username',
+            walletFlow: 'From -> To Wallet',
+            creditAmount: 'Credit (+)',
+            debitAmount: 'Debit (-)',
+            balanceBefore: 'Balance Before',
+            balanceAfter: 'Balance After',
+            invoiceAmount: 'Invoice Amount',
+            paymentSource: 'Payment / Source',
+            referenceNumber: 'Reference No.',
+            performedBy: 'Performed By',
+            notes: 'Notes'
+        };
+
+        return exportRows(req, res, `Wallet Transactions Ledger Report (Total: ${reportData.length})`, 'wallet_transactions_report', reportData, headers);
+    } catch (err) {
+        return next(err);
+    }
+}
+
 module.exports = {
     getTasksReport,
     getTicketsReport,
@@ -2843,6 +3086,7 @@ module.exports = {
     getUsersPerformanceReport,
     getUserActivityLogsReport,
     getFullSettlementsReport,
+    getWalletTransactionsReport,
     getBranchesReport,
     getOverviewReport,
     getLeadsReport,
@@ -2852,5 +3096,11 @@ module.exports = {
     getSmsLogsReport,
     getExternalPaymentsReport,
     getCollectionsReport,
-    getInvoicesReport
+    getInvoicesReport,
+    exportRows,
+    convertToCSV,
+    sendExcelResponse,
+    sendPDFResponse,
+    getIspInfo,
+    withIspRows
 };

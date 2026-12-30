@@ -1,13 +1,16 @@
 const smsHelper = require('../utils/smsHelper');
 const { RadiusClient } = require('./radiusClient');
 
-async function reconcilePausedRadiusUsers(prisma, ispId) {
+async function reconcilePausedRadiusUsers(prisma, ispId, options = {}) {
+  const recentCutoff = options.skipNotifications ? new Date(Date.now() - 48 * 3600 * 1000) : null;
   const pausedSubscriptions = await prisma.customerSubscription.findMany({
     where: {
       isActive: true,
       isPaused: true,
+      ...(recentCutoff ? { pauseDate: { gte: recentCutoff } } : {}),
       customer: { ispId, isDeleted: false }
     },
+    take: options.skipNotifications ? 25 : 200,
     select: {
       customer: {
         select: {
@@ -66,7 +69,7 @@ async function runCustomerLifecycle(prisma, options = {}) {
   const isps = await prisma.iSP.findMany({ select: { id: true } });
   const now = Date.now();
   for (const isp of isps) {
-    await reconcilePausedRadiusUsers(prisma, isp.id);
+    await reconcilePausedRadiusUsers(prisma, isp.id, options);
     const rows = await prisma.iSPSettings.findMany({ where: { ispId: isp.id, key: { in: ['expiredTerminateDays', 'expiredSoftDeleteDays'] } } });
     const values = Object.fromEntries(rows.map(row => [row.key, Math.max(0, Number(row.value) || 0)]));
     for (const [action, days] of [['terminate', values.expiredTerminateDays], ['delete', values.expiredSoftDeleteDays]]) {

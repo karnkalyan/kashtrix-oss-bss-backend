@@ -292,15 +292,55 @@ function normalizeDeductionRow(row) {
   };
 }
 
+const DEDUCTION_TX_TYPES = ['RECHARGE_DEDUCTION', 'RECHARGE_DEDUCT', 'USAGE', 'CREDIT_DEDUCTION'];
+
+async function resolveOrderWalletTarget(prismaOrTx, { ispId, order }) {
+  const numericIspId = Number(ispId);
+  let effectiveBranchId = order?.customer?.subBranchId || order?.customer?.branchId || null;
+  if (!effectiveBranchId && order?.customerId) {
+    const custRows = await prismaOrTx.$queryRawUnsafe(
+      'SELECT "branchId", "subBranchId" FROM "Customer" WHERE "id" = $1 LIMIT 1',
+      Number(order.customerId)
+    ).catch(() => []);
+    const c = custRows?.[0];
+    if (c) effectiveBranchId = c.subBranchId || c.branchId || null;
+  }
+  if (effectiveBranchId) {
+    const bRows = await prismaOrTx.$queryRawUnsafe(
+      'SELECT "id", "name", "parentId" FROM "branches" WHERE "id" = $1 AND "ispId" = $2 LIMIT 1',
+      Number(effectiveBranchId),
+      numericIspId
+    ).catch(() => []);
+    const b = bRows?.[0];
+    if (b) {
+      return {
+        entityType: b.parentId ? 'BRANCH' : 'ORGANIZATION',
+        branchId: Number(b.id),
+        entityName: b.name || `Branch #${b.id}`
+      };
+    }
+  }
+  const ispRows = await prismaOrTx.$queryRawUnsafe(
+    'SELECT "id", "companyName" FROM "ISP" WHERE "id" = $1 LIMIT 1',
+    numericIspId
+  ).catch(() => []);
+  return {
+    entityType: 'COMPANY',
+    branchId: null,
+    entityName: ispRows?.[0]?.companyName || 'Company Main Account'
+  };
+}
+
 async function findWalletDeductionForOrder(prismaOrTx, { ispId, order }) {
   if (!order?.id) return null;
   const numericIspId = Number(ispId);
   const ordId = Number(order.id);
+  const typePlaceholders = DEDUCTION_TX_TYPES.map((_, idx) => `$${idx + 2}`).join(', ');
 
   const byOrderId = await prismaOrTx.$queryRawUnsafe(
-    'SELECT "id", "amount", "reference", "metadata", "createdAt" FROM "wallet_transactions" WHERE "ispId" = $1 AND "transactionType" = $2 AND "orderId" = $3 ORDER BY "id" DESC LIMIT 1',
+    `SELECT "id", "amount", "reference", "metadata", "createdAt" FROM "wallet_transactions" WHERE "ispId" = $1 AND "transactionType" IN (${typePlaceholders}) AND "orderId" = $${DEDUCTION_TX_TYPES.length + 2} ORDER BY "id" DESC LIMIT 1`,
     numericIspId,
-    'RECHARGE_DEDUCTION',
+    ...DEDUCTION_TX_TYPES,
     ordId
   ).catch(() => []);
   if (Array.isArray(byOrderId) && byOrderId.length > 0) return normalizeDeductionRow(byOrderId[0]);
@@ -311,10 +351,11 @@ async function findWalletDeductionForOrder(prismaOrTx, { ispId, order }) {
     order.invoiceId ? String(order.invoiceId).trim() : null
   ].filter(Boolean);
   if (refCandidates.length > 0) {
-    const placeholders = refCandidates.map((_, idx) => `$${idx + 2}`).join(', ');
+    const placeholders = refCandidates.map((_, idx) => `$${idx + DEDUCTION_TX_TYPES.length + 2}`).join(', ');
     const byRef = await prismaOrTx.$queryRawUnsafe(
-      `SELECT "id", "amount", "reference", "metadata", "createdAt" FROM "wallet_transactions" WHERE "ispId" = $1 AND "transactionType" = 'RECHARGE_DEDUCTION' AND "reference" IN (${placeholders}) ORDER BY "id" DESC LIMIT 1`,
+      `SELECT "id", "amount", "reference", "metadata", "createdAt" FROM "wallet_transactions" WHERE "ispId" = $1 AND "transactionType" IN (${typePlaceholders}) AND "reference" IN (${placeholders}) ORDER BY "id" DESC LIMIT 1`,
       numericIspId,
+      ...DEDUCTION_TX_TYPES,
       ...refCandidates
     ).catch(() => []);
     if (Array.isArray(byRef) && byRef.length > 0) return normalizeDeductionRow(byRef[0]);
@@ -327,6 +368,7 @@ async function refundWalletForCancelledOrder(tx, {
   ispId,
   order,
   deductionAmount = 0,
+  refundableAmount: explicitRefundAmount,
   performedById = null,
   performedByName = 'System',
   reason = null
@@ -346,19 +388,41 @@ async function refundWalletForCancelledOrder(tx, {
   }
 
   const deductionRow = await findWalletDeductionForOrder(tx, { ispId: numericIspId, order });
-  if (!deductionRow || roundMoney(deductionRow.amount) <= 0) {
-    return { refunded: false, originalDeducted: 0, deductionAmount: 0, refundableAmount: 0 };
+  const orderTotal = roundMoney(order.totalAmount || 0);
+  const hasExplicitRefund = explicitRefundAmount !== undefined && explicitRefundAmount !== null && String(explicitRefundAmount).trim() !== '' && !isNaN(Number(explicitRefundAmount));
+
+  let targetEntityType = deductionRow?.fromEntityType || null;
+  let targetBranchId = deductionRow?.fromBranchId ? Number(deductionRow.fromBranchId) : null;
+  let originalDeducted = deductionRow ? roundMoney(deductionRow.amount) : 0;
+
+  if (!deductionRow || originalDeducted <= 0) {
+    const pmUpper = String(order.paymentId || '').toUpperCase();
+    const isOnlineGateway = pmUpper.includes('ESEWA') || pmUpper.includes('KHALTI') || pmUpper.includes('NEPALPAY');
+    if (hasExplicitRefund && Number(explicitRefundAmount) > 0 && orderTotal > 0 && !isOnlineGateway) {
+      const resolvedTarget = await resolveOrderWalletTarget(tx, { ispId: numericIspId, order });
+      targetEntityType = resolvedTarget.entityType;
+      targetBranchId = resolvedTarget.branchId;
+      originalDeducted = orderTotal;
+    } else {
+      return { refunded: false, originalDeducted: 0, deductionAmount: 0, refundableAmount: 0 };
+    }
   }
 
-  const originalDeducted = roundMoney(deductionRow.amount);
-  const usedDeduction = Math.min(originalDeducted, Math.max(0, roundMoney(deductionAmount)));
-  const refundableAmount = Math.max(0, roundMoney(originalDeducted - usedDeduction));
+  let refundableAmount;
+  let usedDeduction;
+  if (hasExplicitRefund) {
+    refundableAmount = Math.min(originalDeducted, Math.max(0, roundMoney(explicitRefundAmount)));
+    usedDeduction = Math.max(0, roundMoney(originalDeducted - refundableAmount));
+  } else {
+    usedDeduction = Math.min(originalDeducted, Math.max(0, roundMoney(deductionAmount)));
+    refundableAmount = Math.max(0, roundMoney(originalDeducted - usedDeduction));
+  }
 
   if (refundableAmount <= 0) {
     return {
       refunded: false,
-      entityType: deductionRow.fromEntityType,
-      branchId: deductionRow.fromBranchId,
+      entityType: targetEntityType,
+      branchId: targetBranchId,
       originalDeducted,
       deductionAmount: usedDeduction,
       refundableAmount: 0
@@ -367,10 +431,10 @@ async function refundWalletForCancelledOrder(tx, {
 
   const refundNotes = `Cancel refund for Order #${ordId}${order.invoiceId ? ` (Inv #${order.invoiceId})` : ''} | Paid/Deducted: NPR ${originalDeducted}, Used Deduction: NPR ${usedDeduction}, Refunded: NPR ${refundableAmount}${reason ? ` | Reason: ${reason}` : ''}`;
 
-  if ((deductionRow.fromEntityType === 'BRANCH' || deductionRow.fromEntityType === 'ORGANIZATION') && deductionRow.fromBranchId) {
+  if ((targetEntityType === 'BRANCH' || targetEntityType === 'ORGANIZATION') && targetBranchId) {
     const branchRows = await tx.$queryRawUnsafe(
       'SELECT "id", "name", "walletBalance" FROM "branches" WHERE "id" = $1 AND "ispId" = $2 FOR UPDATE',
-      Number(deductionRow.fromBranchId),
+      Number(targetBranchId),
       numericIspId
     );
     const branch = branchRows?.[0];
@@ -380,11 +444,11 @@ async function refundWalletForCancelledOrder(tx, {
       await tx.$executeRawUnsafe(
         'UPDATE "branches" SET "walletBalance" = $1 WHERE "id" = $2',
         balAfter,
-        Number(deductionRow.fromBranchId)
+        Number(targetBranchId)
       );
       await recordWalletLedger(tx, {
         ispId: numericIspId,
-        branchId: Number(deductionRow.fromBranchId),
+        branchId: Number(targetBranchId),
         orderId: ordId,
         transactionType: 'INVOICE_CANCEL_REFUND',
         type: 'CREDIT',
@@ -395,8 +459,8 @@ async function refundWalletForCancelledOrder(tx, {
         createdById: performedById,
         metadata: {
           fromEntityType: 'CUSTOMER',
-          toEntityType: deductionRow.fromEntityType,
-          toBranchId: Number(deductionRow.fromBranchId),
+          toEntityType: targetEntityType,
+          toBranchId: Number(targetBranchId),
           paymentMethod: 'REFUND',
           balanceBefore: balBefore,
           balanceAfter: balAfter,
@@ -405,8 +469,8 @@ async function refundWalletForCancelledOrder(tx, {
       });
       return {
         refunded: true,
-        entityType: deductionRow.fromEntityType,
-        branchId: Number(deductionRow.fromBranchId),
+        entityType: targetEntityType,
+        branchId: Number(targetBranchId),
         entityName: branch.name,
         originalDeducted,
         deductionAmount: usedDeduction,
@@ -415,7 +479,7 @@ async function refundWalletForCancelledOrder(tx, {
         balanceAfter: balAfter
       };
     }
-  } else if (deductionRow.fromEntityType === 'COMPANY') {
+  } else if (targetEntityType === 'COMPANY') {
     const ispRows = await tx.$queryRawUnsafe(
       'SELECT "id", "companyName", "walletBalance" FROM "ISP" WHERE "id" = $1 FOR UPDATE',
       numericIspId
@@ -470,6 +534,7 @@ module.exports = {
   roundMoney,
   validateAndDeductWalletForRecharge,
   findWalletDeductionForOrder,
+  resolveOrderWalletTarget,
   refundWalletForCancelledOrder,
   ensureWalletSchemaBeforeTx,
   getBranchCreditPolicy,

@@ -261,13 +261,15 @@ class NepurixClient {
       const isListEndpoint = 
         urlPath.includes('/sales-invoices') ||
         urlPath.includes('/customer') ||
+        urlPath.includes('/item-batch') ||
         urlPath.includes('/item') ||
         urlPath.includes('/payment-mode') ||
         urlPath.includes('/package') ||
         urlPath.includes('/tax') ||
         urlPath.includes('/fintag') ||
         urlPath.includes('/company');
-      const isSingleGet = urlPath.includes('id=') || urlPath.includes('invoiceId=');
+      const isBatchList = urlPath.includes('/item-batch');
+      const isSingleGet = !isBatchList && (/(?:^|[?&])id=/i.test(urlPath) || /(?:^|[?&])invoiceId=/i.test(urlPath));
 
       if (method === 'GET' && res.status === 404 && isListEndpoint && !isSingleGet) {
         console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: 404 (Empty List) - Data: {"Data":[]}`);
@@ -291,10 +293,15 @@ class NepurixClient {
 
       const apiErr = NepurixClient.#pickApiError(res.data, res.status);
       if (res.status >= 200 && res.status < 300 && !apiErr) {
-        const isBulkItemList = method === 'GET' && urlPath === '/api/v1/item';
-        if (isBulkItemList) {
+        const isBulkList =
+          method === 'GET' &&
+          (urlPath === '/api/v1/item' ||
+            urlPath.startsWith('/api/v1/item-batch') ||
+            urlPath === '/api/v1/customer' ||
+            urlPath === '/api/v1/sales-invoices');
+        if (isBulkList) {
           const itemCount = Array.isArray(res.data?.Data) ? res.data.Data.length : (Array.isArray(res.data) ? res.data.length : 0);
-          console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Items: ${itemCount}`);
+          console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Records: ${itemCount}`);
         } else {
           const rawJson = JSON.stringify(res.data);
           const preview = rawJson.length > 2000 ? `${rawJson.slice(0, 2000)}... [truncated ${rawJson.length} chars]` : rawJson;
@@ -310,8 +317,8 @@ class NepurixClient {
             message: `Status: ${res.status}`,
             data: {
               request: { data },
-              response: isBulkItemList
-                ? { cachedSummary: true, count: Array.isArray(res.data?.Data) ? res.data.Data.length : 0 }
+              response: isBulkList
+                ? { cachedSummary: true, count: Array.isArray(res.data?.Data) ? res.data.Data.length : (Array.isArray(res.data) ? res.data.length : 0) }
                 : res.data
             }
           }
@@ -428,20 +435,101 @@ class NepurixClient {
       return this.#normalizeResult(res, []);
     },
     create: async (payload) => {
+      const norm = (v) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      const normPhone = (v) => {
+        const d = String(v || '').replace(/\D/g, '');
+        return d.length >= 7 ? d.slice(-10) : d;
+      };
+      const targetName = norm(payload?.name || payload?.Name);
+      const targetUser = norm(payload?.username || payload?.Username || payload?.UserName || payload?.userName);
+      const targetRef = norm(payload?.referenceId || payload?.ReferenceId);
+      const targetPhone = normPhone(payload?.phone || payload?.Phone || payload?.mobile || payload?.Mobile);
+      const targetId = payload?.accountingCustomerId ? String(payload.accountingCustomerId).trim() : '';
+
+      const findInList = (list) => {
+        if (!Array.isArray(list) || !list.length) return null;
+        if (targetId) {
+          const hit = list.find(c => String(c?.Id ?? c?.id ?? '').trim() === targetId);
+          if (hit) return hit;
+        }
+        if (targetUser || targetRef) {
+          const hit = list.find(c => {
+            const u = norm(c?.Username ?? c?.UserName ?? c?.username ?? c?.ReferenceId ?? c?.referenceId);
+            return u && ((targetUser && u === targetUser) || (targetRef && u === targetRef));
+          });
+          if (hit) return hit;
+        }
+        if (targetPhone) {
+          const hit = list.find(c => normPhone(c?.Phone ?? c?.phone ?? c?.Mobile ?? c?.mobile) === targetPhone);
+          if (hit) return hit;
+        }
+        if (targetName) {
+          const hit = list.find(c => norm(c?.Name ?? c?.name) === targetName);
+          if (hit) return hit;
+        }
+        return null;
+      };
+
+      // 1. Check if customer already exists in Nepurix (match by ID, username, referenceId, phone, or full name)
       try {
         const list = await this.customer.list();
-        const nameToMatch = (payload.name || payload.Name || '').toLowerCase().trim();
-        const existing = Array.isArray(list)
-          ? list.find(c => (c.Name || c.name || '').toLowerCase().trim() === nameToMatch)
-          : null;
-        if (existing) return existing;
+        const existing = findInList(list);
+        if (existing) return { ...existing, _matchedExisting: true };
       } catch (err) {
         console.error('[NEPURIX] Failed to check existing customers:', err.message);
       }
 
-      // Since Nepurix creates customers automatically on invoice creation,
-      // and has no customer POST endpoint, we return a mock success object.
-      return { Name: payload.name || payload.Name || 'Created Customer', Key: 'MOCK_KEY' };
+      // 2. Create customer via Nepurix POST /api/v1/customer-save
+      const resolvedUsername = String(
+        payload?.username || payload?.Username || payload?.UserName || payload?.userName || payload?.referenceId || ''
+      ).trim();
+      const saveBody = {
+        name: String(payload?.name || payload?.Name || '').trim(),
+        username: resolvedUsername,
+        email: String(payload?.email || payload?.Email || '').trim(),
+        panNo: String(payload?.panNo || payload?.PanNo || '').trim(),
+        address: String(payload?.address || payload?.Address || '').trim(),
+      };
+
+      const postRes = await this.#apiRequest('/api/v1/customer-save', 'POST', saveBody);
+      const normalized = this.#normalizeResult(postRes);
+
+      if (normalized && !normalized.Error) {
+        if (typeof normalized === 'number' || (typeof normalized === 'string' && /^\d+$/.test(normalized.trim()))) {
+          return {
+            Id: Number(normalized),
+            Name: saveBody.name,
+            Username: saveBody.username,
+            Email: saveBody.email,
+            PanNo: saveBody.panNo,
+            Address: saveBody.address,
+          };
+        }
+        if (typeof normalized === 'object' && (normalized.Id != null || normalized.id != null)) {
+          return normalized;
+        }
+        // Re-query list to get the newly created Nepurix customer record with Id
+        try {
+          const listAfter = await this.customer.list();
+          const verified = findInList(listAfter);
+          if (verified) return verified;
+        } catch (_) {}
+        return {
+          ...(typeof normalized === 'object' ? normalized : {}),
+          Name: saveBody.name,
+          Username: saveBody.username,
+          Email: saveBody.email,
+          PanNo: saveBody.panNo,
+          Address: saveBody.address,
+          _createdWithoutId: true,
+        };
+      }
+
+      return {
+        Error: normalized?.Error || postRes?.Error || 'Nepurix customer-save failed',
+        Status: postRes?.Status || normalized?.Status || null,
+        Data: postRes?.Data || normalized?.Data || null,
+      };
     },
     get: async (id) => {
       const res = await this.#apiRequest(`/api/v1/customer?id=${id}`, 'GET');
@@ -505,6 +593,16 @@ class NepurixClient {
     delete: async (id) => {
       const res = await this.#apiRequest(`/api/v1/item?id=${id}`, 'DELETE');
       return this.#normalizeResult(res);
+    },
+  };
+
+  itemBatch = {
+    list: async (itemId) => {
+      const q = itemId !== undefined && itemId !== null && String(itemId).trim() !== ''
+        ? `?itemid=${encodeURIComponent(String(itemId).trim())}`
+        : '';
+      const res = await this.#apiRequest(`/api/v1/item-batch${q}`, 'GET');
+      return this.#normalizeResult(res, []);
     },
   };
 

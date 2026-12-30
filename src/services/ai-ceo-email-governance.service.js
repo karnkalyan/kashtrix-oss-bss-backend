@@ -241,7 +241,7 @@ async function resolveOrRequestCredentialAccess({
 
 async function applyGenieAcsMultiVendorConfig(prisma, ispId) {
   const genie = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId, prisma);
-  if (!genie?.client) throw new Error('GenieACS client not configured.');
+  if (!genie?.client) throw new Error('ACS client not configured.');
 
   // 1. Update cwmp.connectionRequestAuth so Nokia (itms/""), Huawei (admin/admin), & device-reported creds all succeed
   await genie.client.put(
@@ -382,7 +382,7 @@ async function verifyEmailPermissionReplies({ prisma, ispId, approvalId = null, 
         toAgent: nocAgent || { name: 'NOC AI Agent', slug: 'noc' },
         target: `#KASHTRIX-AUTH-${targetApproval.id}`,
         summary: isApproved
-          ? `CEO AI verified approval reply from ${fromAddr} (#${targetApproval.id}) -> granted execution clearance to NOC Senior${executionOutcome?.updated ? ' & updated GenieACS multi-vendor auth' : ''}.`
+          ? `CEO AI verified approval reply from ${fromAddr} (#${targetApproval.id}) -> granted execution clearance to NOC Senior${executionOutcome?.updated ? ' & updated ACS multi-vendor auth' : ''}.`
           : `CEO AI verified REJECTION reply from ${fromAddr} (#${targetApproval.id}).`,
         status: isApproved ? 'COMPLETED' : 'FAILED'
       });

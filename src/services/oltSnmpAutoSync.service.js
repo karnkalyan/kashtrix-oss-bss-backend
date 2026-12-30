@@ -104,11 +104,11 @@ async function runOltSnmpAutoSync(prisma) {
       runningIsps.add(ispId);
       lastRunByIsp.set(ispId, nowMs);
 
-      const olts = await prisma.olt.findMany({
+      const olts = await prisma.oLT.findMany({
         where: {
           ispId,
           isDeleted: false,
-          status: 'active'
+          isActive: true
         }
       }).catch(() => []);
 

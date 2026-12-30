@@ -13,8 +13,8 @@ const TRUNCATE_SECRET = 'Kasvian@123Kalyan!@#';
 const activeBackupTasks = new Map();
 
 function isSystemAdmin(req) {
-  const role = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
-  return ['admin', 'isp_admin', 'administrator', 'super_admin', 'global admin', 'global_admin', 'super admin'].includes(role);
+  // Secure Settings is strictly restricted to Platform Super Admin (Software Team) ONLY
+  return Boolean(req.user?.isPlatformSuperAdmin);
 }
 
 function parseMysqlUrl(dbUrl) {
@@ -862,6 +862,232 @@ async function revertChangeHistoryAction(req, res, next) {
   }
 }
 
+const ALLOWED_UI_THEME_TEMPLATES = new Set([
+  'kashtrix-default',
+  'simul-oss-bss',
+  'skote',
+  'oneui',
+  'isomorphic',
+  'materialize',
+  'velzon',
+  'vuexy',
+  'metronic',
+]);
+
+function getThemeSettingKey(ispId, suffix) {
+  return `isp_${Number(ispId) || 0}_${suffix}`;
+}
+
+async function resolvePublicIspId(prisma, req) {
+  const queryIspId = Number(req.query?.ispId || req.ispId || req.user?.ispId || 0);
+  if (queryIspId > 0) return queryIspId;
+
+  const domain = String(req.query?.domain || req.headers?.['x-forwarded-host'] || req.headers?.host || '')
+    .split(':')[0]
+    .trim()
+    .toLowerCase();
+
+  if (domain && domain !== 'localhost' && domain !== '127.0.0.1') {
+    const byDomain = await prisma.iSP.findFirst({
+      where: {
+        OR: [
+          { website: { contains: domain } },
+        ],
+      },
+      select: { id: true },
+    }).catch(() => null);
+    if (byDomain?.id) return byDomain.id;
+  }
+
+  const existingSetting = await prisma.iSPSettings.findFirst({
+    where: {
+      OR: [
+        { key: { endsWith: '_uiThemeTemplate' } },
+        { key: 'uiThemeTemplate' },
+      ],
+    },
+    orderBy: { updatedAt: 'desc' },
+    select: { ispId: true },
+  }).catch(() => null);
+  if (existingSetting?.ispId) return existingSetting.ispId;
+
+  const firstIsp = await prisma.iSP.findFirst({
+    orderBy: { id: 'asc' },
+    select: { id: true },
+  }).catch(() => null);
+  return firstIsp?.id || null;
+}
+
+const DEFAULT_UI_LAYOUT_CONFIG = {
+  layoutMode: 'vertical',
+  contentWidth: 'fluid',
+  fontSize: 'md',
+  fontFamily: 'template',
+  density: 'comfortable',
+  radiusScale: 'template',
+  sidebarTone: 'template',
+  cardStyle: 'template',
+  primaryColor: '',
+  accentColor: '',
+};
+
+const VALID_HEX = /^#[0-9a-f]{6}$/i;
+
+function sanitizeLayoutConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    layoutMode: ['vertical', 'horizontal', 'compact', 'detached'].includes(src.layoutMode) ? src.layoutMode : DEFAULT_UI_LAYOUT_CONFIG.layoutMode,
+    contentWidth: ['fluid', 'boxed', 'compact'].includes(src.contentWidth) ? src.contentWidth : DEFAULT_UI_LAYOUT_CONFIG.contentWidth,
+    fontSize: ['sm', 'md', 'lg'].includes(src.fontSize) ? src.fontSize : DEFAULT_UI_LAYOUT_CONFIG.fontSize,
+    fontFamily: typeof src.fontFamily === 'string' && src.fontFamily.trim().length <= 80 ? src.fontFamily.trim() || 'template' : 'template',
+    density: ['compact', 'comfortable', 'spacious'].includes(src.density) ? src.density : DEFAULT_UI_LAYOUT_CONFIG.density,
+    radiusScale: ['template', 'sharp', 'classic', 'rounded', 'pill'].includes(src.radiusScale) ? src.radiusScale : DEFAULT_UI_LAYOUT_CONFIG.radiusScale,
+    sidebarTone: ['template', 'light', 'dark', 'brand'].includes(src.sidebarTone) ? src.sidebarTone : DEFAULT_UI_LAYOUT_CONFIG.sidebarTone,
+    cardStyle: ['template', 'bordered', 'elevated', 'flat', 'glass'].includes(src.cardStyle) ? src.cardStyle : DEFAULT_UI_LAYOUT_CONFIG.cardStyle,
+    primaryColor: VALID_HEX.test(String(src.primaryColor || '').trim()) ? String(src.primaryColor).trim() : '',
+    accentColor: VALID_HEX.test(String(src.accentColor || '').trim()) ? String(src.accentColor).trim() : '',
+  };
+}
+
+async function readThemeSettingsForIsp(prisma, ispId) {
+  let templateId = 'kashtrix-default';
+  let layoutConfig = { ...DEFAULT_UI_LAYOUT_CONFIG };
+  let updatedAt = null;
+  if (!ispId) return { templateId, layoutConfig, updatedAt };
+
+  const scopedTplKey = getThemeSettingKey(ispId, 'uiThemeTemplate');
+  const scopedCfgKey = getThemeSettingKey(ispId, 'uiThemeConfig');
+
+  const rows = await prisma.iSPSettings.findMany({
+    where: {
+      ispId: Number(ispId),
+      key: { in: [scopedTplKey, scopedCfgKey, 'uiThemeTemplate', 'uiThemeConfig'] },
+    },
+    select: { key: true, value: true, updatedAt: true },
+  }).catch(() => []);
+
+  const byKey = new Map(rows.map((r) => [r.key, r]));
+  const tplRow = byKey.get(scopedTplKey) || byKey.get('uiThemeTemplate');
+  const cfgRow = byKey.get(scopedCfgKey) || byKey.get('uiThemeConfig');
+
+  if (tplRow) {
+    const val = String(tplRow.value || '').trim().toLowerCase();
+    if (ALLOWED_UI_THEME_TEMPLATES.has(val)) templateId = val;
+    if (tplRow.updatedAt) updatedAt = tplRow.updatedAt;
+  }
+  if (cfgRow && cfgRow.value) {
+    try {
+      layoutConfig = sanitizeLayoutConfig(JSON.parse(cfgRow.value));
+      if (!updatedAt && cfgRow.updatedAt) updatedAt = cfgRow.updatedAt;
+    } catch {
+      // ignore malformed json
+    }
+  }
+  return { templateId, layoutConfig, updatedAt };
+}
+
+async function getPublicThemeTemplate(req, res, next) {
+  try {
+    const ispId = await resolvePublicIspId(req.prisma, req);
+    const { templateId, layoutConfig } = await readThemeSettingsForIsp(req.prisma, ispId);
+    return res.json({
+      success: true,
+      templateId,
+      layoutConfig,
+      ispId: ispId || null,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function getThemeTemplate(req, res, next) {
+  try {
+    if (!isSystemAdmin(req)) {
+      return res.status(403).json({ error: 'Only Super Admin can access Secure Settings theme configuration.' });
+    }
+    const ispId = Number(req.ispId || req.user?.ispId || 0);
+    const { templateId, layoutConfig, updatedAt } = await readThemeSettingsForIsp(req.prisma, ispId);
+    return res.json({
+      success: true,
+      templateId,
+      layoutConfig,
+      updatedAt,
+      availableTemplates: Array.from(ALLOWED_UI_THEME_TEMPLATES),
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function saveThemeTemplate(req, res, next) {
+  try {
+    if (!isSystemAdmin(req)) {
+      return res.status(403).json({ error: 'Only system administrators can change the default theme template.' });
+    }
+    const ispId = Number(req.ispId || req.user?.ispId || 0);
+    if (!ispId) {
+      return res.status(400).json({ error: 'Missing ISP context' });
+    }
+    const requested = String(req.body?.templateId || '').trim().toLowerCase();
+    if (!ALLOWED_UI_THEME_TEMPLATES.has(requested)) {
+      return res.status(400).json({
+        error: `Invalid theme template "${requested}". Allowed: ${Array.from(ALLOWED_UI_THEME_TEMPLATES).join(', ')}`,
+      });
+    }
+
+    const sanitizedConfig = sanitizeLayoutConfig(req.body?.layoutConfig);
+    const now = new Date();
+    const tplKey = getThemeSettingKey(ispId, 'uiThemeTemplate');
+    const cfgKey = getThemeSettingKey(ispId, 'uiThemeConfig');
+
+    const [savedTpl] = await Promise.all([
+      req.prisma.iSPSettings.upsert({
+        where: { key: tplKey },
+        update: {
+          ispId,
+          value: requested,
+          description: 'Default UI theme template',
+          updatedAt: now,
+        },
+        create: {
+          ispId,
+          key: tplKey,
+          value: requested,
+          description: 'Default UI theme template',
+          updatedAt: now,
+        },
+      }),
+      req.prisma.iSPSettings.upsert({
+        where: { key: cfgKey },
+        update: {
+          ispId,
+          value: JSON.stringify(sanitizedConfig),
+          description: 'Default UI layout & appearance configuration',
+          updatedAt: now,
+        },
+        create: {
+          ispId,
+          key: cfgKey,
+          value: JSON.stringify(sanitizedConfig),
+          description: 'Default UI layout & appearance configuration',
+          updatedAt: now,
+        },
+      }),
+    ]);
+
+    return res.json({
+      success: true,
+      message: 'Default UI theme template and layout saved successfully.',
+      templateId: requested,
+      layoutConfig: sanitizedConfig,
+      updatedAt: savedTpl.updatedAt,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   truncateDatabase,
   downloadBackup,
@@ -877,5 +1103,8 @@ module.exports = {
   revalidateAccountingCustomers,
   getChangeHistory,
   redoChangeHistoryAction,
-  revertChangeHistoryAction
+  revertChangeHistoryAction,
+  getPublicThemeTemplate,
+  getThemeTemplate,
+  saveThemeTemplate
 };

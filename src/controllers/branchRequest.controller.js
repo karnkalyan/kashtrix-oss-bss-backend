@@ -2,6 +2,7 @@ const { computeExpiryFromBase } = require('../utils/dateHelper');
 const { createSystemNotification } = require('../utils/notificationHelper');
 
 function isAdminOrGlobalReviewer(user) {
+    if (user?.isPlatformSuperAdmin) return true;
     const roleStr = typeof user?.role === 'string' ? user.role : (user?.role?.name || '');
     const roleName = String(roleStr || '').trim().toLowerCase();
     if (!roleName) return false;

@@ -45,15 +45,17 @@ function computeEffectivePermissions(rolePermissions = [], userPermissions = [])
 function serializeAuthUser(user) {
   if (!user) return user;
   const { passwordHash, userPermissions, ...rest } = user;
-  const resolved = computeEffectivePermissions(rest.role?.permissions || [], userPermissions || []);
+  const isPlatformSuperAdmin = Boolean(rest.isPlatformSuperAdmin);
+  const resolved = computeEffectivePermissions(rest.role?.permissions || [], isPlatformSuperAdmin ? [] : (userPermissions || []));
   return {
     ...rest,
+    isPlatformSuperAdmin,
     role: rest.role ? { ...rest.role, permissions: resolved.effectivePermissions } : rest.role,
     effectivePermissions: resolved.effectivePermissions,
-    deniedPermissionNames: resolved.deniedPermissionNames,
+    deniedPermissionNames: isPlatformSuperAdmin ? [] : resolved.deniedPermissionNames,
     userPermissionOverrides: {
       grantedPermissionIds: resolved.grantedPermissionIds,
-      deniedPermissionIds: resolved.deniedPermissionIds,
+      deniedPermissionIds: isPlatformSuperAdmin ? [] : resolved.deniedPermissionIds,
     },
   };
 }

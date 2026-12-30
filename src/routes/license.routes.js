@@ -6,6 +6,7 @@ const { secureLicense, ensureLicenseStarted } = require('../services/license.ser
 const ACCESS_SECRET = process.env.ACCESS_SECRET;
 
 function isSystemAdmin(req) {
+  if (req.user?.isPlatformSuperAdmin) return true;
   const role = String(req.user?.role || '').toLowerCase();
   return role === 'administrator' || role === 'admin';
 }

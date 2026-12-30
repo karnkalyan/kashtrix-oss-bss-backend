@@ -31,6 +31,7 @@ class HuaweiOLTDriver {
             username: this.device.sshUsername,
             password: this.device.sshPassword,
             enablePassword: this.device.sshEnablePassword,
+            vendor: this.device.vendor || 'Huawei',
             promptRegex: /([>#])\s?$/
         });
 

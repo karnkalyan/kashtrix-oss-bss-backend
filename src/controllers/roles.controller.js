@@ -10,6 +10,7 @@ async function getRoles(req, res, next) {
         users: {
           where: {
             isDeleted: false,
+            isPlatformSuperAdmin: false,
           },
           select: {
             id: true,
@@ -253,7 +254,14 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'nav_inventory_add', menuName: 'sidebar_access_networks', legacy: ['inventory_manage'], apiDeps: ['inventory_manage'] },
   { name: 'nav_inventory_bulk', menuName: 'sidebar_access_networks', legacy: ['bulk_inventory_read'], apiDeps: ['bulk_inventory_read'] },
   { name: 'nav_inventory_import', menuName: 'sidebar_access_networks', legacy: ['inventory_manage'], apiDeps: ['inventory_manage'] },
+  { name: 'nav_inventory_requisition', menuName: 'sidebar_access_networks', legacy: ['nav_finance_requests', 'inventory_read', 'billing_read'], apiDeps: ['inventory_read', 'billing_read'] },
+  { name: 'nav_inventory_stock_out', menuName: 'sidebar_access_networks', legacy: ['inventory_manage'], apiDeps: ['inventory_read', 'inventory_manage'] },
+  { name: 'nav_inventory_stock_receive', menuName: 'sidebar_access_networks', legacy: ['inventory_read', 'inventory_manage'], apiDeps: ['inventory_read'] },
   { name: 'nav_inventory_lifecycle', menuName: 'sidebar_access_networks', legacy: ['inventory_read'], apiDeps: ['inventory_read'] },
+  { name: 'nav_inventory_usage', menuName: 'sidebar_access_networks', legacy: ['inventory_read', 'inventory_manage'], apiDeps: ['inventory_usage_read'] },
+  { name: 'inventory_usage_read', menuName: 'inventory', legacy: ['inventory_read'] },
+  { name: 'inventory_usage_create', menuName: 'inventory', legacy: ['inventory_read', 'inventory_manage'] },
+  { name: 'inventory_usage_approve', menuName: 'inventory', legacy: ['inventory_manage'] },
   { name: 'nav_inventory_vendors', menuName: 'sidebar_access_networks', legacy: ['inventory_read', 'settings_read'] },
   { name: 'inventory_assigned', menuName: 'sidebar_access_networks', legacy: [] },
   { name: 'nav_drums_list', menuName: 'sidebar_access_networks', legacy: ['drums_read'], apiDeps: ['drums_read'] },
@@ -290,6 +298,10 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'tasks_manage', menuName: 'sidebar_operations', legacy: ['tasks_read', 'tasks_read_self'] },
   { name: 'tickets_manage', menuName: 'sidebar_support', legacy: ['tickets_read', 'tickets_read_self'] },
   { name: 'nav_tickets_create', menuName: 'sidebar_support', legacy: ['tickets_create'], apiDeps: ['tickets_create'] },
+  { name: 'nav_support_software_forum', menuName: 'sidebar_support', legacy: [], apiDeps: ['support_software_forum_create', 'support_software_forum_reply'] },
+  { name: 'support_software_forum_create', menuName: 'special_tickets', legacy: [] },
+  { name: 'support_software_forum_reply', menuName: 'special_tickets', legacy: [] },
+  { name: 'support_software_forum_status', menuName: 'special_tickets', legacy: [] },
 
   // System & Communications
   { name: 'nav_settings_system', menuName: 'sidebar_system', legacy: ['settings_read'] },
@@ -393,6 +405,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'finance_discount_up_to_90', menuName: 'special_finance', legacy: [] },
   { name: 'finance_discount_100_no_invoice', menuName: 'special_finance', legacy: [] },
   { name: 'finance_first_invoice_full_settlement', menuName: 'special_finance', legacy: [] },
+  { name: 'finance_edit_paid_invoice_items', menuName: 'special_finance', legacy: [] },
   { name: 'finance_disable_remove_invoice_rows', menuName: 'special_finance', legacy: [] },
   { name: 'finance_adjust_amount', menuName: 'special_finance', legacy: ['billing_update'] },
   { name: 'finance_approve_for_gateway', menuName: 'special_finance', legacy: ['billing_update'] },
@@ -405,6 +418,8 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'finance_request_approvals', menuName: 'special_finance', legacy: ['billing_update'] },
 
   // Special Permissions - Tickets, ACS, Inventory, Network, Workforce & Customer Tabs
+  { name: 'inventory_return_to_stock', menuName: 'special_inventory', legacy: [] },
+  { name: 'customer_skip_dropwire', menuName: 'special_inventory', legacy: [] },
   { name: 'ticket_read_write', menuName: 'special_tickets', legacy: ['tickets_manage'] },
   { name: 'ticket_delete', menuName: 'special_tickets', legacy: ['tickets_delete'] },
   { name: 'ticket_reassign', menuName: 'special_tickets', legacy: ['tickets_manage'] },
@@ -475,12 +490,19 @@ async function ensureUiPermissions(prisma) {
       roleLower === 'isp admin' ||
       roleLower === 'global admin' ||
       roleLower === 'global_admin';
-    const isFieldStaff = role.name.toLowerCase().includes('field staff');
+    const isFieldStaff = roleLower.includes('field staff') || roleLower.includes('field_staff');
+    const isGlobalSupport = roleLower === 'global support' || roleLower === 'global_support';
+    const isBranchAdmin = roleLower === 'branch admin' || roleLower === 'branch_admin';
+    const isAccountOrInventory = roleLower.includes('account') || roleLower.includes('finance') || roleLower.includes('inventory');
+    const usageRecordPerms = new Set(['nav_inventory_usage', 'inventory_usage_read', 'inventory_usage_create', 'inventory_usage_approve']);
+    const stockFlowPerms = new Set(['nav_inventory_requisition', 'nav_inventory_stock_out', 'nav_inventory_stock_receive']);
     const permissionIds = missing
       .filter(definition =>
         isAdministrator ||
         definition.legacy.some(name => legacyNames.has(name)) ||
-        (isFieldStaff && definition.name === 'inventory_assigned')
+        (isFieldStaff && (definition.name === 'inventory_assigned' || definition.name === 'nav_inventory_usage' || definition.name === 'inventory_usage_read' || definition.name === 'inventory_usage_create')) ||
+        ((isGlobalSupport || isBranchAdmin) && (usageRecordPerms.has(definition.name) || stockFlowPerms.has(definition.name))) ||
+        (isAccountOrInventory && stockFlowPerms.has(definition.name))
       )
       .map(definition => createdByName.get(definition.name))
       .filter(Boolean);

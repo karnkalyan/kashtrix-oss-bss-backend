@@ -350,7 +350,7 @@ class LegacySafeFallbackProvider extends AiProvider {
           `SSID index: ${v.ssidIndex || 1}`,
           v.oldSsidName ? `Old name mentioned: ${v.oldSsidName}` : null,
           `New name: ${v.ssidName}`,
-          'The change was sent to GenieACS. The router may need a short moment to apply it.'
+          'The change was sent to ACS. The router may need a short moment to apply it.'
         ].filter(Boolean).join('\n');
       }
     } else if (r.operation?.operation === 'getTr069DeviceDetail') {

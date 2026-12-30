@@ -521,7 +521,7 @@ async function sendMessage(req, res, next) {
     if (confirming) { confirmedTask = await createConfirmedTask(req, pendingAction); operation = { operation: 'createAiAgentTask', performed: ['createAutomationTask'], data: { task: { ...confirmedTask.task, input: publicTaskInput(confirmedTask.task.input) }, approval: confirmedTask.approval } }; }
     try {
       if (confirming || declining) { } else {
-        operation = await getExecuteOperation()({ prisma: req.prisma, ispId: req.ispId, user: req.user, message: content, contextMessage: operationContextText });
+        operation = await getExecuteOperation()({ prisma: req.prisma, ispId: req.ispId, user: req.user, message: content, contextMessage: operationContextText, conversationId: conversation.id, agentId: req.body.agentId || null });
       }
     } catch (error) {
       console.error('[AI operation failed]', error);
@@ -687,7 +687,7 @@ async function sendMessageContextual(req, res, next) {
         } catch (error) {
           console.error('[AI tool orchestration failed]', { code: error.code, message: error.message, conversationId });
           if (!['USER_PERMISSION_DENIED', 'TENANT_DENIED'].includes(error.code)) {
-            try { operation = await getExecuteOperation()({ prisma: req.prisma, ispId: req.ispId, user: req.user, message: resolution.resolvedMessage, contextMessage }); } catch (fallbackErr) { console.error('[AI fallback after orchestration error failed]', fallbackErr); }
+            try { operation = await getExecuteOperation()({ prisma: req.prisma, ispId: req.ispId, user: req.user, message: resolution.resolvedMessage, contextMessage, conversationId, agentId: agent?.id || null }); } catch (fallbackErr) { console.error('[AI fallback after orchestration error failed]', fallbackErr); }
           }
         }
         // If Gemini did not execute the role tool (e.g. hesitated or wrote text instead of calling addManagedDevice), execute the real role workflow (with NOC -> CEO AI Agent Boss Approval!) and clear stale pre-tool text so Gemini reports the REAL result.
@@ -708,7 +708,7 @@ async function sendMessageContextual(req, res, next) {
             orchestration = { selectedTool: taskDetails.taskType, authorizedTools: [], providerResult: { content: `[Task #${createdTask.id} — ${agent.name} (${execResult.role})]\n\n${execResult.summary}`, provider: 'role-executor', model: agent.slug, usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCost: 0 } } };
           }
         }
-        if (!operation && !orchestration?.providerResult?.content) { try { operation = await getExecuteOperation()({ prisma: req.prisma, ispId: req.ispId, user: req.user, message: resolution.resolvedMessage, contextMessage }); } catch (error) { console.error('[AI operation fallback failed]', error); operation = { operation: 'operationError', approvalRequired: false, error: 'The verified backend operation failed. Please review the operation log.', errorCode: error.code || 'OPERATION_ERROR' }; } }
+        if (!operation && !orchestration?.providerResult?.content) { try { operation = await getExecuteOperation()({ prisma: req.prisma, ispId: req.ispId, user: req.user, message: resolution.resolvedMessage, contextMessage, conversationId, agentId: agent?.id || null }); } catch (error) { console.error('[AI operation fallback failed]', error); operation = { operation: 'operationError', approvalRequired: false, error: 'The verified backend operation failed. Please review the operation log.', errorCode: error.code || 'OPERATION_ERROR' }; } }
       }
     }
     let nasDraft = null;

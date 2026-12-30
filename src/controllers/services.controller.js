@@ -1,5 +1,6 @@
 const { ServiceFactory } = require('../lib/clients/ServiceFactory');
 const { SERVICE_CODES, SERVICE_CATEGORIES, DEFAULT_CREDENTIALS } = require('../lib/serviceConstants');
+const { normalizeLanConfiguration, buildLanParameterValues } = require('../services/tr069-lan-adapter.service');
 const QRCode = require('qrcode');
 const {
   getCachedGenieACSResponse,
@@ -202,7 +203,7 @@ class ServiceController {
     }));
   }
 
-  sendGenieACSError(res, error, fallbackError = 'GenieACS request failed') {
+  sendGenieACSError(res, error, fallbackError = 'ACS request failed') {
     const message = error?.message || fallbackError;
     const notFoundMatch = message.match(/Device with serial\s+(.+?)\s+not found/i);
 
@@ -210,7 +211,7 @@ class ServiceController {
       return res.status(404).json({
         success: false,
         error: 'Device not found',
-        message: `Device with serial ${notFoundMatch[1]} not found in GenieACS`
+        message: `Device with serial ${notFoundMatch[1]} not found in ACS`
       });
     }
 
@@ -406,7 +407,7 @@ class ServiceController {
       });
 
       // If service is an SMS service and is marked as default, unmark other SMS services
-      const smsCodes = [SERVICE_CODES.AAKASHSMS, SERVICE_CODES.SPARROWSMS, SERVICE_CODES.KASHTRIX_SMS_GATEWAY];
+      const smsCodes = [SERVICE_CODES.AAKASHSMS, SERVICE_CODES.SPARROWSMS, SERVICE_CODES.KASHTRIX_SMS_GATEWAY, SERVICE_CODES.TWILIO];
       if (smsCodes.includes(serviceCode) && config && config.isDefault === true) {
         const otherCodes = smsCodes.filter(c => c !== serviceCode);
         const otherServices = await this.prisma.service.findMany({
@@ -709,13 +710,24 @@ class ServiceController {
       }
 
       const statuses = await ServiceFactory.getAllServiceStatuses(ispId);
+      let serviceLabels = {};
+      try {
+        const { getStoredCustomization } = require('./platformCustomization.controller');
+        const cfg = await getStoredCustomization(this.prisma, ispId);
+        serviceLabels = cfg?.serviceLabels || {};
+      } catch (_) {}
+      const customizedStatuses = statuses.map((s) => {
+        const codeKey = String(s?.code || '').trim();
+        const customLabel = serviceLabels[codeKey] || serviceLabels[codeKey.toUpperCase()] || serviceLabels[codeKey.toLowerCase()];
+        return customLabel ? { ...s, name: customLabel, originalName: s.name } : s;
+      });
       return res.json({
         success: true,
-        data: statuses,
+        data: customizedStatuses,
         meta: {
-          total: statuses.length,
-          enabled: statuses.filter(s => s.enabled).length,
-          configured: statuses.filter(s => s.configured).length
+          total: customizedStatuses.length,
+          enabled: customizedStatuses.filter(s => s.enabled).length,
+          configured: customizedStatuses.filter(s => s.configured).length
         }
       });
     } catch (error) {
@@ -2775,7 +2787,7 @@ class ServiceController {
           success: false,
           total: 0,
           devices: [],
-          message: "GenieACS service is not configured for this ISP."
+          message: "ACS service is not configured for this ISP."
         });
       }
 
@@ -2792,7 +2804,7 @@ class ServiceController {
           success: false,
           total: 0,
           devices: [],
-          message: "GenieACS base URL is not configured for this ISP."
+          message: "ACS base URL is not configured for this ISP."
         });
       }
 
@@ -3096,23 +3108,19 @@ class ServiceController {
     try {
       const ispId = req.ispId;
       const { serialNumber } = req.params;
+      const forceRefresh = String(req.query?.refresh || '').toLowerCase() === 'true';
 
-      const cached = getCachedGenieACSResponse(ispId, serialNumber, 'deviceinfo');
-      if (cached) {
-        res.set('X-GenieACS-Cache', 'HIT');
-        return res.json(cached);
+      if (!forceRefresh) {
+        const cached = getCachedGenieACSResponse(ispId, serialNumber, 'deviceinfo');
+        if (cached) {
+          res.set('X-GenieACS-Cache', 'HIT');
+          return res.json(cached);
+        }
+      } else {
+        invalidateGenieACSResponseCache(ispId, serialNumber);
       }
 
       const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId);
-
-
-      // ----- 2. Trigger DeviceInfo refresh (asynchronous) -----
-      // try {
-      //   await client.refreshObject(serialNumber, 'InternetGatewayDevice.DeviceInfo');
-      //   console.log(`[${serialNumber}] DeviceInfo refresh task queued`);
-      // } catch (err) {
-      //   console.warn(`[${serialNumber}] DeviceInfo refresh failed:`, err.message);
-      // }
 
       // ----- 3. Fetch device with comprehensive projection -----
       const projection = `
@@ -3120,11 +3128,14 @@ class ServiceController {
       _deviceId,
       _lastInform,
       InternetGatewayDevice.DeviceInfo,
+      InternetGatewayDevice.ManagementServer,
       InternetGatewayDevice.WANDevice,
       InternetGatewayDevice.LANDevice,
       InternetGatewayDevice.WLANConfiguration,
       InternetGatewayDevice.X_CMS_PrivateNode.wan_confignew,
       Device.DeviceInfo,
+      Device.ManagementServer,
+      Device.Optical,
       Device.WiFi,
       Device.Hosts,
       VirtualParameters
@@ -3138,39 +3149,126 @@ class ServiceController {
         });
       }
 
-      // ----- 4. Online status calculation -----
-      const ONLINE_THRESHOLD = 5 * 60 * 1000;
+      // ----- 4. Online status calculation (15 min window consistent with TR-069 registry) -----
+      const ONLINE_THRESHOLD = 15 * 60 * 1000;
       const now = new Date();
       const lastInform = device._lastInform ? new Date(device._lastInform) : null;
-      const isOnline = lastInform && (now - lastInform) < ONLINE_THRESHOLD;
+      const isOnline = Boolean(lastInform && (now - lastInform) < ONLINE_THRESHOLD);
 
-      // ----- 5. Format uptime -----
-
-      // ----- 6. Extract all DeviceInfo parameters -----
-      const deviceInfoObj = device?.InternetGatewayDevice?.DeviceInfo;
+      // ----- 6. Extract all DeviceInfo parameters (TR-098 + TR-181 + _deviceId fallback) -----
+      const deviceInfoObj = device?.InternetGatewayDevice?.DeviceInfo || device?.Device?.DeviceInfo;
+      const mgmtServer = device?.InternetGatewayDevice?.ManagementServer || device?.Device?.ManagementServer;
       const deviceInfoParams = this.extractAllParameters(deviceInfoObj, 'InternetGatewayDevice.DeviceInfo');
-
-
-      // console.log("Device Details", device);
-
-      // console.log("DeviceInfoObj", deviceInfoObj);
       const virtualParams = device?.VirtualParameters || {};
+      const wanConnections = this.getAllWanConnections(device);
 
+      const firstValid = (...vals) => {
+        for (const v of vals) {
+          if (v === undefined || v === null) continue;
+          const s = String(v).trim();
+          if (s && s.toLowerCase() !== 'n/a' && s.toLowerCase() !== 'unknown' && s.toLowerCase() !== 'null' && s !== '0.0.0.0') {
+            return s;
+          }
+        }
+        return null;
+      };
+
+      const connectionRequestURL = firstValid(
+        this.extractParameterValue(mgmtServer, 'ConnectionRequestURL')
+      );
+      let mgmtHostIp = null;
+      if (connectionRequestURL) {
+        try {
+          mgmtHostIp = new URL(connectionRequestURL).hostname || null;
+        } catch {}
+      }
+
+      const activeWanConn =
+        wanConnections.find((w) => /connected|up/i.test(String(w.connectionStatus || '')) && firstValid(w.externalIPAddress, w.ipAddress)) ||
+        wanConnections.find((w) => firstValid(w.externalIPAddress, w.ipAddress));
+      const resolvedIpAddress = firstValid(
+        activeWanConn?.externalIPAddress,
+        activeWanConn?.ipAddress,
+        mgmtHostIp
+      ) || 'N/A';
+
+      const resolvedMacAddress = firstValid(
+        activeWanConn?.macAddress,
+        this.extractParameterValue(device, 'InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1.MACAddress'),
+        this.extractParameterValue(device, 'InternetGatewayDevice.WANDevice.1.WANEthernetInterfaceConfig.MACAddress'),
+        this.extractParameterValue(deviceInfoObj, 'MACAddress')
+      ) || 'N/A';
+
+      // Extract optical RX power across VirtualParameters and vendor GPON/EPON trees
+      const rawRxCandidates = [
+        virtualParams?.RxPower?._value,
+        this.extractParameterValue(device, 'InternetGatewayDevice.WANDevice.1.X_ALU-COM_GponInterfaceConfig.RXPower'),
+        this.extractParameterValue(device, 'InternetGatewayDevice.WANDevice.1.X_GponInterafceConfig.RXPower'),
+        this.extractParameterValue(device, 'InternetGatewayDevice.WANDevice.1.X_FH_GponInterfaceConfig.RXPower'),
+        this.extractParameterValue(device, 'InternetGatewayDevice.WANDevice.1.X_CT-COM_EponInterfaceConfig.RXPower'),
+        this.extractParameterValue(device, 'InternetGatewayDevice.WANDevice.1.X_CMCC_EponInterfaceConfig.RXPower'),
+        this.extractParameterValue(device, 'Device.Optical.Interface.1.OpticalSignalLevel'),
+        this.extractParameterValue(deviceInfoObj, 'XponInterface.RXPower')
+      ];
+      let resolvedRxPower = 'N/A';
+      for (const cand of rawRxCandidates) {
+        if (cand === undefined || cand === null) continue;
+        const s = String(cand).trim();
+        if (!s || s === 'N/A') continue;
+        if (/dbm/i.test(s)) {
+          resolvedRxPower = s;
+          break;
+        }
+        const n = parseFloat(s);
+        if (Number.isFinite(n)) {
+          // Some Nokia/Alcatel/Huawei CPEs report dBm * 1000 or dBm * 100
+          let dbm = n;
+          if (n <= -1000) dbm = n / 1000;
+          else if (n <= -100) dbm = n / 100;
+          else if (n > 100 && n < 100000) dbm = 10 * Math.log10(n / 10000);
+          if (dbm >= -45 && dbm <= 5) {
+            resolvedRxPower = `${dbm.toFixed(2)} dBm`;
+            break;
+          }
+        }
+      }
+
+      const rawTempCandidates = [
+        virtualParams?.Temperature?._value,
+        this.extractParameterValue(deviceInfoObj, 'TemperatureStatus.TemperatureSensor.1.Value'),
+        this.extractParameterValue(device, 'InternetGatewayDevice.WANDevice.1.X_ALU-COM_GponInterfaceConfig.TransceiverTemperature'),
+        this.extractParameterValue(device, 'InternetGatewayDevice.WANDevice.1.X_GponInterafceConfig.TransceiverTemperature')
+      ];
+      let resolvedCpuTemp = 'N/A';
+      for (const tc of rawTempCandidates) {
+        if (tc === undefined || tc === null) continue;
+        const n = parseFloat(String(tc));
+        if (Number.isFinite(n) && n > -40 && n < 150) {
+          resolvedCpuTemp = String(n);
+          break;
+        }
+      }
 
       // ----- 7. Build the enhanced deviceInfo object -----
       const deviceInfo = {
-        // DeviceObject: deviceInfoObj,
-        // DeviceInfo: device,
         // Basic info
-        modelName: this.extractParameterValue(deviceInfoObj, 'ModelName'),
+        modelName: firstValid(this.extractParameterValue(deviceInfoObj, 'ModelName'), this.extractParameterValue(device, '_deviceId._ProductClass')) || 'N/A',
         description: this.extractParameterValue(deviceInfoObj, 'Description'),
         hardwareVersion: this.extractParameterValue(deviceInfoObj, 'HardwareVersion'),
         softwareVersion: this.extractParameterValue(deviceInfoObj, 'SoftwareVersion'),
         firmwareVersion: this.extractParameterValue(deviceInfoObj, 'FirmwareVersion'),
-        serialNumber: this.extractParameterValue(deviceInfoObj, 'SerialNumber'),
-        productClass: this.extractParameterValue(deviceInfoObj, 'ProductClass'),
-        manufacturer: this.extractParameterValue(deviceInfoObj, 'Manufacturer'),
-        manufacturerOUI: this.extractParameterValue(deviceInfoObj, 'ManufacturerOUI'),
+        serialNumber: firstValid(this.extractParameterValue(deviceInfoObj, 'SerialNumber'), this.extractParameterValue(device, '_deviceId._SerialNumber'), serialNumber) || serialNumber,
+        productClass: firstValid(this.extractParameterValue(deviceInfoObj, 'ProductClass'), this.extractParameterValue(device, '_deviceId._ProductClass')) || 'N/A',
+        manufacturer: firstValid(this.extractParameterValue(deviceInfoObj, 'Manufacturer'), this.extractParameterValue(device, '_deviceId._Manufacturer')) || 'N/A',
+        manufacturerOUI: firstValid(this.extractParameterValue(deviceInfoObj, 'ManufacturerOUI'), this.extractParameterValue(device, '_deviceId._OUI')) || 'N/A',
+
+        // Network & Management (previously missing!)
+        ipAddress: resolvedIpAddress,
+        managementIpAddress: mgmtHostIp || resolvedIpAddress,
+        macAddress: resolvedMacAddress,
+        connectionRequestURL: connectionRequestURL || 'N/A',
+        connectionRequestUsername: firstValid(this.extractParameterValue(mgmtServer, 'ConnectionRequestUsername')) || 'N/A',
+        acsUrl: firstValid(this.extractParameterValue(mgmtServer, 'URL')) || 'N/A',
 
         // Access & provisioning
         accessType: this.extractParameterValue(deviceInfoObj, 'AccessType'),
@@ -3180,25 +3278,18 @@ class ServiceController {
         uptimeSeconds: this.extractParameterValue(deviceInfoObj, 'UpTime'),
         uptime: this.formatUptime(this.extractParameterValue(deviceInfoObj, 'UpTime')),
         firstUseDate: this.extractParameterValue(deviceInfoObj, 'FirstUseDate'),
-        deviceLog: this.extractParameterValue(deviceInfoObj, 'DeviceLog'), // raw log snippet
+        deviceLog: this.extractParameterValue(deviceInfoObj, 'DeviceLog'),
         specVersion: this.extractParameterValue(deviceInfoObj, 'SpecVersion'),
 
         // Memory & CPU
         memoryFree: this.extractParameterValue(deviceInfoObj, 'MemoryStatus.Free'),
         memoryTotal: this.extractParameterValue(deviceInfoObj, 'MemoryStatus.Total'),
-        // ✅ FIXED: Use VirtualParameters for CPU, temperature, and RX power
         cpuUsage: virtualParams.CPU
-          ? parseInt(virtualParams.CPU._value, 10)                     // e.g. "3 %" → 3
+          ? parseInt(virtualParams.CPU._value, 10)
           : this.extractParameterValue(deviceInfoObj, 'ProcessStatus.CPUUsage'),
 
-        cpuTemp: virtualParams.Temperature
-          ? parseFloat(virtualParams.Temperature._value)               // e.g. "26.0 °C" → 26.0
-          : 'N/A',
-
-        rxPower: virtualParams.RxPower
-          ? virtualParams.RxPower._value                                // e.g. "-22.60 dBm"
-          : this.extractParameterValue(deviceInfoObj, 'XponInterface.RXPower') || 'N/A',
-
+        cpuTemp: resolvedCpuTemp,
+        rxPower: resolvedRxPower,
 
         // Additional versions
         additionalHardwareVersion: this.extractParameterValue(deviceInfoObj, 'AdditionalHardwareVersion'),
@@ -3227,30 +3318,29 @@ class ServiceController {
         // Supported data models
         supportedDataModelEntries: this.extractParameterValue(deviceInfoObj, 'SupportedDataModelNumberOfEntries'),
 
-        // 🆕 ALL parameters in a clean, flat key-value format (last segment only)
+        // ALL parameters in a clean, flat key-value format
         parameters: this.flattenParameters(deviceInfoParams)
       };
 
-
-      // console.log('Device:', deviceInfo);
       // ----- 8. Build the complete response -----
       const formattedDevice = {
         id: device._id,
-        serialNumber: this.extractParameterValue(device, '_deviceId._SerialNumber'),
-        productClass: this.extractParameterValue(device, '_deviceId._ProductClass'),
-        manufacturer: this.extractParameterValue(device, '_deviceId._Manufacturer'),
-        oui: this.extractParameterValue(device, '_deviceId._OUI'),
+        serialNumber: firstValid(this.extractParameterValue(device, '_deviceId._SerialNumber'), deviceInfo.serialNumber, serialNumber),
+        productClass: firstValid(this.extractParameterValue(device, '_deviceId._ProductClass'), deviceInfo.productClass),
+        manufacturer: firstValid(this.extractParameterValue(device, '_deviceId._Manufacturer'), deviceInfo.manufacturer),
+        oui: firstValid(this.extractParameterValue(device, '_deviceId._OUI'), deviceInfo.manufacturerOUI),
 
         status: isOnline ? "Online" : "Offline",
         lastContact: device._lastInform || "N/A",
         uptime: this.formatUptime(
-          this.extractParameterValue(device, 'InternetGatewayDevice.DeviceInfo.UpTime')
+          this.extractParameterValue(deviceInfoObj, 'UpTime')
         ),
+        ipAddress: resolvedIpAddress,
+        macAddress: resolvedMacAddress,
+        wanConnections,
 
-
-        // ℹ️ Enhanced device info (with ALL parameters)
+        // Enhanced device info (with ALL parameters)
         deviceInfo,
-
       };
 
       const response = {
@@ -3493,6 +3583,7 @@ class ServiceController {
     try {
       const ispId = req.ispId;
       const { serialNumber } = req.params;
+      const forceRefresh = String(req.query?.refresh || '').toLowerCase() === 'true';
 
       const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId);
 
@@ -3511,6 +3602,24 @@ class ServiceController {
       Device.Hosts,
       VirtualParameters
     `;
+
+      let refreshedFromCpe = false;
+      if (forceRefresh) {
+        const refreshTargets = [
+          'InternetGatewayDevice.LANDevice.1.Hosts',
+          'InternetGatewayDevice.LANDevice.1.WLANConfiguration',
+          'Device.Hosts',
+          'Device.WiFi'
+        ];
+        await Promise.allSettled(
+          refreshTargets.map((objPath) =>
+            Promise.race([
+              client.refreshObject(serialNumber, objPath).then(() => { refreshedFromCpe = true; }),
+              new Promise((resolve) => setTimeout(resolve, 6500))
+            ])
+          )
+        );
+      }
 
       const device = await client.getDeviceBySerial(serialNumber, { projection });
       if (!device) {
@@ -3615,7 +3724,11 @@ class ServiceController {
 
       return res.json({
         success: true,
-        data: formattedDevice
+        data: formattedDevice,
+        meta: {
+          source: refreshedFromCpe ? 'live_cpe' : 'acs_snapshot',
+          snapshotAt: device._lastInform || new Date().toISOString()
+        }
       });
 
     } catch (error) {
@@ -3631,42 +3744,8 @@ class ServiceController {
 
   async getConnectedDevices(device, serialNumber, client) {
     try {
-      const connectedDevices = [];
-
-      // ----- REFRESH HOST TABLES TO GET LIVE ACTIVE STATUS -----
-      // if (client) {
-      //   console.log(`[getConnectedDevices] Refreshing Host tables for ${serialNumber}`);
-
-      //   try {
-      //     // Refresh the entire LANDevice to get all Hosts refreshed
-      //     // This returns the updated device data directly (like in refreshUptime)
-      //     const refreshedData = await client.refreshObject(serialNumber, 'InternetGatewayDevice.LANDevice');
-      //     console.log(`[getConnectedDevices] LANDevice refresh successful for ${serialNumber}`);
-
-      //     // Merge the refreshed data into the device object
-      //     if (refreshedData?.InternetGatewayDevice?.LANDevice) {
-      //       if (!device.InternetGatewayDevice) device.InternetGatewayDevice = {};
-      //       device.InternetGatewayDevice.LANDevice = refreshedData.InternetGatewayDevice.LANDevice;
-      //     }
-      //   } catch (refreshError) {
-      //     console.warn(`[getConnectedDevices] LANDevice refresh failed for ${serialNumber}:`, refreshError.message);
-      //     // Continue with existing device data
-      //   }
-
-      //   // Also refresh WLANConfiguration for WiFi associated devices
-      //   try {
-      //     const refreshedWlan = await client.refreshObject(serialNumber, 'InternetGatewayDevice.WLANConfiguration');
-      //     if (refreshedWlan?.InternetGatewayDevice?.WLANConfiguration) {
-      //       if (!device.InternetGatewayDevice) device.InternetGatewayDevice = {};
-      //       device.InternetGatewayDevice.WLANConfiguration = refreshedWlan.InternetGatewayDevice.WLANConfiguration;
-      //     }
-      //   } catch (refreshError) {
-      //     console.warn(`[getConnectedDevices] WLANConfiguration refresh failed for ${serialNumber}:`, refreshError.message);
-      //   }
-      // }
-
       const getValue = (obj, field) => {
-        if (!obj || !obj[field]) return null;
+        if (!obj || obj[field] === undefined || obj[field] === null) return null;
         const val = obj[field];
         if (val && typeof val === 'object') {
           return '_value' in val ? (val._value ?? null) : null;
@@ -3674,141 +3753,287 @@ class ServiceController {
         return val;
       };
 
-      // ----- EXTRACT HOSTS FROM LANDEVICE (TR-098) -----
+      const parseRssi = (...candidates) => {
+        for (const c of candidates) {
+          if (c === null || c === undefined || c === '') continue;
+          const n = Number(c);
+          if (Number.isFinite(n) && n < 0 && n >= -127) return n;
+        }
+        return null;
+      };
+
+      const deriveBand = (channel, standard, freqBand, ssidName) => {
+        const fb = String(freqBand || '').toLowerCase();
+        if (fb.includes('5')) return '5 GHz';
+        if (fb.includes('2.4') || fb.includes('2g')) return '2.4 GHz';
+        const chNum = Number(channel);
+        if (Number.isFinite(chNum) && chNum > 14) return '5 GHz';
+        if (Number.isFinite(chNum) && chNum >= 1 && chNum <= 14) return '2.4 GHz';
+        const std = String(standard || '').toLowerCase();
+        if (std.includes('ac') || std.includes('ax') || std === 'a' || std.includes('5g')) return '5 GHz';
+        if (/5g/i.test(String(ssidName || ''))) return '5 GHz';
+        return '2.4 GHz';
+      };
+
+      const isActiveFlag = (v) => v === true || v === 'true' || v === 1 || v === '1';
+
+      // Build lookup map of WLANConfiguration instances (under LANDevice.{i}.WLANConfiguration AND root WLANConfiguration)
+      const wlanMetaByPath = new Map();
+      const wlanEntries = [];
+      const registerWlanCollection = (collection, basePath) => {
+        if (!collection || typeof collection !== 'object') return;
+        Object.keys(collection).forEach((wlanKey) => {
+          if (isNaN(wlanKey)) return;
+          const wlan = collection[wlanKey];
+          if (!wlan || typeof wlan !== 'object') return;
+          const ssid = getValue(wlan, 'SSID');
+          const channelRaw = getValue(wlan, 'Channel');
+          const channel = channelRaw !== null && Number.isFinite(Number(channelRaw)) ? Number(channelRaw) : null;
+          const standard = getValue(wlan, 'Standard') || getValue(wlan, 'OperatingStandards') || null;
+          const freqBand = getValue(wlan, 'X_CMS_Band') || getValue(wlan, 'OperatingFrequencyBand') || null;
+          const band = deriveBand(channel, standard, freqBand, ssid);
+          const meta = {
+            path: `${basePath}.${wlanKey}`,
+            wlanIndex: Number(wlanKey),
+            ssid: ssid || null,
+            channel,
+            band,
+            operatingStandard: standard,
+            enable: isActiveFlag(getValue(wlan, 'Enable'))
+          };
+          wlanMetaByPath.set(meta.path, meta);
+          wlanMetaByPath.set(`${meta.path}.`, meta);
+          wlanEntries.push({ meta, wlan });
+        });
+      };
+
       if (device?.InternetGatewayDevice?.LANDevice) {
-        Object.keys(device.InternetGatewayDevice.LANDevice).forEach(lanDeviceKey => {
+        Object.keys(device.InternetGatewayDevice.LANDevice).forEach((lanKey) => {
+          if (isNaN(lanKey)) return;
+          const lanDev = device.InternetGatewayDevice.LANDevice[lanKey];
+          if (lanDev?.WLANConfiguration) {
+            registerWlanCollection(lanDev.WLANConfiguration, `InternetGatewayDevice.LANDevice.${lanKey}.WLANConfiguration`);
+          }
+        });
+      }
+      if (device?.InternetGatewayDevice?.WLANConfiguration) {
+        registerWlanCollection(device.InternetGatewayDevice.WLANConfiguration, 'InternetGatewayDevice.WLANConfiguration');
+      }
+
+      // Merge map keyed by lowercase MAC so Hosts + WLAN AssociatedDevice enrich each other cleanly
+      const byMac = new Map();
+      const mergeClient = (macRaw, incoming, priority = 'host') => {
+        const mac = String(macRaw || '').trim();
+        if (!mac || mac.toUpperCase() === 'N/A') return;
+        const key = mac.toLowerCase();
+        const existing = byMac.get(key);
+        if (!existing) {
+          byMac.set(key, { ...incoming, macAddress: mac });
+          return;
+        }
+        const pick = (a, b) => {
+          const valid = (v) => v !== null && v !== undefined && v !== '' && v !== 'N/A' && v !== 'Unknown';
+          if (priority === 'assoc') return valid(b) ? b : a;
+          return valid(a) ? a : b;
+        };
+        byMac.set(key, {
+          ...existing,
+          ...incoming,
+          macAddress: existing.macAddress || mac,
+          hostName: pick(existing.hostName, incoming.hostName) || 'Unknown',
+          ipAddress: pick(existing.ipAddress, incoming.ipAddress) || 'N/A',
+          ssid: pick(existing.ssid, incoming.ssid),
+          band: pick(existing.band, incoming.band),
+          channel: incoming.channel ?? existing.channel ?? null,
+          operatingStandard: pick(existing.operatingStandard, incoming.operatingStandard),
+          signalStrength: incoming.signalStrength ?? existing.signalStrength ?? null,
+          rssi: incoming.rssi ?? existing.rssi ?? null,
+          lastDataDownlinkRate: incoming.lastDataDownlinkRate ?? existing.lastDataDownlinkRate ?? null,
+          lastDataUplinkRate: incoming.lastDataUplinkRate ?? existing.lastDataUplinkRate ?? null,
+          retransmissions: incoming.retransmissions ?? existing.retransmissions ?? null,
+          noise: incoming.noise ?? existing.noise ?? null,
+          snr: incoming.snr ?? existing.snr ?? null,
+          authenticationState: incoming.authenticationState ?? existing.authenticationState ?? null,
+          authenticated: Boolean(existing.authenticated || incoming.authenticated),
+          active: Boolean(existing.active || incoming.active),
+          type: (existing.type === 'WiFi' || incoming.type === 'WiFi') ? 'WiFi' : (incoming.type || existing.type || 'LAN'),
+          interfaceType: (existing.type === 'WiFi' || incoming.type === 'WiFi') ? '802.11' : (incoming.interfaceType || existing.interfaceType || 'Ethernet'),
+          source: existing.source && incoming.source && existing.source !== incoming.source
+            ? `${existing.source}+${incoming.source}`
+            : (incoming.source || existing.source)
+        });
+      };
+
+      // 1) Extract Hosts from LANDevice.{i}.Hosts.Host (TR-098)
+      if (device?.InternetGatewayDevice?.LANDevice) {
+        Object.keys(device.InternetGatewayDevice.LANDevice).forEach((lanDeviceKey) => {
           if (isNaN(lanDeviceKey)) return;
-
           const lanDevice = device.InternetGatewayDevice.LANDevice[lanDeviceKey];
-
           if (lanDevice?.Hosts?.Host) {
-            Object.keys(lanDevice.Hosts.Host).forEach(hostKey => {
+            Object.keys(lanDevice.Hosts.Host).forEach((hostKey) => {
               if (isNaN(hostKey)) return;
-
               const host = lanDevice.Hosts.Host[hostKey];
-
-              const active = getValue(host, 'Active');
+              const activeVal = getValue(host, 'Active');
+              const active = activeVal === null ? true : isActiveFlag(activeVal);
               const interfaceType = getValue(host, 'InterfaceType');
+              const layer2 = String(getValue(host, 'Layer2Interface') || getValue(host, 'Layer1Interface') || '').trim();
               const hostName = getValue(host, 'HostName');
               const ipAddress = getValue(host, 'IPAddress');
               const macAddress = getValue(host, 'MACAddress');
               const leaseTimeRemaining = getValue(host, 'LeaseTimeRemaining');
 
-              // Only add if we have at least a MAC or IP
-              if (macAddress || ipAddress) {
-                connectedDevices.push({
+              const wlanMeta = wlanMetaByPath.get(layer2) || wlanMetaByPath.get(layer2.replace(/\.$/, '')) || null;
+              const isWifi = Boolean(wlanMeta) || /802\.11|wifi|wlan|wireless/i.test(String(interfaceType || '')) || /WLANConfiguration/i.test(layer2);
+
+              if (macAddress) {
+                mergeClient(macAddress, {
                   hostName: hostName || 'Unknown',
                   ipAddress: ipAddress || 'N/A',
-                  macAddress: macAddress || 'N/A',
-                  active: active === true || active === 'true' || active === 1, // Convert to boolean
-                  leaseTimeRemaining: leaseTimeRemaining,
-                  interfaceType: interfaceType,
-                  layer1Interface: getValue(host, 'Layer1Interface') || 'N/A',
-                  associatedDeviceMACAddress: getValue(host, 'AssociatedDeviceMACAddress') || 'N/A',
+                  macAddress,
+                  active,
+                  leaseTimeRemaining,
+                  interfaceType: isWifi ? '802.11' : (interfaceType || 'Ethernet'),
+                  layer1Interface: getValue(host, 'Layer1Interface') || layer2 || 'N/A',
                   physicalPort: getValue(host, 'PhysicalPort') || 'N/A',
-                  // Determine if it's WiFi based on interface type
-                  type: interfaceType === '802.11' || interfaceType === 'WiFi' ? 'WiFi' : 'LAN',
-                  lastSeen: new Date().toISOString(),
+                  type: isWifi ? 'WiFi' : 'LAN',
+                  ssid: wlanMeta?.ssid || null,
+                  band: wlanMeta?.band || null,
+                  channel: wlanMeta?.channel ?? null,
+                  operatingStandard: wlanMeta?.operatingStandard || null,
+                  lastSeen: device._lastInform || new Date().toISOString(),
                   source: 'LANDevice.Hosts'
-                });
+                }, 'host');
               }
             });
           }
         });
       }
 
-      // ----- EXTRACT WIFI ASSOCIATED DEVICES (TR-098) -----
-      if (device?.InternetGatewayDevice?.WLANConfiguration) {
-        Object.keys(device.InternetGatewayDevice.WLANConfiguration).forEach(wlanKey => {
-          if (isNaN(wlanKey)) return;
+      // 2) Extract real WiFi Associated Devices from LANDevice.{i}.WLANConfiguration.{k}.AssociatedDevice (TR-098)
+      for (const { meta, wlan } of wlanEntries) {
+        if (!wlan?.AssociatedDevice) continue;
+        Object.keys(wlan.AssociatedDevice).forEach((deviceKey) => {
+          if (isNaN(deviceKey)) return;
+          const assoc = wlan.AssociatedDevice[deviceKey];
+          const macAddress =
+            getValue(assoc, 'AssociatedDeviceMACAddress') ||
+            getValue(assoc, 'MACAddress');
+          if (!macAddress) return;
 
-          const wlan = device.InternetGatewayDevice.WLANConfiguration[wlanKey];
+          const rssi = parseRssi(
+            getValue(assoc, 'RSSI'),
+            getValue(assoc, 'SignalStrength'),
+            getValue(assoc, 'X_CMS_RSSI'),
+            getValue(assoc, 'X_CT-COM_RSSI'),
+            getValue(assoc, 'X_ALU-COM_RSSI'),
+            getValue(assoc, 'X_HW_RSSI')
+          );
+          const authState = getValue(assoc, 'AssociatedDeviceAuthenticationState') ?? getValue(assoc, 'AuthenticationState');
+          const ipAddress = getValue(assoc, 'AssociatedDeviceIPAddress') || getValue(assoc, 'IPAddress');
+          const hostName = getValue(assoc, 'HostName') || getValue(assoc, 'X_HW_HostName');
 
-          if (wlan?.AssociatedDevice) {
-            Object.keys(wlan.AssociatedDevice).forEach(deviceKey => {
-              if (isNaN(deviceKey)) return;
-
-              const associatedDevice = wlan.AssociatedDevice[deviceKey];
-
-              const macAddress = getValue(associatedDevice, 'MACAddress') ||
-                getValue(associatedDevice, 'AssociatedDeviceMACAddress');
-              const ipAddress = getValue(associatedDevice, 'IPAddress');
-              const hostName = getValue(associatedDevice, 'HostName');
-              const signalStrength = getValue(associatedDevice, 'SignalStrength');
-
-              if (macAddress || ipAddress) {
-                connectedDevices.push({
-                  hostName: hostName || 'Unknown',
-                  ipAddress: ipAddress || 'N/A',
-                  macAddress: macAddress || 'N/A',
-                  associatedDeviceMACAddress: getValue(associatedDevice, 'AssociatedDeviceMACAddress') || macAddress || 'N/A',
-                  authenticationState: getValue(associatedDevice, 'AuthenticationState'),
-                  lastDataDownlinkRate: getValue(associatedDevice, 'LastDataDownlinkRate'),
-                  lastDataUplinkRate: getValue(associatedDevice, 'LastDataUplinkRate'),
-                  signalStrength: signalStrength,
-                  retransmissions: getValue(associatedDevice, 'Retransmissions'),
-                  active: true, // Associated devices are always active
-                  type: 'WiFi',
-                  source: 'WLANConfiguration.AssociatedDevice',
-                  lastSeen: new Date().toISOString()
-                });
-              }
-            });
-          }
+          mergeClient(macAddress, {
+            hostName: hostName || 'Unknown',
+            ipAddress: ipAddress || 'N/A',
+            macAddress,
+            associatedDeviceMACAddress: macAddress,
+            authenticationState: authState,
+            authenticated: authState === null ? true : isActiveFlag(authState),
+            lastDataDownlinkRate: getValue(assoc, 'LastDataDownlinkRate') ?? getValue(assoc, 'X_HW_TxRate') ?? null,
+            lastDataUplinkRate: getValue(assoc, 'LastDataUplinkRate') ?? getValue(assoc, 'X_HW_RxRate') ?? null,
+            signalStrength: rssi,
+            rssi,
+            noise: getValue(assoc, 'Noise') ?? getValue(assoc, 'X_HW_Noise') ?? null,
+            snr: getValue(assoc, 'SNR') ?? getValue(assoc, 'X_HW_SNR') ?? null,
+            retransmissions: getValue(assoc, 'Retransmissions') ?? null,
+            ssid: meta.ssid || null,
+            band: meta.band,
+            channel: meta.channel,
+            operatingStandard: meta.operatingStandard || null,
+            active: true,
+            type: 'WiFi',
+            interfaceType: '802.11',
+            source: 'WLANConfiguration.AssociatedDevice',
+            lastSeen: device._lastInform || new Date().toISOString()
+          }, 'assoc');
         });
       }
 
-      // ----- EXTRACT HOSTS FROM DEVICE.HOSTS (TR-181) -----
+      // 3) Extract TR-181 Device.Hosts.Host & Device.WiFi.AccessPoint.{k}.AssociatedDevice
       if (device?.Device?.Hosts?.Host) {
-        Object.keys(device.Device.Hosts.Host).forEach(hostKey => {
+        Object.keys(device.Device.Hosts.Host).forEach((hostKey) => {
           if (isNaN(hostKey)) return;
-
           const host = device.Device.Hosts.Host[hostKey];
-
-          const macAddress = getValue(host, 'MACAddress');
+          const macAddress = getValue(host, 'PhysAddress') || getValue(host, 'MACAddress');
           const ipAddress = getValue(host, 'IPAddress');
-          const active = getValue(host, 'Active');
-
-          if (macAddress || ipAddress) {
-            connectedDevices.push({
+          const activeVal = getValue(host, 'Active');
+          const active = activeVal === null ? true : isActiveFlag(activeVal);
+          const layer1 = String(getValue(host, 'Layer1Interface') || '');
+          const isWifi = /WiFi/i.test(layer1) || /802\.11|wifi|wlan/i.test(String(getValue(host, 'InterfaceType') || ''));
+          if (macAddress) {
+            mergeClient(macAddress, {
               hostName: getValue(host, 'HostName') || 'Unknown',
               ipAddress: ipAddress || 'N/A',
-              macAddress: macAddress || 'N/A',
+              macAddress,
               addressSource: getValue(host, 'AddressSource'),
               leaseTimeRemaining: getValue(host, 'LeaseTimeRemaining'),
-              interfaceType: getValue(host, 'InterfaceType'),
-              active: active === true || active === 'true' || active === 1,
-              type: 'Host',
+              interfaceType: isWifi ? '802.11' : 'Ethernet',
+              active,
+              type: isWifi ? 'WiFi' : 'LAN',
               source: 'Device.Hosts',
-              lastSeen: new Date().toISOString()
-            });
+              lastSeen: device._lastInform || new Date().toISOString()
+            }, 'host');
           }
         });
       }
 
-      // Remove duplicates based on MAC address (case insensitive)
-      const uniqueDevices = Array.from(
-        new Map(
-          connectedDevices
-            .filter(d => d.macAddress && d.macAddress !== 'N/A' && d.macAddress !== '')
-            .map(d => [d.macAddress.toLowerCase(), d])
-        ).values()
-      );
-
-      // Sort by active status first, then by hostName
-      uniqueDevices.sort((a, b) => {
-        if (a.active === b.active) {
-          return (a.hostName || '').localeCompare(b.hostName || '');
+      if (device?.Device?.WiFi?.AccessPoint) {
+        const ssidMap = new Map();
+        if (device?.Device?.WiFi?.SSID) {
+          Object.entries(device.Device.WiFi.SSID).forEach(([k, s]) => {
+            if (!isNaN(k)) ssidMap.set(`Device.WiFi.SSID.${k}`, getValue(s, 'SSID'));
+          });
         }
-        return a.active ? -1 : 1;
+        Object.entries(device.Device.WiFi.AccessPoint).forEach(([apKey, ap]) => {
+          if (isNaN(apKey) || !ap?.AssociatedDevice) return;
+          const ssidRef = String(getValue(ap, 'SSIDReference') || '').replace(/\.$/, '');
+          const ssidName = ssidMap.get(ssidRef) || null;
+          Object.entries(ap.AssociatedDevice).forEach(([dk, assoc]) => {
+            if (isNaN(dk)) return;
+            const macAddress = getValue(assoc, 'MACAddress');
+            if (!macAddress) return;
+            const rssi = parseRssi(getValue(assoc, 'SignalStrength'), getValue(assoc, 'RSSI'));
+            mergeClient(macAddress, {
+              macAddress,
+              signalStrength: rssi,
+              rssi,
+              ssid: ssidName,
+              lastDataDownlinkRate: getValue(assoc, 'LastDataDownlinkRate'),
+              lastDataUplinkRate: getValue(assoc, 'LastDataUplinkRate'),
+              authenticated: isActiveFlag(getValue(assoc, 'AuthenticationState')),
+              active: true,
+              type: 'WiFi',
+              interfaceType: '802.11',
+              source: 'Device.WiFi.AccessPoint',
+              lastSeen: device._lastInform || new Date().toISOString()
+            }, 'assoc');
+          });
+        });
+      }
+
+      // Return only live active connected devices (excludes stale disconnected Hosts entries!)
+      const activeDevices = Array.from(byMac.values()).filter((d) => d.active === true);
+      activeDevices.sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'WiFi' ? -1 : 1;
+        return (a.hostName || '').localeCompare(b.hostName || '');
       });
 
-      console.log(`[getConnectedDevices] Found ${uniqueDevices.length} unique devices for ${serialNumber}`);
-      return uniqueDevices;
+      console.log(`[getConnectedDevices] Found ${activeDevices.length} live active devices (${byMac.size} total cached) for ${serialNumber}`);
+      return activeDevices;
 
     } catch (error) {
       console.error(`[ERROR] getConnectedDevices for ${serialNumber}:`, error);
-      return []; // Return empty array instead of error string
+      return [];
     }
   }
 
@@ -3816,18 +4041,27 @@ class ServiceController {
     try {
       const ispId = req.ispId;
       const { serialNumber } = req.params;
+      const forceRefresh = String(req.query?.refresh || '').toLowerCase() === 'true';
 
       const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId);
 
-
-
-      // ----- 2. Trigger DeviceInfo refresh (asynchronous) -----
-      // try {
-      //   await client.refreshObject(serialNumber, 'InternetGatewayDevice.DeviceInfo');
-      //   console.log(`[${serialNumber}] DeviceInfo refresh task queued`);
-      // } catch (err) {
-      //   console.warn(`[${serialNumber}] DeviceInfo refresh failed:`, err.message);
-      // }
+      // ----- 2. Explicit Refresh from ACS when requested -----
+      if (forceRefresh) {
+        const refreshTargets = [
+          'InternetGatewayDevice.LANDevice.1.LANHostConfigManagement',
+          'InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig',
+          'Device.DHCPv4.Server',
+          'Device.IP.Interface'
+        ];
+        await Promise.allSettled(
+          refreshTargets.map((objPath) =>
+            Promise.race([
+              client.refreshObject(serialNumber, objPath),
+              new Promise((resolve) => setTimeout(resolve, 6500))
+            ])
+          )
+        );
+      }
 
       // ----- 3. Fetch device with comprehensive projection -----
       const projection = `
@@ -3840,6 +4074,8 @@ class ServiceController {
       InternetGatewayDevice.WLANConfiguration,
       InternetGatewayDevice.X_CMS_PrivateNode.wan_confignew,
       Device.DeviceInfo,
+      Device.DHCPv4,
+      Device.IP,
       Device.WiFi,
       Device.Hosts,
       VirtualParameters
@@ -3941,14 +4177,10 @@ class ServiceController {
         ),
 
 
-        // 📶 LAN Ethernet interfaces
+        // 📶 LAN Ethernet interfaces + LAN IP/DHCP server configuration
         lanInterfaces: this.getLANInterfaces(device),
-
-
-
+        lanConfiguration: normalizeLanConfiguration(device),
       };
-
-      console.log("Device ID", device)
 
       return res.json({
         success: true,
@@ -3963,6 +4195,45 @@ class ServiceController {
         console.error("Error getting GenieACS device:", error);
       }
       return this.sendGenieACSError(res, error, 'Failed to get device');
+    }
+  }
+
+  async updateGenieACSDeviceLANInfo(req, res) {
+    try {
+      const ispId = req.ispId;
+      const { serialNumber } = req.params;
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId);
+
+      const projection = '_id,_deviceId,InternetGatewayDevice.LANDevice,Device.DHCPv4,Device.IP';
+      const device = await client.getDeviceBySerial(serialNumber, { projection });
+      if (!device) {
+        return res.status(404).json({ success: false, message: `Device with serial ${serialNumber} not found` });
+      }
+
+      const lanConfig = normalizeLanConfiguration(device);
+      if (!lanConfig.supported) {
+        return res.status(400).json({ success: false, message: lanConfig.message || 'CPE does not expose a supported LAN/DHCP tree.' });
+      }
+
+      const parameterValues = buildLanParameterValues(lanConfig, req.body || {});
+      const taskResult = await client.setParameterValues(device._id, parameterValues);
+      invalidateGenieACSResponseCache(ispId, serialNumber);
+
+      return res.json({
+        success: true,
+        data: {
+          message: 'LAN IP & DHCP configuration queued to ONT',
+          dataModel: lanConfig.dataModel,
+          parameters: req.body,
+          taskId: taskResult?._id || null
+        }
+      });
+    } catch (error) {
+      const status = error?.statusCode || 500;
+      if (status === 400) {
+        return res.status(400).json({ success: false, message: error.message });
+      }
+      return this.sendGenieACSError(res, error, 'Failed to update LAN configuration');
     }
   }
 
@@ -5672,7 +5943,7 @@ class ServiceController {
 
   // ==================== SMS OPERATIONS ====================
   async resolveSmsProvider(ispId, requestedProvider) {
-    const smsCodes = [SERVICE_CODES.AAKASHSMS, SERVICE_CODES.SPARROWSMS, SERVICE_CODES.KASHTRIX_SMS_GATEWAY];
+    const smsCodes = [SERVICE_CODES.AAKASHSMS, SERVICE_CODES.SPARROWSMS, SERVICE_CODES.KASHTRIX_SMS_GATEWAY, SERVICE_CODES.TWILIO];
     if (requestedProvider) {
       const code = requestedProvider.toUpperCase();
       if (smsCodes.includes(code)) {
@@ -5897,25 +6168,6 @@ class ServiceController {
             }
           }
         });
-      }
-
-      if (serviceCode === SERVICE_CODES.ESEWA) {
-        const suppliedConfig = config && typeof config === 'object' ? config : {};
-        const isProduction = String(suppliedConfig.environment || '').toLowerCase() === 'production';
-        baseUrl = baseUrl || (isProduction ? 'https://epay.esewa.com.np' : 'https://rc-epay.esewa.com.np');
-        const demoConfig = isProduction ? {} : {
-          productCode: 'EPAYTEST',
-          epaySecretKey: '8gBm/:&EnhH.1/q'
-        };
-        config = {
-          integrationMode: 'TOKEN_BASED',
-          environment: isProduction ? 'production' : 'uat',
-          tokenEnabled: true,
-          epayEnabled: true,
-          timeout: 30000,
-          ...demoConfig,
-          ...suppliedConfig
-        };
       }
 
       if (status === 'failed') {
@@ -6431,9 +6683,28 @@ class ServiceController {
         client = await ServiceFactory.getClient(campaign.provider, campaign.ispId);
       }
       const phones = pendingLogs.map((log) => log.phone);
+      const hasTemplateVars = /\{(firstName|lastName|name|fullName|phone)\}/i.test(campaign.message || '');
 
       try {
-        const result = await client.sendBulkSms(phones, campaign.message);
+        let result;
+        if (hasTemplateVars && typeof client.sendSms === 'function') {
+          const perResults = [];
+          for (const log of pendingLogs) {
+            const parts = String(log.name || '').trim().split(/\s+/).filter(Boolean);
+            const firstName = parts[0] || '';
+            const lastName = parts.length > 1 ? parts.slice(1).join(' ') : '';
+            const personalized = String(campaign.message || '')
+              .replace(/\{firstName\}/gi, firstName)
+              .replace(/\{lastName\}/gi, lastName)
+              .replace(/\{(name|fullName)\}/gi, String(log.name || '').trim())
+              .replace(/\{phone\}/gi, String(log.phone || '').trim());
+            const r = await client.sendSms(log.phone, personalized);
+            perResults.push(r);
+          }
+          result = { success: true, count: perResults.length, personalized: true, results: perResults };
+        } else {
+          result = await client.sendBulkSms(phones, campaign.message);
+        }
         await this.prisma.smsCampaignLog.updateMany({
           where: { id: { in: pendingLogs.map((log) => log.id) } },
           data: {
@@ -6679,6 +6950,433 @@ class ServiceController {
       console.error('Error deduplicating RADIUS entries:', error);
       const status = error.message?.includes('not configured') ? 404 : 500;
       return res.status(status).json({ success: false, error: 'Failed to deduplicate RADIUS entries', message: error.message });
+    }
+  }
+
+  // ==================== RADIUS TABLE MUTATIONS ====================
+  async createRadiusTableRow(req, res) {
+    try {
+      const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
+      const result = await client.createTableRow(req.params.table, req.body);
+      return res.status(201).json({ success: true, data: result });
+    } catch (error) {
+      console.error('Error creating Radius table row:', error);
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
+  async updateRadiusTableRow(req, res) {
+    try {
+      const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
+      const result = await client.updateTableRow(req.params.table, req.params.id, req.body);
+      return res.json({ success: true, data: result });
+    } catch (error) {
+      console.error('Error updating Radius table row:', error);
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
+  async deleteRadiusTableRow(req, res) {
+    try {
+      const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
+      const result = await client.deleteTableRow(req.params.table, req.params.id);
+      return res.json({ success: true, data: result });
+    } catch (error) {
+      console.error('Error deleting Radius table row:', error);
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
+  // ==================== GENIEACS ADMIN CONTROLLER METHODS ====================
+  async getGenieACSProvisions(req, res) {
+    try {
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      const provisions = await client.getProvisions();
+      return res.json({ success: true, data: provisions });
+    } catch (error) {
+      console.error('Error fetching provisions:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async createOrUpdateGenieACSProvision(req, res) {
+    try {
+      const { name, script } = req.body;
+      if (!name || !script) {
+        return res.status(400).json({ success: false, message: 'name and script are required' });
+      }
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      await client.uploadProvision(name, script);
+      return res.json({ success: true, message: `Provision '${name}' saved successfully.` });
+    } catch (error) {
+      console.error('Error saving provision:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async deleteGenieACSProvision(req, res) {
+    try {
+      const { name } = req.params;
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      await client.deleteProvision(name);
+      return res.json({ success: true, message: `Provision '${name}' deleted successfully.` });
+    } catch (error) {
+      console.error('Error deleting provision:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async getGenieACSVirtualParameters(req, res) {
+    try {
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      const virtualParams = await client.getVirtualParameters();
+      return res.json({ success: true, data: virtualParams });
+    } catch (error) {
+      console.error('Error fetching virtual parameters:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async createOrUpdateGenieACSVirtualParameter(req, res) {
+    try {
+      const { name, script } = req.body;
+      if (!name || !script) {
+        return res.status(400).json({ success: false, message: 'name and script are required' });
+      }
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      await client.uploadVirtualParameter(name, script);
+      return res.json({ success: true, message: `Virtual Parameter '${name}' saved successfully.` });
+    } catch (error) {
+      console.error('Error saving virtual parameter:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async deleteGenieACSVirtualParameter(req, res) {
+    try {
+      const { name } = req.params;
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      await client.deleteVirtualParameter(name);
+      return res.json({ success: true, message: `Virtual Parameter '${name}' deleted successfully.` });
+    } catch (error) {
+      console.error('Error deleting virtual parameter:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async getGenieACSPresets(req, res) {
+    try {
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      const presets = await client.getPresets();
+      return res.json({ success: true, data: presets });
+    } catch (error) {
+      console.error('Error fetching presets:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async createOrUpdateGenieACSPreset(req, res) {
+    try {
+      const { name, presetData } = req.body;
+      if (!name || !presetData) {
+        return res.status(400).json({ success: false, message: 'name and presetData are required' });
+      }
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      let parsedPreset = presetData;
+      if (typeof presetData === 'string') {
+        try {
+          parsedPreset = JSON.parse(presetData);
+        } catch (e) {
+          return res.status(400).json({ success: false, message: 'Invalid JSON format for presetData: ' + e.message });
+        }
+      }
+      await client.uploadPreset(name, parsedPreset);
+      return res.json({ success: true, message: `Preset '${name}' saved successfully.` });
+    } catch (error) {
+      console.error('Error saving preset:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async deleteGenieACSPreset(req, res) {
+    try {
+      const { name } = req.params;
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      await client.deletePreset(name);
+      return res.json({ success: true, message: `Preset '${name}' deleted successfully.` });
+    } catch (error) {
+      console.error('Error deleting preset:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async getGenieACSFiles(req, res) {
+    try {
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      const files = await client.getFiles();
+      return res.json({ success: true, data: files });
+    } catch (error) {
+      console.error('Error fetching files:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async uploadGenieACSFile(req, res) {
+    try {
+      const { name, fileContent, contentType, fileType } = req.body;
+      if (!name || !fileContent) {
+        return res.status(400).json({ success: false, message: 'name and fileContent are required' });
+      }
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      const fileData = Buffer.from(fileContent, 'base64');
+      await client.uploadFile(name, fileData, { contentType, metadata: { fileType } });
+      return res.json({ success: true, message: `File '${name}' uploaded successfully.` });
+    } catch (error) {
+      console.error('Error uploading file:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async deleteGenieACSFile(req, res) {
+    try {
+      const { name } = req.params;
+      const client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId);
+      await client.deleteFile(name);
+      return res.json({ success: true, message: `File '${name}' deleted successfully.` });
+    } catch (error) {
+      console.error('Error deleting file:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async getGenieACSConfig(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const ispService = await db.iSPService.findFirst({
+        where: { ispId: req.ispId, service: { code: SERVICE_CODES.GENIEACS }, isDeleted: false, isActive: true },
+        include: { credentials: { where: { isActive: true, isDeleted: false } } }
+      });
+      if (!ispService) {
+        return res.status(404).json({ success: false, message: 'ACS service not configured for this ISP.' });
+      }
+      return res.json({ success: true, data: { baseUrl: ispService.baseUrl, credentials: ispService.credentials } });
+    } catch (error) {
+      console.error('Error fetching config:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async updateGenieACSConfig(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const { baseUrl, username, password } = req.body;
+      const ispService = await db.iSPService.findFirst({
+        where: { ispId: req.ispId, service: { code: SERVICE_CODES.GENIEACS }, isDeleted: false, isActive: true }
+      });
+      if (!ispService) {
+        return res.status(404).json({ success: false, message: 'ACS service not configured for this ISP.' });
+      }
+      if (baseUrl) {
+        await db.iSPService.update({ where: { id: ispService.id }, data: { baseUrl } });
+      }
+      if (username) {
+        await db.serviceCredential.upsert({
+          where: { ispServiceId_key: { ispServiceId: ispService.id, key: 'username' } },
+          update: { value: username },
+          create: { ispServiceId: ispService.id, key: 'username', value: username, credentialType: 'TEXT', label: 'Username' }
+        });
+      }
+      if (password) {
+        await db.serviceCredential.upsert({
+          where: { ispServiceId_key: { ispServiceId: ispService.id, key: 'password' } },
+          update: { value: password },
+          create: { ispServiceId: ispService.id, key: 'password', value: password, credentialType: 'PASSWORD', label: 'Password' }
+        });
+      }
+      return res.json({ success: true, message: 'ACS connection parameters updated successfully.' });
+    } catch (error) {
+      console.error('Error updating config:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async getGenieACSPermissions(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const permissions = await db.permission.findMany({
+        where: { OR: [{ name: { contains: 'device' } }, { name: { contains: 'service' } }] }
+      });
+      return res.json({ success: true, data: permissions });
+    } catch (error) {
+      console.error('Error fetching permissions:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async createGenieACSPermission(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const { name, description } = req.body;
+      if (!name) return res.status(400).json({ success: false, message: 'name is required' });
+      const perm = await db.permission.create({ data: { name, description } });
+      return res.json({ success: true, data: perm });
+    } catch (error) {
+      console.error('Error creating permission:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async deleteGenieACSPermission(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const id = parseInt(req.params.id, 10);
+      await db.permission.delete({ where: { id } });
+      return res.json({ success: true, message: 'Permission deleted successfully.' });
+    } catch (error) {
+      console.error('Error deleting permission:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async getGenieACSUsers(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const users = await db.user.findMany({
+        where: { ispId: req.ispId, isDeleted: false },
+        select: { id: true, name: true, email: true, role: { select: { name: true } }, createdAt: true }
+      });
+      return res.json({ success: true, data: users });
+    } catch (error) {
+      console.error('Error fetching users:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async createGenieACSUser(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const { email, password, roleId, name } = req.body;
+      if (!email || !password || !roleId) {
+        return res.status(400).json({ success: false, message: 'email, password, and roleId are required' });
+      }
+      const bcrypt = require('bcrypt');
+      const passwordHash = await bcrypt.hash(password, 10);
+      const user = await db.user.create({
+        data: {
+          name: name || email.split('@')[0],
+          email,
+          passwordHash,
+          roleId: Number(roleId),
+          ispId: req.ispId,
+          branchId: req.user?.branchId || null
+        }
+      });
+      return res.json({ success: true, data: { id: user.id, email: user.email } });
+    } catch (error) {
+      console.error('Error creating user:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async deleteGenieACSUser(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const id = parseInt(req.params.id, 10);
+      await db.user.update({ where: { id }, data: { isDeleted: true } });
+      return res.json({ success: true, message: 'User deleted successfully.' });
+    } catch (error) {
+      console.error('Error deleting user:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  // ==================== GLOBAL ONT BOOTSTRAP (AUTO WAN PPPoE) ====================
+  async getGenieACSBootstrapStatus(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const bootstrapSvc = require('../services/tr069Bootstrap.service');
+      const data = await bootstrapSvc.getBootstrapStatus(db, req.ispId || 1);
+      return res.json({ success: true, data });
+    } catch (error) {
+      console.error('Error fetching TR-069 bootstrap status:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async saveGenieACSBootstrapConfig(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const bootstrapSvc = require('../services/tr069Bootstrap.service');
+      const config = await bootstrapSvc.saveBootstrapConfig(db, req.ispId || 1, req.body || {});
+      return res.json({ success: true, data: config, message: 'Global ONT bootstrap settings saved.' });
+    } catch (error) {
+      console.error('Error saving TR-069 bootstrap config:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async installGenieACSBootstrapPreset(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const bootstrapSvc = require('../services/tr069Bootstrap.service');
+      const result = await bootstrapSvc.installGlobalBootstrapPreset(db, req.ispId || 1);
+      return res.json({
+        success: true,
+        data: result,
+        message: `Installed global preset '${result.presetName}' and provision '${result.provisionName}' in ACS.`
+      });
+    } catch (error) {
+      console.error('Error installing TR-069 bootstrap preset:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async runGenieACSBootstrapScan(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const bootstrapSvc = require('../services/tr069Bootstrap.service');
+      const result = await bootstrapSvc.runGlobalBootstrapScan(db, req.ispId || 1, { manual: true });
+      return res.json({ success: true, data: result });
+    } catch (error) {
+      console.error('Error running TR-069 bootstrap scan:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async lookupGenieACSBootstrapCustomer(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const bootstrapSvc = require('../services/tr069Bootstrap.service');
+      const match = await bootstrapSvc.resolveCustomerPppCredentialsBySerial(db, req.ispId || 1, req.params.serialNumber);
+      if (!match) {
+        return res.json({ success: true, found: false, data: null, message: 'No registered customer found for this ONT serial.' });
+      }
+      return res.json({
+        success: true,
+        found: true,
+        data: {
+          ...match,
+          hasPassword: Boolean(match.pppoePassword),
+          pppoePassword: match.pppoePassword ? '••••••••' : null
+        }
+      });
+    } catch (error) {
+      console.error('Error looking up bootstrap customer:', error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  }
+
+  async provisionGenieACSBootstrapDevice(req, res) {
+    try {
+      const db = req.prisma || this.prisma || prisma;
+      const bootstrapSvc = require('../services/tr069Bootstrap.service');
+      const result = await bootstrapSvc.provisionOntWanPppOnBootstrap(db, req.ispId || 1, req.params.serialNumber, {
+        force: req.body?.force === true
+      });
+      return res.status(result.success ? 200 : 400).json(result);
+    } catch (error) {
+      console.error('Error provisioning ONT on bootstrap:', error);
+      return res.status(500).json({ success: false, message: error.message });
     }
   }
 

@@ -51,12 +51,12 @@ module.exports = (prisma) => {
 
     router.post('/extend', checkAnyPermission(['billing_update', 'customer_update', 'sub_set_expiry_date', 'sub_extend_subscription', 'sub_special_grace', 'sub_normal_grace']), extendSubscription);
     router.post('/pause-play', checkAnyPermission(['billing_update', 'customer_update']), togglePause);
-    router.post('/adjustments/add', checkAnyPermission(['billing_update', 'finance_adjust_amount']), addAdjustmentItem);
-    router.post('/adjustments/update', checkAnyPermission(['billing_update', 'finance_adjust_amount']), updateAdjustmentItem);
-    router.put('/adjustments/:detailId', checkAnyPermission(['billing_update', 'finance_adjust_amount']), updateAdjustmentItem);
-    router.post('/adjustments/remove', checkAnyPermission(['billing_update', 'finance_adjust_amount']), removeAdjustmentItem);
+    router.post('/adjustments/add', checkAnyPermission(['billing_update', 'finance_adjust_amount', 'finance_edit_paid_invoice_items']), addAdjustmentItem);
+    router.post('/adjustments/update', checkAnyPermission(['billing_update', 'finance_adjust_amount', 'finance_edit_paid_invoice_items']), updateAdjustmentItem);
+    router.put('/adjustments/:detailId', checkAnyPermission(['billing_update', 'finance_adjust_amount', 'finance_edit_paid_invoice_items']), updateAdjustmentItem);
+    router.post('/adjustments/remove', checkAnyPermission(['billing_update', 'finance_adjust_amount', 'finance_edit_paid_invoice_items']), removeAdjustmentItem);
     router.post('/orders/:orderId/approve-payment', checkPermission('billing_update'), toggleOrderOnlineApproval);
-    router.post('/orders/:orderId/recalculate', checkAnyPermission(['billing_update', 'finance_adjust_amount']), recalculateOrder);
+    router.post('/orders/:orderId/recalculate', checkAnyPermission(['billing_update', 'finance_adjust_amount', 'finance_edit_paid_invoice_items']), recalculateOrder);
     router.post('/orders/:orderId/cancel', checkAnyPermission(['finance_cancel_invoice', 'sub_revert_cancel_invoice']), cancelInvoice);
     router.post('/customers/:customerId/drop-wire', checkAnyPermission(['billing_update', 'finance_adjust_amount', 'customer_update', 'customer_edit_profile']), updateCustomerDropWire);
     router.post('/adjustments/discount', checkAnyPermission(['finance_enable_discount_in_invoice', 'finance_discount_up_to_50', 'finance_discount_up_to_60', 'finance_discount_up_to_70', 'finance_discount_up_to_80', 'finance_discount_up_to_90', 'finance_discount_100_no_invoice']), applyDiscount);

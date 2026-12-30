@@ -42,5 +42,12 @@ module.exports = (prisma) => {
     router.get('/files/:fileId', auth, fiberMapController.getFileContent);
     router.delete('/files/:fileId', auth, fiberMapController.deleteMapFile);
 
+    // GIS auto-devices, custom nodes/places, and fiber routes
+    router.get('/gis-inventory', auth, fiberMapController.getGisInventory);
+    router.post('/nodes', auth, fiberMapController.createGisNode);
+    router.delete('/nodes/:id', auth, fiberMapController.deleteGisNode);
+    router.post('/routes', auth, fiberMapController.createGisRoute);
+    router.delete('/routes/:id', auth, fiberMapController.deleteGisRoute);
+
     return router;
 };

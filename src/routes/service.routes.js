@@ -121,6 +121,9 @@ module.exports = (prisma) => {
     router.get('/radius/act/:username', checkAnyPermission(['services_read', 'customer_read', 'customers_list', 'tab_customer_usage', 'tab_customer_realtime', 'tab_customer_radius']), serviceController.getRadiusAccountbyUser.bind(serviceController));
     router.get('/radius/users/:username', checkPermission('services_read'), serviceController.getRadiusUser.bind(serviceController));
     router.get('/radius/tables/:table', checkPermission('services_read'), serviceController.getRadiusTable.bind(serviceController));
+    router.post('/radius/tables/:table', checkPermission('services_manage'), serviceController.createRadiusTableRow.bind(serviceController));
+    router.put('/radius/tables/:table/:id', checkPermission('services_manage'), serviceController.updateRadiusTableRow.bind(serviceController));
+    router.delete('/radius/tables/:table/:id', checkPermission('services_manage'), serviceController.deleteRadiusTableRow.bind(serviceController));
     router.post('/radius/users', checkPermission('services_manage'), serviceController.createRadiusUser.bind(serviceController));
 
     router.delete('/radius/users/:username', checkPermission('services_manage'), serviceController.deleteRadiusUser.bind(serviceController));
@@ -164,6 +167,7 @@ module.exports = (prisma) => {
 
 
     router.get('/genieacs/devices/:serialNumber/laninfo', checkPermission('services_read'), serviceController.getGenieACSDeviceLANInfo.bind(serviceController));
+    router.put('/genieacs/devices/:serialNumber/laninfo', checkPermission('services_manage'), serviceController.updateGenieACSDeviceLANInfo.bind(serviceController));
 
     router.get('/genieacs/devices/:serialNumber/status', checkPermission('services_read'), serviceController.getGenieACSDeviceStatus.bind(serviceController));
     router.get('/genieacs/devices/:serialNumber/connected-clients', checkPermission('services_read'), serviceController.getGenieACSConnectedClients.bind(serviceController));
@@ -199,6 +203,37 @@ module.exports = (prisma) => {
     router.post('/genieacs/devices/:serialNumber/parameters/refresh', checkPermission('services_manage'), serviceController.refreshGenieACSParameter.bind(serviceController));
     router.post('/genieacs/devices/:serialNumber/parameters/set', checkPermission('services_manage'), serviceController.setGenieACSParameter.bind(serviceController));
     router.post('/genieacs/devices/:serialNumber/parameters/add-object', checkPermission('services_manage'), serviceController.addGenieACSObject.bind(serviceController));
+
+    // GenieACS Admin Routes (Provisions, Virtual Parameters, Presets, Files, Config, Permissions, Users)
+    router.get('/genieacs/provisions', checkPermission('services_read'), serviceController.getGenieACSProvisions.bind(serviceController));
+    router.post('/genieacs/provisions', checkPermission('services_manage'), serviceController.createOrUpdateGenieACSProvision.bind(serviceController));
+    router.delete('/genieacs/provisions/:name', checkPermission('services_manage'), serviceController.deleteGenieACSProvision.bind(serviceController));
+    router.get('/genieacs/virtual-parameters', checkPermission('services_read'), serviceController.getGenieACSVirtualParameters.bind(serviceController));
+    router.post('/genieacs/virtual-parameters', checkPermission('services_manage'), serviceController.createOrUpdateGenieACSVirtualParameter.bind(serviceController));
+    router.delete('/genieacs/virtual-parameters/:name', checkPermission('services_manage'), serviceController.deleteGenieACSVirtualParameter.bind(serviceController));
+    router.get('/genieacs/presets', checkPermission('services_read'), serviceController.getGenieACSPresets.bind(serviceController));
+    router.post('/genieacs/presets', checkPermission('services_manage'), serviceController.createOrUpdateGenieACSPreset.bind(serviceController));
+    router.delete('/genieacs/presets/:name', checkPermission('services_manage'), serviceController.deleteGenieACSPreset.bind(serviceController));
+    router.get('/genieacs/files', checkPermission('services_read'), serviceController.getGenieACSFiles.bind(serviceController));
+    router.post('/genieacs/files', checkPermission('services_manage'), serviceController.uploadGenieACSFile.bind(serviceController));
+    router.delete('/genieacs/files/:name', checkPermission('services_manage'), serviceController.deleteGenieACSFile.bind(serviceController));
+    router.get('/genieacs/config', checkPermission('services_read'), serviceController.getGenieACSConfig.bind(serviceController));
+    router.post('/genieacs/config', checkPermission('services_manage'), serviceController.updateGenieACSConfig.bind(serviceController));
+    router.get('/genieacs/permissions', checkPermission('services_read'), serviceController.getGenieACSPermissions.bind(serviceController));
+    router.post('/genieacs/permissions', checkPermission('services_manage'), serviceController.createGenieACSPermission.bind(serviceController));
+    router.delete('/genieacs/permissions/:id', checkPermission('services_manage'), serviceController.deleteGenieACSPermission.bind(serviceController));
+    router.get('/genieacs/users', checkPermission('services_read'), serviceController.getGenieACSUsers.bind(serviceController));
+    router.post('/genieacs/users', checkPermission('services_manage'), serviceController.createGenieACSUser.bind(serviceController));
+    router.delete('/genieacs/users/:id', checkPermission('services_manage'), serviceController.deleteGenieACSUser.bind(serviceController));
+
+    // Global ONT Zero-Touch Bootstrap (Auto WAN PPPoE on 0 BOOTSTRAP)
+    router.get('/genieacs/bootstrap/status', checkPermission('services_read'), serviceController.getGenieACSBootstrapStatus.bind(serviceController));
+    router.post('/genieacs/bootstrap/config', checkPermission('services_manage'), serviceController.saveGenieACSBootstrapConfig.bind(serviceController));
+    router.post('/genieacs/bootstrap/install', checkPermission('services_manage'), serviceController.installGenieACSBootstrapPreset.bind(serviceController));
+    router.post('/genieacs/bootstrap/scan', checkPermission('services_manage'), serviceController.runGenieACSBootstrapScan.bind(serviceController));
+    router.get('/genieacs/bootstrap/lookup/:serialNumber', checkPermission('services_read'), serviceController.lookupGenieACSBootstrapCustomer.bind(serviceController));
+    router.post('/genieacs/bootstrap/provision/:serialNumber', checkPermission('services_manage'), serviceController.provisionGenieACSBootstrapDevice.bind(serviceController));
+
     router.get('/mac-vendor/:mac', checkAnyPermission(['services_read', 'customer_read']), serviceController.lookupMacVendor.bind(serviceController));
 
     // ==================== SMS OPERATIONS ====================

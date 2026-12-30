@@ -27,15 +27,9 @@ async function getAllSubBranchIds(prisma, branchId) {
     return allIds;
 }
 
-/**
- * Get the branch filter for Prisma queries based on user role and selected branch
- * @param {Object} req Express request object
- * @param {string} fieldName The name of the field to filter on (default: 'branchId')
- * @returns {Promise<Object|undefined>} The 'where' clause for branch filtering
- */
-async function getBranchFilter(req, fieldName = 'branchId') {
-    const roleName = (typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
-    const isGlobal = [
+function isGlobalUserContext({ role, branchId, userBranches } = {}) {
+    const roleName = (typeof role === 'string' ? role : role?.name || '').trim().toLowerCase();
+    const isGlobalNamedRole = [
         'administrator',
         'admin',
         'super admin',
@@ -45,9 +39,37 @@ async function getBranchFilter(req, fieldName = 'branchId') {
         'isp admin',
         'global',
         'global manager'
-    ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
+    ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_') || roleName.includes('global');
+
+    if (isGlobalNamedRole) return true;
+
+    // Users created with "No Primary Branch (Global / All Branches)" and no assigned branches
+    // have global visibility unless their role is explicitly customer or branch/field-scoped.
+    const hasNoBranchScope = !branchId && (!Array.isArray(userBranches) || userBranches.length === 0);
+    const isExplicitBranchOrCustomerRole =
+        roleName === 'customer' ||
+        roleName.startsWith('branch ') ||
+        roleName.startsWith('branch_') ||
+        roleName.includes('field staff') ||
+        roleName.includes('field_staff');
+
+    return hasNoBranchScope && !isExplicitBranchOrCustomerRole;
+}
+
+/**
+ * Get the branch filter for Prisma queries based on user role and selected branch
+ * @param {Object} req Express request object
+ * @param {string} fieldName The name of the field to filter on (default: 'branchId')
+ * @returns {Promise<Object|undefined>} The 'where' clause for branch filtering
+ */
+async function getBranchFilter(req, fieldName = 'branchId') {
+    const isGlobal = isGlobalUserContext({
+        role: req.user?.role,
+        branchId: req.user?.branchId,
+        userBranches: req.user?.userBranches
+    });
                     
-    // If user has global access (Admin, Global Manager, Global Technical, Global Support, Global Marketing),
+    // If user has global access (Admin, Global roles, or unscoped non-branch user),
     // they see all data across all branches by default.
     if (isGlobal) {
         return undefined;
@@ -137,6 +159,7 @@ async function getBranchCustomerFilter(req) {
 
 module.exports = {
     getAllSubBranchIds,
+    isGlobalUserContext,
     getBranchFilter,
     getBranchCustomerFilter,
     getResellerBranchContext

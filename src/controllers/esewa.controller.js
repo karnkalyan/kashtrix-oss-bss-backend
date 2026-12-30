@@ -1982,7 +1982,28 @@ const listTransactions = async (req, res, next) => {
           { requestId: { contains: search } },
           { customerUniqueId: { contains: search } },
           { eSewaTransactionCode: { contains: search } },
-          { referenceCode: { contains: search } }
+          { referenceCode: { contains: search } },
+          {
+            customer: {
+              connectionUsers: {
+                some: {
+                  username: { contains: search },
+                  isDeleted: false
+                }
+              }
+            }
+          },
+          {
+            customer: {
+              lead: {
+                OR: [
+                  { firstName: { contains: search } },
+                  { lastName: { contains: search } },
+                  { phoneNumber: { contains: search } }
+                ]
+              }
+            }
+          }
         ]
       } : {})
     };
@@ -1990,7 +2011,16 @@ const listTransactions = async (req, res, next) => {
       req.prisma.eSewaTokenPayment.findMany({
         where,
         include: {
-          customer: { include: { lead: { select: { firstName: true, lastName: true, phoneNumber: true, email: true } } } },
+          customer: {
+            include: {
+              lead: { select: { firstName: true, lastName: true, phoneNumber: true, email: true } },
+              connectionUsers: {
+                where: { isDeleted: false },
+                orderBy: [{ isActive: 'desc' }, { createdAt: 'desc' }],
+                select: { username: true, isActive: true }
+              }
+            }
+          },
           branch: { select: { id: true, name: true } }
         },
         orderBy: { createdAt: 'desc' },
@@ -2006,13 +2036,19 @@ const listTransactions = async (req, res, next) => {
     return res.json({
       success: true,
       serviceEnabled: Boolean(esewaService?.isEnabled && esewaService?.isActive),
-      transactions: transactions.map(payment => ({
-        ...payment,
-        gatewayMode: payment.packageDetails?.source === 'EPAY_V2' || String(payment.requestId).startsWith('ISP-') ? 'eSewa ePay' : 'eSewa Token',
-        customerName: `${payment.customer?.lead?.firstName || ''} ${payment.customer?.lead?.lastName || ''}`.trim() || payment.customerUniqueId,
-        customerPhone: payment.customer?.lead?.phoneNumber || null,
-        customerEmail: payment.customer?.lead?.email || null
-      })),
+      transactions: transactions.map(payment => {
+        const activeConn = (payment.customer?.connectionUsers || []).find(c => c.isActive) || payment.customer?.connectionUsers?.[0] || null;
+        const resolvedUsername = activeConn?.username || payment.customerUniqueId || null;
+        return {
+          ...payment,
+          gatewayMode: payment.packageDetails?.source === 'EPAY_V2' || String(payment.requestId).startsWith('ISP-') ? 'eSewa ePay' : 'eSewa Token',
+          username: resolvedUsername,
+          customerUsername: resolvedUsername,
+          customerName: `${payment.customer?.lead?.firstName || ''} ${payment.customer?.lead?.lastName || ''}`.trim() || payment.customerUniqueId,
+          customerPhone: payment.customer?.lead?.phoneNumber || null,
+          customerEmail: payment.customer?.lead?.email || null
+        };
+      }),
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) }
     });
   } catch (error) {

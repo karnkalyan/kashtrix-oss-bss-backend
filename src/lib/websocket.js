@@ -220,6 +220,34 @@ class WebSocketManager {
                 this.handleUnsubscribe(clientId, message);
                 break;
 
+            case 'noc:subscribe': {
+                client.subscriptions.add('noc');
+                this.sendToClient(clientId, 'noc:subscribed', {
+                    channel: 'noc',
+                    timestamp: new Date().toISOString()
+                });
+                try {
+                    const { getDashboard } = require('../services/network-operations.service');
+                    if (typeof getDashboard === 'function') {
+                        const snapshot = await getDashboard(prisma, { ispId: client.ispId || 1 });
+                        if (snapshot) {
+                            this.sendToClient(clientId, 'network-operations:snapshot', snapshot);
+                        }
+                    }
+                } catch (_) {
+                    // Snapshot push is best-effort; REST polling fallback remains active
+                }
+                break;
+            }
+
+            case 'noc:unsubscribe':
+                client.subscriptions.delete('noc');
+                this.sendToClient(clientId, 'noc:unsubscribed', {
+                    channel: 'noc',
+                    timestamp: new Date().toISOString()
+                });
+                break;
+
             case 'ping':
                 this.sendToClient(clientId, 'pong', { timestamp: new Date().toISOString() });
                 break;

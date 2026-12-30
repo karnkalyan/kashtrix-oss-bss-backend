@@ -19,6 +19,7 @@ module.exports = prisma => {
   router.post('/', canManage, controller.createAgent);
   router.get('/analytics', canRead, controller.getAnalytics);
   router.get('/workforce-live', canRead, controller.getWorkforceLive);
+  router.get('/workforce/live', canRead, controller.getWorkforceLive);
   router.post('/workforce-live/cycle', canRead, controller.triggerWorkforceCycle);
   router.get('/hr-org', canRead, controller.getHrOrgChart);
   router.post('/hire', canRead, controller.hireWorkspaceAgent);

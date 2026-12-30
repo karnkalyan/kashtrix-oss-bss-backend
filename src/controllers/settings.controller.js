@@ -2,6 +2,7 @@
  * Get all ISP settings
  */
 function isSystemAdmin(req) {
+    if (req.user?.isPlatformSuperAdmin) return true;
     const role = String(req.user?.role || '').toLowerCase();
     return role === 'administrator' || role === 'admin' || role === 'isp_admin' || role === 'isp admin' || role === 'super admin' || role.startsWith('global');
 }
@@ -66,16 +67,48 @@ async function getSettings(req, res, next) {
             where: { ispId }
         });
 
-        // Convert array to a key-value object for easier frontend use
-        const settingsObj = settings.reduce((acc, s) => {
-            acc[s.key] = s.value;
-            return acc;
-        }, {});
+        const ispSuffix = `_isp${ispId}`;
+        const settingsObj = {};
+        // First map suffixed ISP-scoped keys (e.g. timezone_isp2 -> timezone)
+        for (const s of settings) {
+            if (ispId && s.key.endsWith(ispSuffix)) {
+                const baseKey = s.key.slice(0, -ispSuffix.length);
+                if (baseKey && settingsObj[baseKey] === undefined) {
+                    settingsObj[baseKey] = s.value;
+                }
+            }
+        }
+        // Exact keys take precedence
+        for (const s of settings) {
+            settingsObj[s.key] = s.value;
+        }
 
         res.json(sanitizeSettingsForResponse(settingsObj));
     } catch (err) {
         next(err);
     }
+}
+
+async function upsertIspScopedSetting(prisma, ispId, key, value, description) {
+    const ispSuffix = `_isp${ispId}`;
+    const scopedKey = `${key}${ispSuffix}`;
+    const existingOwn = await prisma.ISPSettings.findFirst({
+        where: { ispId, key: { in: [key, scopedKey] } },
+        orderBy: { id: 'asc' }
+    });
+    if (existingOwn) {
+        return prisma.ISPSettings.update({
+            where: { id: existingOwn.id },
+            data: { value: String(value), ...(description !== undefined ? { description } : {}), updatedAt: new Date() }
+        });
+    }
+    const takenByOther = await prisma.ISPSettings.findUnique({ where: { key }, select: { id: true, ispId: true } });
+    const targetKey = takenByOther && Number(takenByOther.ispId) !== Number(ispId) ? scopedKey : key;
+    return prisma.ISPSettings.upsert({
+        where: { key: targetKey },
+        update: { value: String(value), ...(description !== undefined ? { description } : {}), ispId, updatedAt: new Date() },
+        create: { key: targetKey, value: String(value), description: description || null, ispId, updatedAt: new Date() }
+    });
 }
 
 /**
@@ -94,15 +127,11 @@ async function updateSetting(req, res, next) {
             return res.json({ key, skipped: true, message: 'Sensitive setting was left unchanged.' });
         }
 
-        const operations = normalizedSettings.map(setting =>
-            req.prisma.ISPSettings.upsert({
-                where: { key: setting.key },
-                update: { value: setting.value, description: setting.description, updatedAt: new Date() },
-                create: { key: setting.key, value: setting.value, description: setting.description, ispId, updatedAt: new Date() }
-            })
-        );
-
-        const [updated] = await req.prisma.$transaction(operations);
+        const results = [];
+        for (const setting of normalizedSettings) {
+            results.push(await upsertIspScopedSetting(req.prisma, ispId, setting.key, setting.value, setting.description));
+        }
+        const [updated] = results;
 
         if (normalizedSettings.some(s => s.key === 'defaultReadPermissions')) {
             const isAuthenticated = require('../middlewares/isAuthenticated');
@@ -127,16 +156,8 @@ async function batchUpdateSettings(req, res, next) {
         const ispId = req.ispId;
         const normalizedSettings = normalizeSettingsInput(Array.isArray(settings) ? settings : []);
 
-        const operations = normalizedSettings.map(s =>
-            req.prisma.ISPSettings.upsert({
-                where: { key: s.key }, // Note: key must be unique per ISP if we want this simple, or scoped
-                update: { value: String(s.value), description: s.description, updatedAt: new Date() },
-                create: { key: s.key, value: String(s.value), description: s.description, ispId, updatedAt: new Date() }
-            })
-        );
-
-        if (operations.length > 0) {
-            await req.prisma.$transaction(operations);
+        for (const s of normalizedSettings) {
+            await upsertIspScopedSetting(req.prisma, ispId, s.key, String(s.value), s.description);
         }
         if (normalizedSettings.some(s => s.key === 'defaultReadPermissions')) {
             const isAuthenticated = require('../middlewares/isAuthenticated');
@@ -494,11 +515,13 @@ async function saveKhaltiConfiguration(req, res, next) {
 
 async function getCalendarSystem(req, res, next) {
     try {
-        const setting = await req.prisma.ISPSettings.findFirst({
-            where: { ispId: req.ispId, key: 'defaultCalendarSystem' }
+        const rows = await req.prisma.ISPSettings.findMany({
+            where: { ispId: req.ispId, key: { in: ['defaultCalendarSystem', 'timezone'] } }
         });
-        const system = String(setting?.value || 'AD').toUpperCase() === 'BS' ? 'BS' : 'AD';
-        res.json({ system });
+        const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+        const system = String(map.defaultCalendarSystem || 'AD').toUpperCase() === 'BS' ? 'BS' : 'AD';
+        const timezone = String(map.timezone || 'Asia/Kathmandu').trim() || 'Asia/Kathmandu';
+        res.json({ system, timezone });
     } catch (err) { next(err); }
 }
 

@@ -15,7 +15,11 @@ async function main() {
     { name: 'drums_delete', menuName: 'drums' },
     { name: 'audit_log_read', menuName: 'audit_log' },
     { name: 'asterisk_read', menuName: 'asterisk' },
-    { name: 'asterisk_manage', menuName: 'asterisk' }
+    { name: 'asterisk_manage', menuName: 'asterisk' },
+    { name: 'inventory_usage_read', menuName: 'inventory' },
+    { name: 'inventory_usage_create', menuName: 'inventory' },
+    { name: 'inventory_usage_approve', menuName: 'inventory' },
+    { name: 'nav_inventory_usage', menuName: 'sidebar_access_networks' }
   ];
 
   for (const perm of requiredPermissions) {

@@ -12,6 +12,7 @@ const { GenieACSClient } = require('../../services/genieacs.service');
 const { AakashSmsClient } = require('../../services/akashsms.service');
 const { SparrowSmsClient } = require('../../services/sparrowsms.service');
 const { KashtrixSmsGatewayClient } = require('../../services/kashtrixSmsGatewayClient');
+const TwilioService = require('../../services/twilio.service');
 const { ExternalPaymentClient } = require('../../services/externalPayment.service');
 const { SERVICE_CODES, SERVICE_CATEGORIES } = require('../serviceConstants');
 const prisma = require('../../../prisma/client');
@@ -72,6 +73,9 @@ class ServiceFactory {
 
                 case SERVICE_CODES.KASHTRIX_SMS_GATEWAY:
                     return await KashtrixSmsGatewayClient.create(ispId);
+
+                case SERVICE_CODES.TWILIO:
+                    return await TwilioService.create(ispId, prismaClient);
 
                 case SERVICE_CODES.EXTERNAL_PAYMENT:
                     return await ExternalPaymentClient.create(ispId);
@@ -138,6 +142,9 @@ class ServiceFactory {
 
                 case SERVICE_CODES.KASHTRIX_SMS_GATEWAY:
                     return await KashtrixSmsGatewayClient.getServiceStatus(ispId);
+
+                case SERVICE_CODES.TWILIO:
+                    return await TwilioService.getServiceStatus(ispId, prismaClient);
 
                 case SERVICE_CODES.EXTERNAL_PAYMENT:
                     return await ExternalPaymentClient.getServiceStatus(ispId);
@@ -620,7 +627,7 @@ class ServiceFactory {
                 documentation: 'https://esewa.com.np'
             },
             GENIEACS: {
-                name: 'GenieACS',
+                name: 'TR-069 ACS',
                 category: 'ACS',
                 description: 'Auto Configuration Server for CPE devices',
                 icon: '🖥️',

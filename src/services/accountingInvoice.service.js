@@ -125,21 +125,44 @@ function isStandardItemName(name) {
   return n.includes('INTERNET') || n.includes('SUPPORT') || n.includes('NETTV') || n.includes('NET TV') || n.includes('CHARGE') || n.includes('INSTALLATION') || n.includes('DEPOSIT') || n.includes('WIRE');
 }
 
+function parseAccountingItemTaxFlags(item, fallbackTaxable = true, fallbackTsc = false) {
+  if (!item || typeof item !== 'object') {
+    return { isTaxable: fallbackTaxable, isTscApplicable: fallbackTsc };
+  }
+  const hasTaxField = Object.prototype.hasOwnProperty.call(item, 'Tax') || Object.prototype.hasOwnProperty.call(item, 'tax');
+  if (hasTaxField) {
+    const rawTax = item.Tax !== undefined ? item.Tax : item.tax;
+    const taxStr = rawTax !== null && rawTax !== undefined ? String(rawTax).trim().toUpperCase() : '';
+    if (!taxStr) {
+      return { isTaxable: false, isTscApplicable: false };
+    }
+    return {
+      isTaxable: taxStr.includes('VAT'),
+      isTscApplicable: taxStr.includes('TSC')
+    };
+  }
+  const hasExplicitBool =
+    item.IsTaxable !== undefined ||
+    item.IsTSCApplied !== undefined ||
+    item.IsExcisable !== undefined;
+  if (hasExplicitBool) {
+    return {
+      isTaxable: item.IsTaxable !== undefined ? Boolean(item.IsTaxable) : fallbackTaxable,
+      isTscApplicable: Boolean(item.IsTSCApplied ?? item.IsExcisable ?? fallbackTsc)
+    };
+  }
+  return { isTaxable: fallbackTaxable, isTscApplicable: fallbackTsc };
+}
+
 async function detectOrderIsRenewal(prisma, order) {
   if (!order) return false;
-  const matchesRenewPricing = Boolean(
-    Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
-    Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
-    Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
-    Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
-  );
-  if (matchesRenewPricing) return true;
   if (!order.customerId || !order.id) return false;
   const earlierNonZeroOrder = await prisma.customerOrderManagement.findFirst({
     where: {
       customerId: Number(order.customerId),
       isDeleted: false,
       isActive: true,
+      isPaid: true,
       id: { lt: Number(order.id) },
       totalAmount: { gt: 0 },
       NOT: { paymentId: 'CANCELLED' }
@@ -213,6 +236,29 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     );
   };
 
+  // Load custom addon prices early so estimateGross can accurately price package/recurring charges when Order.items is sparse
+  let customPrices = {};
+  try {
+    if (order.packagePrice?.addonPricesJson) {
+      customPrices = typeof order.packagePrice.addonPricesJson === 'string'
+        ? JSON.parse(order.packagePrice.addonPricesJson)
+        : (order.packagePrice.addonPricesJson || {});
+    }
+  } catch (_) {
+    customPrices = {};
+  }
+  const customPriceKeys = Object.keys(customPrices).map(Number).filter(n => Number.isFinite(n) && n > 0);
+  const resolvedCustomPrices = {};
+  if (customPriceKeys.length > 0) {
+    const originalCharges = await prisma.OneTimeCharge.findMany({
+      where: { id: { in: customPriceKeys } }
+    });
+    for (const oc of originalCharges) {
+      const cleanName = (oc.name || '').split(' (')[0].trim().toUpperCase();
+      resolvedCustomPrices[cleanName] = Number(customPrices[String(oc.id)]);
+    }
+  }
+
   const estimateGross = (itemsList) => {
     const mapped = itemsList.map(it => {
       const ref = String(it.referenceId || '').trim().toUpperCase();
@@ -223,7 +269,14 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       );
       const isTaxable = matched ? matched.isTaxable !== false : true;
       const isTsc = matched ? (matched.isTscApplicable === true || /internet/i.test(nameKey)) : /internet/i.test(nameKey);
-      const price = Number(it.itemPrice ?? it.amount ?? 0);
+      const resolvedVal = it.itemPrice !== undefined && it.itemPrice !== null
+        ? Number(it.itemPrice)
+        : (resolvedCustomPrices[nameKey] !== undefined
+          ? resolvedCustomPrices[nameKey]
+          : (it.id !== undefined && customPrices[String(it.id)] !== undefined
+            ? Number(customPrices[String(it.id)])
+            : Number(it.amount ?? 0)));
+      const price = Number.isFinite(resolvedVal) ? resolvedVal : 0;
       const tsc = isTsc ? price * tscRate : 0;
       const vat = isTaxable ? (price + tsc) * 0.13 : 0;
       return price + tsc + vat;
@@ -254,15 +307,28 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     ? baseOrderItems.filter(it => !isNonRecurringOrderItem(it))
     : baseOrderItems;
   let useRecurringOnly = isRenewalOrder;
+  let inferredRenewal = isRenewalOrder;
   if (!isTrial && expectedGross > 0 && recurringPkgCharges.length > 0) {
+    const renewAmt = Number(order.packagePrice?.renewAmountWithTax || 0);
+    const initAmt = Number(order.packagePrice?.initialTotalWithTax || 0);
+    const matchesPackageRenewAmt = renewAmt > 0 && Math.abs(renewAmt - expectedGross) <= 2 && (initAmt === 0 || Math.abs(initAmt - expectedGross) > 5);
+
     if (baseOrderItems.length > 0 && recurringOrderItems.length > 0 && recurringOrderItems.length < baseOrderItems.length) {
       const diffFull = Math.abs(estimateGross(baseOrderItems) - expectedGross);
       const diffRecurring = Math.abs(estimateGross(recurringOrderItems) - expectedGross);
       useRecurringOnly = diffRecurring <= diffFull;
+      if (useRecurringOnly) inferredRenewal = true;
     } else if (baseOrderItems.length === 0 && pkgCharges.length > recurringPkgCharges.length) {
       const diffFull = Math.abs(estimateGross(pkgCharges) - expectedGross);
       const diffRecurring = Math.abs(estimateGross(recurringPkgCharges) - expectedGross);
-      useRecurringOnly = isRenewalOrder ? diffRecurring <= diffFull + 1 : diffRecurring + 5 < diffFull && diffRecurring <= 2;
+      useRecurringOnly = isRenewalOrder
+        ? diffRecurring <= diffFull + 1
+        : ((diffRecurring + 5 < diffFull && diffRecurring <= 2) || matchesPackageRenewAmt);
+      if (useRecurringOnly) inferredRenewal = true;
+    } else if (baseOrderItems.length > 0 && recurringOrderItems.length === baseOrderItems.length && pkgCharges.length > recurringPkgCharges.length) {
+      if (matchesPackageRenewAmt || Math.abs(estimateGross(recurringPkgCharges) - expectedGross) <= 2) {
+        inferredRenewal = true;
+      }
     }
   }
 
@@ -285,6 +351,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
           ...matchedPkgCharge,
           name: hasDeviceDashPrefix ? (it.itemName || matchedPkgCharge.name) : (matchedPkgCharge.name || it.itemName),
           amount: Number(it.itemPrice || 0),
+          accountingBatchId: it.accountingBatchId ?? matchedPkgCharge.accountingBatchId ?? null,
           _fromOrderItem: true
         };
       }
@@ -296,6 +363,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
         isTaxable: true,
         isTscApplicable: String(it.itemName || '').toUpperCase().includes('INTERNET'),
         amount: Number(it.itemPrice || 0),
+        accountingBatchId: it.accountingBatchId ?? null,
         _fromOrderItem: true
       };
     });
@@ -324,21 +392,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     }
   }
 
-  // Map charges to itemsToUse using custom prices or charge amounts
-  const customPrices = order.packagePrice?.addonPricesJson ? JSON.parse(order.packagePrice.addonPricesJson) : {};
-
-  // Resolve original/custom charge IDs by name splits to handle "INTERNET (3000)" vs "INTERNET" mismatches!
-  const customPriceKeys = Object.keys(customPrices);
-  const resolvedCustomPrices = {};
-  if (customPriceKeys.length > 0) {
-    const originalCharges = await prisma.OneTimeCharge.findMany({
-      where: { id: { in: customPriceKeys.map(Number) } }
-    });
-    for (const oc of originalCharges) {
-      const cleanName = (oc.name || '').split(' (')[0].trim().toUpperCase();
-      resolvedCustomPrices[cleanName] = Number(customPrices[String(oc.id)]);
-    }
-  }
+  // Custom prices already loaded above for estimateGross and item mapping
 
   // Fetch Nepurix catalog items (cached per ISP for 5 minutes to avoid repeated 300KB+ downloads in bulk pushes)
   let nepurixItems = [];
@@ -371,7 +425,12 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       if (r?.id && r?.name) invNameById.set(Number(r.id), String(r.name).trim());
     }
   }
-  const resolveDeviceAccountingName = (dev) => {
+  const findNepurixExactByName = (name) => {
+    const target = cleanAccountingItemLabel(name || '').toUpperCase().trim();
+    if (!target || !Array.isArray(nepurixItems) || nepurixItems.length === 0) return null;
+    return nepurixItems.find(ni => String(ni.Name || '').toUpperCase().trim() === target) || null;
+  };
+  const resolveDeviceAccountingName = (dev, currentFinalName = null) => {
     if (!dev) return null;
     const candidates = [
       dev.accountingItemName,
@@ -381,10 +440,13 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     ].map(v => cleanAccountingItemLabel(v || '')).filter(Boolean);
     if (candidates.length === 0) return null;
     if (Array.isArray(nepurixItems) && nepurixItems.length > 0) {
-      const exactNepurix = candidates.find(c =>
-        nepurixItems.some(ni => String(ni.Name || '').toUpperCase().trim() === c.toUpperCase().trim())
-      );
+      const exactNepurix = candidates.find(c => Boolean(findNepurixExactByName(c)));
       if (exactNepurix) return exactNepurix;
+      // Do not overwrite an item that already matches Nepurix catalog (e.g. "Double Play Router Dual Band Router 5G")
+      // with an unrecognized local/branch device name (e.g. "Chakmake-ONT").
+      if (currentFinalName && findNepurixExactByName(currentFinalName)) {
+        return null;
+      }
     }
     return candidates[0];
   };
@@ -420,9 +482,11 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       }
     }
 
+    let resolvedBatchId = charge.accountingBatchId ? Number(charge.accountingBatchId) : null;
     if (cType === 'DROP_WIRE' || /drop\s*wire/i.test(charge.name || '') || String(charge.referenceId || '').toUpperCase() === 'INT-DW') {
       const dwDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
-      const dwName = resolveDeviceAccountingName(dwDev);
+      if (!resolvedBatchId && dwDev?.accountingBatchId) resolvedBatchId = Number(dwDev.accountingBatchId);
+      const dwName = resolveDeviceAccountingName(dwDev, finalName);
       if (dwName) {
         finalName = cleanAccountingItemLabel(dwName);
         hasSelectedInventoryName = true;
@@ -430,14 +494,16 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     } else if (cType === 'ONT' || /\bont\b/i.test(charge.name || '') || cType === 'ROUTER' || /router/i.test(charge.name || '') || String(charge.referenceId || '').toUpperCase() === 'INT-DR') {
       const ontDev = devices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || '').toUpperCase()))
         || devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
-      const ontName = resolveDeviceAccountingName(ontDev);
+      if (!resolvedBatchId && ontDev?.accountingBatchId) resolvedBatchId = Number(ontDev.accountingBatchId);
+      const ontName = resolveDeviceAccountingName(ontDev, finalName);
       if (ontName) {
         finalName = cleanAccountingItemLabel(ontName);
         hasSelectedInventoryName = true;
       }
     } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(charge.name || '')) {
       const stbDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
-      const stbName = resolveDeviceAccountingName(stbDev);
+      if (!resolvedBatchId && stbDev?.accountingBatchId) resolvedBatchId = Number(stbDev.accountingBatchId);
+      const stbName = resolveDeviceAccountingName(stbDev, finalName);
       if (stbName) {
         finalName = cleanAccountingItemLabel(stbName);
         hasSelectedInventoryName = true;
@@ -482,11 +548,23 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       }
 
       if (match) {
-        // Prioritize logical OR combining so demo sandbox mismatch flags do not disable taxes.
-        if (match.IsTaxable !== undefined) finalIsTaxable = match.IsTaxable === true || finalIsTaxable;
-        if (match.IsExcisable !== undefined) finalIsTscApplicable = match.IsExcisable === true || finalIsTscApplicable;
-        console.log(`[ACCOUNTING ITEM] "${finalName}" Nepurix match: IsTaxable=${match.IsTaxable}, IsExcisable=${match.IsExcisable} => final: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);
+        const parsedTax = parseAccountingItemTaxFlags(match, finalIsTaxable, finalIsTscApplicable);
+        finalIsTaxable = parsedTax.isTaxable || finalIsTaxable;
+        finalIsTscApplicable = parsedTax.isTscApplicable || finalIsTscApplicable;
+        console.log(`[ACCOUNTING ITEM] "${finalName}" Nepurix match: Tax=${match.Tax ?? null}, IsTaxable=${match.IsTaxable}, IsExcisable=${match.IsExcisable} => final: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);
       }
+
+      return {
+        itemName: finalName,
+        referenceId: charge.referenceId || null,
+        itemPrice: customVal !== undefined ? Number(customVal) : Number(charge.amount || 0),
+        isTaxable: finalIsTaxable,
+        isTscApplicable: finalIsTscApplicable,
+        allowDiscount: finalAllowDiscount,
+        quantity: 1,
+        batchId: Number.isInteger(resolvedBatchId) && resolvedBatchId > 0 ? resolvedBatchId : null,
+        accountingItemId: match?.Id != null ? String(match.Id) : (charge.accountingItemId ? String(charge.accountingItemId) : null)
+      };
     }
 
     return {
@@ -496,7 +574,9 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       isTaxable: finalIsTaxable,
       isTscApplicable: finalIsTscApplicable,
       allowDiscount: finalAllowDiscount,
-      quantity: 1
+      quantity: 1,
+      batchId: Number.isInteger(resolvedBatchId) && resolvedBatchId > 0 ? resolvedBatchId : null,
+      accountingItemId: charge.accountingItemId ? String(charge.accountingItemId) : null
     };
   });
 
@@ -548,6 +628,10 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     });
   }
 
+  Object.defineProperty(itemsToUse, '_isRenewalOrder', {
+    value: Boolean(inferredRenewal),
+    enumerable: false
+  });
   return itemsToUse;
 }
 
@@ -594,17 +678,129 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
   const allocation = allocateOrderDiscountWithGuard(itemsToUse, order, tscRate, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
 
-  const detail = allocation.lines.map(line => ({
-    item: line.itemName,
-    quantity: line.quantity || 1,
-    rate: line.rate,
-    basicAmount: line.basicAmount,
-    discountAmount: line.discountAmount > 0 ? line.discountAmount : null,
-    amount: line.newAmount,
-    tax: taxName(line.isTaxable !== false, line.isTscApplicable === true)
-  })).filter(d => d.rate > 0 || isTrial);
+  // Resolve any missing batchId from local InventoryItemBatch cache, and live-fetch from accounting service if still missing
+  const missingBatchLines = allocation.lines.filter(l => !l.batchId);
+  const batchFallbackByAccId = new Map();
+  const batchFallbackByName = new Map();
+  if (missingBatchLines.length > 0 && prisma?.inventoryItemBatch) {
+    const accIds = [...new Set(missingBatchLines.map(l => l.accountingItemId).filter(Boolean).map(String))];
+    const names = [...new Set(missingBatchLines.map(l => l.itemName).filter(Boolean).map(String))];
+    const candidateBatches = (accIds.length || names.length)
+      ? await prisma.inventoryItemBatch.findMany({
+          where: {
+            ispId: Number(ispId),
+            stockQty: { gt: 0 },
+            OR: [
+              ...(accIds.length ? [{ accountingItemId: { in: accIds } }] : []),
+              ...(names.length ? [{ itemName: { in: names } }] : [])
+            ]
+          },
+          orderBy: [{ accountingBatchId: 'asc' }],
+          select: { accountingBatchId: true, accountingItemId: true, itemName: true }
+        }).catch(() => [])
+      : [];
+    for (const cb of candidateBatches) {
+      if (cb.accountingItemId && !batchFallbackByAccId.has(String(cb.accountingItemId))) {
+        batchFallbackByAccId.set(String(cb.accountingItemId), Number(cb.accountingBatchId));
+      }
+      const nKey = String(cb.itemName || '').trim().toLowerCase();
+      if (nKey && !batchFallbackByName.has(nKey)) {
+        batchFallbackByName.set(nKey, Number(cb.accountingBatchId));
+      }
+    }
 
-  const subTotal = allocation.subTotal;
+    // Live fallback via accounting item-batch endpoint (cached in memory for 10 min per ISP+ItemId)
+    if (service?.client?.itemBatch?.list) {
+      if (!global.__accountingItemBatchCache) global.__accountingItemBatchCache = new Map();
+      const missingAccIds = accIds.filter((aid) => !batchFallbackByAccId.has(aid));
+      for (const aid of missingAccIds) {
+        const cacheKey = `${ispId}:${aid}`;
+        const cached = global.__accountingItemBatchCache.get(cacheKey);
+        if (cached && (Date.now() - cached.ts) < 10 * 60 * 1000) {
+          if (cached.batchId) batchFallbackByAccId.set(aid, cached.batchId);
+          continue;
+        }
+        try {
+          const resp = await service.client.itemBatch.list(aid);
+          const list = Array.isArray(resp)
+            ? resp
+            : (Array.isArray(resp?.Data) ? resp.Data : (Array.isArray(resp?.data) ? resp.data : []));
+          const firstRow = list.find((r) => Number(r?.StockQty ?? r?.stockQty ?? 1) > 0) || list[0];
+          const firstBId = firstRow ? Number(firstRow.BatchId ?? firstRow.batchId ?? firstRow.Id ?? firstRow.id) : null;
+          const validBId = Number.isInteger(firstBId) && firstBId > 0 ? firstBId : null;
+          global.__accountingItemBatchCache.set(cacheKey, { ts: Date.now(), batchId: validBId });
+          if (validBId) {
+            batchFallbackByAccId.set(aid, validBId);
+            // Persist to local OneTimeCharge / InventoryItemBatch for future fast lookups
+            const lineMatch = missingBatchLines.find((l) => String(l.accountingItemId) === aid);
+            await prisma.oneTimeCharge.updateMany({
+              where: {
+                ispId: Number(ispId),
+                isDeleted: false,
+                OR: [
+                  { accountingItemId: aid },
+                  ...(lineMatch?.itemName ? [{ name: lineMatch.itemName }] : [])
+                ]
+              },
+              data: { accountingItemId: aid, accountingBatchId: validBId }
+            }).catch(() => {});
+            await prisma.inventoryItemBatch.upsert({
+              where: {
+                ispId_accountingProvider_accountingBatchId: {
+                  ispId: Number(ispId),
+                  accountingProvider: String(service.code || 'NEPURIX'),
+                  accountingBatchId: validBId
+                }
+              },
+              update: {
+                accountingItemId: aid,
+                itemName: String(firstRow?.Item || lineMatch?.itemName || '').trim() || null,
+                batchNo: firstRow?.BatchNo ? String(firstRow.BatchNo).trim() : null,
+                stockQty: Number(firstRow?.StockQty ?? 1),
+                lastSyncedAt: new Date()
+              },
+              create: {
+                ispId: Number(ispId),
+                accountingItemId: aid,
+                accountingBatchId: validBId,
+                accountingProvider: String(service.code || 'NEPURIX'),
+                itemName: String(firstRow?.Item || lineMatch?.itemName || '').trim() || null,
+                batchNo: firstRow?.BatchNo ? String(firstRow.BatchNo).trim() : null,
+                stockQty: Number(firstRow?.StockQty ?? 1),
+                status: 'IN_STOCK',
+                lastSyncedAt: new Date()
+              }
+            }).catch(() => {});
+          }
+        } catch (_) {
+          global.__accountingItemBatchCache.set(cacheKey, { ts: Date.now(), batchId: null });
+        }
+      }
+    }
+  }
+
+  const detail = allocation.lines.map(line => {
+    const qty = line.quantity || 1;
+    const netLineAmount = round(line.newAmount);
+    const netUnitRate = qty > 1 ? round(netLineAmount / qty) : netLineAmount;
+    const resolvedBatchId =
+      (Number.isInteger(Number(line.batchId)) && Number(line.batchId) > 0 ? Number(line.batchId) : null) ||
+      (line.accountingItemId ? batchFallbackByAccId.get(String(line.accountingItemId)) : null) ||
+      batchFallbackByName.get(String(line.itemName || '').trim().toLowerCase()) ||
+      null;
+    return {
+      item: line.itemName,
+      ...(resolvedBatchId ? { batchId: resolvedBatchId } : {}),
+      quantity: qty,
+      rate: netUnitRate,
+      basicAmount: netLineAmount,
+      discountAmount: null,
+      amount: netLineAmount,
+      tax: taxName(line.isTaxable !== false, line.isTscApplicable === true)
+    };
+  }).filter(d => d.rate > 0 || d.amount > 0 || isTrial);
+
+  const subTotal = round(allocation.netSubTotal);
   const effectiveDiscount = allocation.totalPreTaxDiscount;
   const netSubTotal = allocation.netSubTotal;
   const taxableAmount = allocation.taxableAmount;
@@ -646,7 +842,9 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
       finTag: branchNode.accountingFinTag || branchNode.name
     });
   }
-  const isRenewalConnection = await detectOrderIsRenewal(prisma, order);
+  const isRenewalConnection = rawItemsToUse?._isRenewalOrder !== undefined
+    ? Boolean(rawItemsToUse._isRenewalOrder) || await detectOrderIsRenewal(prisma, order)
+    : await detectOrderIsRenewal(prisma, order);
   finTagDetail.push({
     category: 'Connection Type',
     finTag: isRenewalConnection ? 'Renew' : 'New Connection'
@@ -676,7 +874,7 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     remarks: `Invoice of ${radiusUsername || order.customer?.customerUniqueId} - ${order.invoiceId || order.id}${packageLabel ? ` (${packageLabel})` : ''}`,
     subTotal,
     taxableAmount,
-    discount: effectiveDiscount > 0 ? effectiveDiscount : null,
+    discount: null,
     netAmount: finalNetAmount,
     package: packageLabel || packageName,
     packageAmount: finalNetAmount,
@@ -742,8 +940,23 @@ function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAll
   };
 }
 
+function isCancelledOrder(order) {
+  if (!order) return true;
+  if (order.isDeleted === true || order.isActive === false) return true;
+  const payUpper = String(order.paymentId || '').trim().toUpperCase();
+  if (payUpper === 'CANCELLED' || payUpper.includes('CANCEL')) return true;
+  if (Array.isArray(order.items) && order.items.some(it => String(it?.referenceId || '').trim().toUpperCase() === 'CANCELLED' || /^cancelled:/i.test(String(it?.itemName || '').trim()))) {
+    return true;
+  }
+  return false;
+}
+
 async function syncOrderToAccounting(prisma, ispId, orderId) {
   const order = await loadOrder(prisma, ispId, orderId);
+  if (isCancelledOrder(order)) {
+    console.log(`[ACCOUNTING SYNC] Skipped cancelled order #${order?.id || orderId}`);
+    return { skipped: true, reason: 'Cancelled invoice cannot be synced to accounting' };
+  }
   const isCreditOrder = String(order?.paymentId || '').trim().toUpperCase().includes('CREDIT');
   if (!order || (!order.isPaid && !isCreditOrder) || !order.items.length) return null;
   if (order.accountingInvoiceId) return { provider: order.accountingProvider, id: order.accountingInvoiceId, url: order.accountingInvoiceUrl };
@@ -752,6 +965,33 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
   if (!resolveCustomerResellerAccountingSync(order.customer)) {
     console.log(`[ACCOUNTING SYNC] Skipped order #${order.id} (resellerSyncToAccounting=false)`);
     return { skipped: true, reason: 'Accounting sync is disabled for this Reseller branch' };
+  }
+
+  // Respect System Settings: skip 100% Discount & 100% Settlement invoices by default (only send if explicitly enabled)
+  const [fullDiscountSetting, fullSettlementSetting] = await Promise.all([
+    prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'syncFullDiscountInvoicesToAccounting' }, select: { value: true } }).catch(() => null),
+    prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'syncFullSettlementInvoicesToAccounting' }, select: { value: true } }).catch(() => null)
+  ]);
+  const allowFullDiscountSync = String(fullDiscountSetting?.value || 'false').toLowerCase() === 'true';
+  const allowFullSettlementSync = String(fullSettlementSetting?.value || 'false').toLowerCase() === 'true';
+
+  const payIdUpper = String(order.paymentId || '').trim().toUpperCase();
+  const isFullSettlementOrder =
+    payIdUpper.includes('FULL_SETTLE') ||
+    payIdUpper.includes('SETTLE_100') ||
+    (Array.isArray(order.items) && order.items.some(it => String(it?.referenceId || '').trim().toUpperCase().includes('FULL_SETTLE')));
+  const isFullDiscountOrder =
+    Number(order.totalAmount || 0) <= 0 ||
+    payIdUpper.includes('DISCOUNT_100') ||
+    payIdUpper.includes('100_DISCOUNT');
+
+  if (isFullSettlementOrder && !allowFullSettlementSync) {
+    console.log(`[ACCOUNTING SYNC] Skipped 100% settled invoice #${order.id} (syncFullSettlementInvoicesToAccounting=false)`);
+    return { skipped: true, reason: '100% Settled invoices are excluded from Accounting sync in System Settings' };
+  }
+  if (isFullDiscountOrder && !allowFullDiscountSync) {
+    console.log(`[ACCOUNTING SYNC] Skipped 100% discounted/zero invoice #${order.id} (syncFullDiscountInvoicesToAccounting=false)`);
+    return { skipped: true, reason: '100% Discounted / zero-amount invoices are excluded from Accounting sync in System Settings' };
   }
 
   // Respect System Setting: syncFirstInvoiceToAccounting (default true)
@@ -767,7 +1007,8 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
         isDeleted: false,
         isActive: true,
         isPaid: true,
-        totalAmount: { gt: 0 }
+        totalAmount: { gt: 0 },
+        OR: [{ paymentId: null }, { NOT: { paymentId: { contains: 'CANCEL' } } }]
       }
     }).catch(() => 0);
     if (earlierPaidCount === 0) {
@@ -803,12 +1044,34 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
       : buildTshulPayload(order, itemsToUse, tscPct, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
 
     console.log(`[ACCOUNTING SYNC] Creating invoice on ${service.code} with payload:`, JSON.stringify(payload));
-    const result = await service.client.sales.create(payload);
-    apiResult = result ?? null;
-
-    if (result && result.Error) {
-      console.error(`[ACCOUNTING SYNC ERROR] ${service.code} API error:`, result.Error);
-      throw new Error(`Nepurix API Error: ${result.Error}`);
+    let result = null;
+    const maxDeadlockRetries = 3;
+    for (let attempt = 0; attempt <= maxDeadlockRetries; attempt++) {
+      try {
+        result = await service.client.sales.create(payload);
+        apiResult = result ?? null;
+        if (result && result.Error) {
+          const errStr = String(result.Error);
+          if (/deadlock|lock resources|rerun the transaction/i.test(errStr) && attempt < maxDeadlockRetries) {
+            const delayMs = (attempt + 1) * 800 + Math.floor(Math.random() * 400);
+            console.warn(`[ACCOUNTING SYNC] Deadlock detected on attempt ${attempt + 1} for order ${order.id}, retrying in ${delayMs}ms...`);
+            await new Promise((r) => setTimeout(r, delayMs));
+            continue;
+          }
+          console.error(`[ACCOUNTING SYNC ERROR] ${service.code} API error:`, result.Error);
+          throw new Error(`Nepurix API Error: ${result.Error}`);
+        }
+        break;
+      } catch (createErr) {
+        const msg = String(createErr?.message || createErr || '');
+        if (/deadlock|lock resources|rerun the transaction/i.test(msg) && attempt < maxDeadlockRetries) {
+          const delayMs = (attempt + 1) * 800 + Math.floor(Math.random() * 400);
+          console.warn(`[ACCOUNTING SYNC] Deadlock exception on attempt ${attempt + 1} for order ${order.id}, retrying in ${delayMs}ms...`);
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+        throw createErr;
+      }
     }
 
     const data = result?.Data || result?.data || result || {};
@@ -949,6 +1212,9 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
   const order = await loadOrder(prisma, ispId, orderRow.id);
   if (!order) {
     throw new Error(`Order #${orderRow.id} could not be loaded`);
+  }
+  if (isCancelledOrder(order)) {
+    throw new Error(`Order #${order.id} is cancelled and cannot be synced/updated in accounting`);
   }
 
   const targetAccountingId = accountingInvoiceId
@@ -1526,6 +1792,7 @@ async function getCustomerAccountingProfile(prisma, ispId, customerId) {
 
 module.exports = {
   taxName,
+  parseAccountingItemTaxFlags,
   resolveCustomerReseller,
   formatPaymentModeLabel,
   getEnabledAccountingClient,

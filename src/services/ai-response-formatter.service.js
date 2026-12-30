@@ -904,8 +904,8 @@ function formatAiOperationResponse({ operation, message = '' }) {
   if (op === 'applyGenieAcsMultiVendorAuth') {
     return {
       content: data.updated
-        ? `Updated GenieACS \`cwmp.connectionRequestAuth\` to multi-vendor mode (\`${data.cwmpConnectionRequestAuth}\`) and enabled \`ConnectionRequestUsername\`/\`Password\` in \`inform\` provision (Approval #${data.verifiedApprovalId}).`
-        : 'GenieACS config update did not complete.',
+        ? `Updated ACS \`cwmp.connectionRequestAuth\` to multi-vendor mode (\`${data.cwmpConnectionRequestAuth}\`) and enabled \`ConnectionRequestUsername\`/\`Password\` in \`inform\` provision (Approval #${data.verifiedApprovalId}).`
+        : 'ACS config update did not complete.',
       widgets: []
     };
   }
@@ -930,21 +930,29 @@ function formatAiOperationResponse({ operation, message = '' }) {
     };
   }
   if (op === 'makeVoipCall') {
+    const ok = Boolean(data.dialed || data.scheduled);
     return {
-      content: data.dialed
-        ? `Placing call to **${data.destination}** from your extension **${data.fromExtension}** via **${data.provider || 'ASTERISK'}** (${data.dialMethod === 'SIP_SOFTPHONE' ? 'SIP Softphone Dialer' : data.dialMethod || 'PBX'}).`
-        : `Could not dial **${data.destination || 'target'}**: ${data.error || 'Call initiation failed.'}`,
+      content: data.scheduled
+        ? `⏰ Scheduled real AI voice call to **${data.customerName ? `${data.customerName} (${data.destination})` : data.destination}** for **${data.scheduledForLocal}** (local time). Objective: _${data.aiObjective || 'collect feedback'}_.${Array.isArray(data.emailReportTo) && data.emailReportTo.length ? ` The call feedback report will be emailed automatically to **${data.emailReportTo.join(', ')}** once finished.` : ''}`
+        : data.dialed
+          ? (data.talkMode === 'ai'
+            ? `📞 Calling **${data.customerName ? `${data.customerName} (${data.destination})` : data.destination}** from extension **${data.fromExtension}**. When the customer answers, the **AI voice agent will talk to them** about: _${data.aiObjective || 'service feedback'}_. I'll post the real result here${Array.isArray(data.emailReportTo) && data.emailReportTo.length ? ` and email **${data.emailReportTo.join(', ')}**` : ''} when the call ends.`
+            : `Placing call to **${data.destination}** from your extension **${data.fromExtension}** via **${data.provider || 'ASTERISK'}** (${data.dialMethod === 'SIP_SOFTPHONE' ? 'SIP Softphone Dialer' : data.dialMethod || 'PBX'}). You will talk to the customer on the softphone.`)
+          : `Could not dial **${data.destination || 'target'}**: ${data.error || 'Call initiation failed.'}`,
       widgets: [{
         type: 'detail',
         title: `VoIP Call · ${data.fromExtension || 'Ext'} → ${data.destination || '—'}`,
-        badge: { label: data.dialed ? (data.callState || 'CALLING') : 'FAILED', tone: data.dialed ? 'success' : 'danger' },
+        badge: { label: ok ? (data.callState || (data.scheduled ? 'SCHEDULED' : 'CALLING')) : 'FAILED', tone: ok ? 'success' : 'danger' },
         fields: [
           { label: 'Default VoIP', value: data.provider || 'ASTERISK' },
           { label: 'Dial Method', value: data.dialMethod || 'SIP_SOFTPHONE' },
           { label: 'Caller Extension', value: data.fromExtension || '—' },
           { label: 'Destination', value: data.destination || '—' },
-          { label: 'PBX Host', value: data.pbxHost || '—' },
-          ...(data.callId ? [{ label: 'Call ID', value: data.callId }] : [])
+          ...(data.scheduledForLocal ? [{ label: 'Scheduled Time (Local)', value: data.scheduledForLocal }] : []),
+          ...(Array.isArray(data.emailReportTo) && data.emailReportTo.length ? [{ label: 'Email Report To', value: data.emailReportTo.join(', ') }] : []),
+          ...(data.pbxHost ? [{ label: 'PBX Host', value: data.pbxHost }] : []),
+          ...(data.callId ? [{ label: 'Call ID', value: data.callId }] : []),
+          ...(data.scheduleId ? [{ label: 'Schedule ID', value: data.scheduleId }] : [])
         ]
       }]
     };
@@ -1023,7 +1031,7 @@ function formatAiOperationResponse({ operation, message = '' }) {
         title: `ACS & ${cohort.cohortFilter || 'ONT'} Cohort Diagnostic`,
         items: [
           { label: `${cohort.cohortFilter || 'Cohort'} Online`, value: `${cohort.cohortOnlineCount ?? 0}/${cohort.cohortTotal ?? 0}`, tone: (cohort.cohortOnlineCount || 0) > 0 ? 'info' : 'danger' },
-          { label: 'GenieACS NBI', value: genie.tcpReachable ? 'REACHABLE' : 'UNREACHABLE', tone: genie.tcpReachable ? 'success' : 'danger' },
+          { label: 'ACS NBI', value: genie.tcpReachable ? 'REACHABLE' : 'UNREACHABLE', tone: genie.tcpReachable ? 'success' : 'danger' },
           { label: 'ACS SSH', value: ssh.executed ? 'CONNECTED' : (ssh.tcpReachable ? 'TCP OPEN' : 'UNREACHABLE'), tone: ssh.executed ? 'success' : 'warning' }
         ]
       }]
@@ -1115,7 +1123,7 @@ function formatAiOperationResponse({ operation, message = '' }) {
   }
   if (op === 'updateTr069WifiSsid') {
     return {
-      content: `Wi-Fi SSID #${data.ssidIndex || 1} on **${data.serialNumber}** has been queued to update to **${data.ssidName}** via GenieACS.`,
+      content: `Wi-Fi SSID #${data.ssidIndex || 1} on **${data.serialNumber}** has been queued to update to **${data.ssidName}** via ACS.`,
       widgets: [{
         type: 'detail',
         title: `Wi-Fi Update Queued · ${data.serialNumber}`,

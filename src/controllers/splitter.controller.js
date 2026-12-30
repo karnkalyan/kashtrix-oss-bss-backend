@@ -470,29 +470,10 @@ async function createSplitter(req, res, next) {
         });
       }
 
-      // If connected to OLT, update service board usage
+      // If connected to OLT, recalculate OLT & service board unique port usage safely
       if (connectedServiceBoard?.oltId && connectedServiceBoard.boardPort) {
-        const [frame, slot, port] = connectedServiceBoard.boardPort.split('/').map(Number);
-
-        await prisma.serviceBoard.updateMany({
-          where: {
-            oltId: parseInt(connectedServiceBoard.oltId),
-            slot: slot
-          },
-          data: {
-            usedPorts: { increment: 1 },
-            availablePorts: { decrement: 1 }
-          }
-        });
-
-        // Also update OLT port usage
-        await prisma.oLT.update({
-          where: { id: parseInt(connectedServiceBoard.oltId) },
-          data: {
-            usedPorts: { increment: 1 },
-            availablePorts: { decrement: 1 }
-          }
-        });
+        const { recalculateOltPortUsage } = require('./olt.controller');
+        await recalculateOltPortUsage(prisma, parseInt(connectedServiceBoard.oltId));
       }
 
       return newSplitter;

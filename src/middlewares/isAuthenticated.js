@@ -11,6 +11,22 @@ if (!process.env.ACCESS_SECRET) {
 const ACCESS_SECRET = process.env.ACCESS_SECRET;
 
 // Cache defaultReadPermissions setting per ISP for 15 seconds (invalidated on settings update)
+// Cache all system permission names for Platform Super Admin default full access (60s)
+let ALL_PERMISSION_NAMES_CACHE = { names: null, expiresAt: 0 };
+async function getAllPermissionNames(prisma) {
+  if (ALL_PERMISSION_NAMES_CACHE.names && Date.now() < ALL_PERMISSION_NAMES_CACHE.expiresAt) {
+    return ALL_PERMISSION_NAMES_CACHE.names;
+  }
+  try {
+    const rows = await prisma.permission.findMany({ select: { name: true } });
+    const names = rows.map((r) => r.name).filter(Boolean);
+    ALL_PERMISSION_NAMES_CACHE = { names, expiresAt: Date.now() + 60 * 1000 };
+    return names;
+  } catch (_) {
+    return ALL_PERMISSION_NAMES_CACHE.names || [];
+  }
+}
+
 const DEFAULT_READ_PERM_CACHE = new Map();
 const DEFAULT_READ_PERM_TTL_MS = 15 * 1000;
 
@@ -79,6 +95,7 @@ const isAuthenticatedMiddleware = (prisma) => {
         departmentId: true,
         status: true,
         isDeleted: true,
+        isPlatformSuperAdmin: true,
         yeastarExt: true,
         customerId: true,
         department: {
@@ -137,19 +154,15 @@ const isAuthenticatedMiddleware = (prisma) => {
     const parsedHeaderBranchId = headerBranchId && !isExplicitAll ? parseInt(headerBranchId) : null;
     let selectedBranchId = !isNaN(parsedHeaderBranchId) && parsedHeaderBranchId ? parsedHeaderBranchId : user.branchId;
 
-    // Only global roles bypass branch restrictions; non-global roles (e.g. Branch Support) are always branch-scoped
+    // Global roles and unscoped users (No Primary Branch + no assigned branches, except customer/branch/field roles) bypass branch restrictions
+    const { isGlobalUserContext } = require('../utils/branchHelper');
     const roleName = user.role?.name?.trim().toLowerCase() || '';
-    const isGlobal = [
-      'administrator',
-      'admin',
-      'super admin',
-      'superadmin',
-      'super_admin',
-      'isp_admin',
-      'isp admin',
-      'global',
-      'global manager'
-    ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
+    const isPlatformSuperAdmin = Boolean(user.isPlatformSuperAdmin);
+    const isGlobal = isPlatformSuperAdmin || isGlobalUserContext({
+      role: user.role,
+      branchId: user.branchId,
+      userBranches: user.userBranches
+    });
     const isAllAccess = isGlobal;
     if (isAllAccess && (isExplicitAll || !parsedHeaderBranchId || isNaN(parsedHeaderBranchId))) {
       selectedBranchId = null;
@@ -200,17 +213,48 @@ const isAuthenticatedMiddleware = (prisma) => {
       selectedBranchId = user.branchId || user.userBranches?.[0]?.branchId || null;
     }
 
-    const resolvedPermissions = computeEffectivePermissions(user.role?.permissions, user.userPermissions);
+    const resolvedPermissions = computeEffectivePermissions(
+      user.role?.permissions,
+      isPlatformSuperAdmin ? [] : user.userPermissions
+    );
+
+    let platformDisabledPermissions = [];
+    if (!isPlatformSuperAdmin && user.ispId) {
+      try {
+        const { getStoredCustomizationCached } = require('../controllers/platformCustomization.controller');
+        const cfg = await getStoredCustomizationCached(prisma, user.ispId);
+        if (Array.isArray(cfg?.disabledPermissions)) {
+          platformDisabledPermissions = cfg.disabledPermissions;
+        }
+      } catch (_) {}
+    }
+
+    const disabledSet = new Set(platformDisabledPermissions.map((p) => String(p).toLowerCase()));
+    const superAdminAllPerms = isPlatformSuperAdmin ? await getAllPermissionNames(prisma) : [];
+    const finalPermissions = isPlatformSuperAdmin
+      ? Array.from(new Set([...resolvedPermissions.permissionNames, ...superAdminAllPerms]))
+      : resolvedPermissions.permissionNames.filter((p) => !disabledSet.has(String(p).toLowerCase()));
+    const finalDenied = isPlatformSuperAdmin
+      ? []
+      : [...new Set([...resolvedPermissions.deniedPermissionNames, ...platformDisabledPermissions])];
+
+    const adminRoleNames = new Set(['administrator', 'admin', 'super admin', 'superadmin', 'super_admin', 'isp_admin', 'isp admin', 'global admin', 'global_admin']);
+    const normalizedRoleForReq = isPlatformSuperAdmin
+      ? (adminRoleNames.has(roleName) ? (user.role?.name || 'Super Admin') : 'Super Admin')
+      : (user.role?.name ?? null);
 
     // 5) Attach normalized auth context
     req.user = {
       id: user.id,
       email: user.email,
-      role: user.role?.name ?? null,
-      permissions: resolvedPermissions.permissionNames,
-      deniedPermissions: resolvedPermissions.deniedPermissionNames,
+      role: normalizedRoleForReq,
+      originalRole: user.role?.name ?? null,
+      isPlatformSuperAdmin,
+      permissions: finalPermissions,
+      deniedPermissions: finalDenied,
+      platformDisabledPermissions,
       ispId: user.ispId,
-      branchId: user.branchId, // User's primary branch
+      branchId: isPlatformSuperAdmin ? null : user.branchId, // User's primary branch
       departmentId: user.departmentId || null,
       department: user.department || null,
       userBranches: user.userBranches || [],
@@ -232,9 +276,11 @@ const isAuthenticatedMiddleware = (prisma) => {
         ctx.body = req.body;
       }
     } catch (_) { }
-    req.defaultReadPermissions = roleName === 'customer'
-      ? false
-      : await getDefaultReadPermissionsEnabled(prisma, user.ispId);
+    req.defaultReadPermissions = isPlatformSuperAdmin
+      ? true
+      : (roleName === 'customer'
+        ? false
+        : await getDefaultReadPermissionsEnabled(prisma, user.ispId));
 
     next();
   };

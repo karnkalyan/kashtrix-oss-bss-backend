@@ -13,6 +13,7 @@ const DEFAULT_WALLET_PAYMENT_METHODS = [
 ];
 
 function isAdminOrFinanceGlobal(req) {
+  if (req.user?.isPlatformSuperAdmin) return true;
   // Branch or Organization scoped users MUST NEVER access Company Main Account details
   if (req.branchId) return false;
   const role = String(req.user?.role || '').trim().toLowerCase();
@@ -84,6 +85,30 @@ async function getWalletSummary(req, res, next) {
     const isGlobal = !req.branchId;
     const allowedBranchIds = await getUserBranchScopeIds(prisma, req);
 
+    const allowedIdsArr = allowedBranchIds
+      ? Array.from(allowedBranchIds).map(Number).filter((n) => Number.isFinite(n) && n > 0)
+      : null;
+
+    const aggPromise = allowedIdsArr
+      ? (allowedIdsArr.length === 0
+          ? Promise.resolve([])
+          : prisma.$queryRawUnsafe(
+              `SELECT "transactionType", COALESCE(SUM(amount), 0) AS "totalAmount", COUNT(*) AS "txCount"
+               FROM "wallet_transactions"
+               WHERE "ispId" = $1
+                 AND ("fromBranchId" = ANY($2::int[]) OR "toBranchId" = ANY($2::int[]))
+               GROUP BY "transactionType"`,
+              ispId,
+              allowedIdsArr
+            ).catch(() => []))
+      : prisma.$queryRawUnsafe(
+          `SELECT "transactionType", COALESCE(SUM(amount), 0) AS "totalAmount", COUNT(*) AS "txCount"
+           FROM "wallet_transactions"
+           WHERE "ispId" = $1
+           GROUP BY "transactionType"`,
+          ispId
+        ).catch(() => []);
+
     const [ispRow, branchRows, paymentMethodRows, aggRows] = await Promise.all([
       prisma.iSP.findUnique({
         where: { id: ispId },
@@ -107,18 +132,7 @@ async function getWalletSummary(req, res, next) {
         select: { id: true, code: true, name: true },
         orderBy: { name: 'asc' }
       }).catch(() => []),
-      prisma.walletTransaction.groupBy({
-        by: ['type'],
-        where: { wallet: { ispId } },
-        _sum: { amount: true },
-        _count: { _all: true }
-      }).then((groups) =>
-        groups.map((g) => ({
-          transactionType: g.type,
-          totalAmount: Number(g._sum?.amount || 0),
-          txCount: Number(g._count?._all || 0)
-        }))
-      ).catch(() => [])
+      aggPromise
     ]);
 
     const company = ispRow || { id: ispId, companyName: 'Company', walletBalance: 0 };
@@ -596,17 +610,23 @@ async function listWalletTransactions(req, res, next) {
         fromLabel:
           isFromCompany
             ? (canSeeCompany ? 'Company Main Account' : 'Head Office')
-            : tx.fromEntityType === 'EXTERNAL'
-              ? 'External / Capital Deposit'
-              : (fromBranch?.name || `Branch #${tx.fromBranchId}`),
+            : tx.fromEntityType === 'EXTERNAL_GATEWAY'
+              ? (String(tx.paymentMethod || '').toUpperCase() === 'NEPALPAY_QR'
+                  ? 'NEPALPAY QR'
+                  : (tx.paymentMethod ? `${tx.paymentMethod} Gateway` : 'Payment Gateway'))
+              : tx.fromEntityType === 'EXTERNAL'
+                ? 'External / Capital Deposit'
+                : tx.fromEntityType === 'CUSTOMER'
+                  ? 'Customer'
+                  : (fromBranch?.name || (tx.fromBranchId ? `Branch #${tx.fromBranchId}` : (tx.paymentMethod || 'External'))),
         toEntityType: tx.toEntityType,
         toBranchId: tx.toBranchId ? Number(tx.toBranchId) : null,
         toLabel:
-          tx.toEntityType === 'COMPANY'
+          tx.toEntityType === 'COMPANY' || tx.toEntityType === 'ISP'
             ? 'Company Main Account'
             : tx.toEntityType === 'CUSTOMER'
               ? 'Customer Recharge'
-              : (toBranch?.name || `Branch #${tx.toBranchId}`),
+              : (toBranch?.name || (tx.toBranchId ? `Branch #${tx.toBranchId}` : 'Company Main Account')),
         amount: roundMoney(tx.amount),
         paymentMethod: tx.paymentMethod,
         referenceNumber: tx.referenceNumber || null,

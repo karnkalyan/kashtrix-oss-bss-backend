@@ -141,14 +141,14 @@ async function runDeepNocInvestigation({ prisma, ispId, user, peerAgent, request
       toolName: 'getConnectedClients',
       fromAgent: peerInfo,
       target: effectiveSerial,
-      summary: `Querying GenieACS live telemetry & connected clients on ${effectiveSerial}`,
+      summary: `Querying ACS live telemetry & connected clients on ${effectiveSerial}`,
       status: 'WORKING'
     }, user?.id);
 
     try {
       const genie = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId, prisma), 5000, null);
       if (!genie) {
-        report.genieacsError = 'GenieACS service client is not configured or unreachable from backend.';
+        report.genieacsError = 'ACS service client is not configured or unreachable from backend.';
       } else {
         const [details, clients, wan] = await Promise.all([
           withTimeout(genie.getDeviceDetails(effectiveSerial), 6000, null),
@@ -234,7 +234,7 @@ async function runDeepNocInvestigation({ prisma, ispId, user, peerAgent, request
         }, user?.id);
       }
     } catch (genieErr) {
-      report.genieacsError = genieErr?.message || 'GenieACS query failed';
+      report.genieacsError = genieErr?.message || 'ACS query failed';
     }
 
     emitWorkforceEvent(ispId, {

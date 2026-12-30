@@ -65,7 +65,7 @@ async function syncOntPasswordsToRadiusAndDb(ispId, prisma, options = {}) {
   ]);
 
   if (!genieClient) {
-    return { success: false, error: `GenieACS service not configured for ISP #${targetIspId}` };
+    return { success: false, error: `ACS service not configured for ISP #${targetIspId}` };
   }
   if (!radiusClient) {
     return { success: false, error: `RADIUS service not configured for ISP #${targetIspId}` };

@@ -74,9 +74,24 @@ class KashtrixSmsGatewayClient {
     };
   }
 
+  async resolveActiveDeviceId(preferredDeviceId) {
+    if (!preferredDeviceId) return null;
+    try {
+      const dev = await prisma.smsGatewayDevice.findFirst({
+        where: { id: String(preferredDeviceId), ispId: this.ispId, revokedAt: null },
+        select: { id: true },
+      });
+      // If the configured device was revoked or removed, fall back to auto-routing (null)
+      return dev ? dev.id : null;
+    } catch {
+      return null;
+    }
+  }
+
   async sendSms(to, text, options = {}) {
     const simSlot = options.simSlot || (this.config.sim_slot ? Number(this.config.sim_slot) : null);
-    const deviceId = options.deviceId || this.config.device_id || null;
+    const rawDeviceId = options.deviceId || this.config.device_id || null;
+    const deviceId = await this.resolveActiveDeviceId(rawDeviceId);
     const queued = await queueMessages(prisma, {
       ispId: this.ispId,
       to,

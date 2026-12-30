@@ -21,6 +21,7 @@ module.exports = {
         AAKASHSMS: 'AAKASHSMS',
         SPARROWSMS: 'SPARROWSMS',
         KASHTRIX_SMS_GATEWAY: 'KASHTRIX_SMS_GATEWAY',
+        TWILIO: 'TWILIO',
         NEPURIX: 'NEPURIX',
         EXTERNAL_PAYMENT: 'EXTERNAL_PAYMENT'
     },
@@ -164,6 +165,13 @@ module.exports = {
             { credentialType: 'config', key: 'sim_slot', label: 'Default SIM Slot (1 or 2, Optional)', required: false },
             { credentialType: 'config', key: 'device_id', label: 'Preferred Device ID (Optional)', required: false }
         ],
+        TWILIO: [
+            { credentialType: 'basic_auth', key: 'account_sid', label: 'Account SID (AC...)', required: true },
+            { credentialType: 'basic_auth', key: 'auth_token', label: 'Auth Token', isEncrypted: true, required: true },
+            { credentialType: 'api_key', key: 'from_number', label: 'Twilio Phone Number (+1...)', required: true },
+            { credentialType: 'api_key', key: 'messaging_service_sid', label: 'Messaging Service SID (MG..., Optional)', required: false },
+            { credentialType: 'api_key', key: 'voice_twiml_url', label: 'Default Voice TwiML URL (Optional)', required: false }
+        ],
         NEPURIX: [
             { credentialType: 'username_password', key: 'username', label: 'Username', required: true },
             { credentialType: 'username_password', key: 'password', label: 'Password', isEncrypted: true, required: true },
@@ -240,6 +248,11 @@ module.exports = {
             requiresBaseUrl: false,
             testEndpoint: '/stats'
         },
+        TWILIO: {
+            defaultApiVersion: '2010-04-01',
+            requiresBaseUrl: false,
+            testEndpoint: '/Accounts/{AccountSid}.json'
+        },
         NEPURIX: {
             defaultApiVersion: 'v1',
             requiresBaseUrl: true,
@@ -278,6 +291,7 @@ module.exports = {
         AAKASHSMS: ['send_sms', 'send_bulk_sms', 'check_credit', 'get_report'],
         SPARROWSMS: ['send_sms', 'send_bulk_sms', 'check_credit'],
         KASHTRIX_SMS_GATEWAY: ['send_sms', 'send_bulk_sms', 'check_credit', 'pair_device'],
+        TWILIO: ['send_sms', 'send_bulk_sms', 'make_call', 'send_otp', 'check_balance'],
         NEPURIX: ['list_customers', 'create_customer', 'create_invoice', 'get_transactions']
     }
 };

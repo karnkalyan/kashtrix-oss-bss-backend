@@ -15,7 +15,10 @@ const {
   revalidateAccountingCustomers,
   getChangeHistory,
   redoChangeHistoryAction,
-  revertChangeHistoryAction
+  revertChangeHistoryAction,
+  getPublicThemeTemplate,
+  getThemeTemplate,
+  saveThemeTemplate
 } = require('../controllers/secureSettings.controller');
 
 module.exports = (prisma) => {
@@ -43,6 +46,11 @@ module.exports = (prisma) => {
   router.get('/change-history', auth, getChangeHistory);
   router.post('/change-history/:id/redo', auth, redoChangeHistoryAction);
   router.post('/change-history/:id/revert', auth, revertChangeHistoryAction);
+
+  // Public & authenticated UI theme template settings
+  router.get('/theme-template/public', getPublicThemeTemplate);
+  router.get('/theme-template', auth, getThemeTemplate);
+  router.put('/theme-template', auth, saveThemeTemplate);
 
   return router;
 };

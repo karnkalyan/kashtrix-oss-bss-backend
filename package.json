@@ -20,6 +20,7 @@
     "radius:sync-ont-passwords": "node scripts/radius-sync-ont-passwords.js",
     "radius:deduplicate": "node scripts/radius-deduplicate.js",
     "radius:disconnect-all": "node scripts/radius-disconnect-all.js",
+    "create:software-superadmin": "node scripts/create-software-superadmin.js",
     "mcp": "node mcp-server/index.js"
   },
   "type": "commonjs",

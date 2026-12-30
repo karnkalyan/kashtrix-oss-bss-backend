@@ -664,8 +664,17 @@ class TenantSipClient {
       }
 
       const fromHdr = req.headers.from || '';
+      const toHdr = req.headers.to || '';
       const callerNum = fromHdr.match(/sip:([^@>;\s]+)/i)?.[1] || 'Unknown';
       const callerName = fromHdr.match(/"([^"]+)"/)?.[1] || callerNum;
+      const targetExt =
+        toHdr.match(/sip:([^@>;\s]+)/i)?.[1] ||
+        String(req.requestUri || '').match(/sip:([^@>;\s]+)/i)?.[1] ||
+        this.extension ||
+        null;
+      const referredBy = req.headers['referred-by'] || req.headers.diversion || '';
+      const isTransfer = Boolean(referredBy);
+      const isTrunk = !isTransfer && callerNum.replace(/[^0-9]/g, '').length >= 7;
       const fromTag = fromHdr.match(/;tag=([^;\s>]+)/i)?.[1] || '';
       const localTag = `kin${Date.now().toString(36)}`;
       const remoteSdp = parseSdpRemote(req.body);
@@ -675,6 +684,10 @@ class TenantSipClient {
         direction: 'inbound',
         remoteNumber: callerNum,
         remoteName: callerName,
+        targetExtension: targetExt ? String(targetExt).trim() : null,
+        isTransfer,
+        isTrunk,
+        referredBy: referredBy || null,
         state: 'RINGING',
         cseq: 1,
         fromTag,
@@ -697,11 +710,25 @@ class TenantSipClient {
       this.broadcast('sip.call.incoming', this.getPublicState().activeCall);
       this.emitInquiryEvent('asterisk.call.start', this.currentCall, 'Ringing');
 
-      this.getSipAiSettings().then((aiCfg) => {
-        if (aiCfg.mode === 'ai_live' && this.currentCall?.callId === callId && this.currentCall.state === 'RINGING') {
+      this.getSipAiSettings().then(async (aiCfg) => {
+        let matchedAgent = null;
+        if (this.prisma?.aiAgent && this.currentCall?.targetExtension) {
+          matchedAgent = await this.prisma.aiAgent.findFirst({
+            where: {
+              ispId: this.ispId,
+              voipExtension: String(this.currentCall.targetExtension),
+              status: 'ACTIVE',
+              allowInboundCalls: true
+            }
+          }).catch(() => null);
+        }
+        if ((aiCfg.mode === 'ai_live' || matchedAgent) && this.currentCall?.callId === callId && this.currentCall.state === 'RINGING') {
+          if (matchedAgent && this.currentCall) {
+            this.currentCall.targetAgent = matchedAgent;
+          }
           if (this.aiAutoAnswerTimer) clearTimeout(this.aiAutoAnswerTimer);
           this.aiAutoAnswerTimer = setTimeout(() => {
-            this.autoAnswerWithAi(callId, aiCfg).catch((err) => {
+            this.autoAnswerWithAi(callId, aiCfg, matchedAgent).catch((err) => {
               console.error(`❌ [SIP ${this.ispId}] AI auto-answer failed:`, err.message);
             });
           }, aiCfg.delayMs);
@@ -1107,15 +1134,49 @@ class TenantSipClient {
     });
   }
 
-  async autoAnswerWithAi(callId, aiCfg = {}) {
+  async autoAnswerWithAi(callId, aiCfg = {}, targetAgent = null) {
     const call = this.currentCall;
     if (!call || call.callId !== callId || call.state !== 'RINGING') return;
 
-    console.log(`🤖 [SIP ${this.ispId}] Auto-answering call ${callId} from ${call.remoteNumber} with Gemini Live AI`);
+    const agent = targetAgent || call.targetAgent || null;
+    console.log(`🤖 [SIP ${this.ispId}] Auto-answering call ${callId} from ${call.remoteNumber} as ${agent ? `${agent.name} (Ext ${agent.voipExtension})` : 'Live AI'}`);
     call.aiHandled = true;
     call.aiStatus = 'connecting';
     await this.answerCall();
-    await this.attachAiBridge(call, aiCfg, null);
+
+    let outboundPersona = null;
+    if (agent) {
+      outboundPersona = {
+        agentId: agent.id,
+        agentName: agent.name,
+        customerName: call.remoteName || call.remoteNumber,
+        objective: `You are ${agent.name} (${agent.role} in ${agent.department}, Extension ${agent.voipExtension}). Speak and resolve the caller's request strictly in your domain expertise. ${agent.systemPrompt || agent.instructions || ''}`,
+        context: `Caller: ${call.remoteName || call.remoteNumber} (${call.isTransfer ? 'Transferred call' : call.isTrunk ? 'Inbound SIP Trunk call' : 'Direct internal extension call'})`
+      };
+      if (this.prisma?.aiAgentCallLog) {
+        this.prisma.aiAgentCallLog.create({
+          data: {
+            ispId: this.ispId,
+            targetAgentId: agent.id,
+            targetAgentName: agent.name,
+            targetExtension: agent.voipExtension || call.targetExtension || null,
+            callerType: call.isTrunk ? 'TRUNK' : 'STAFF',
+            callerNumber: String(call.remoteNumber || 'Unknown'),
+            callerName: call.remoteName || call.remoteNumber || 'Caller',
+            direction: call.isTransfer ? 'transfer' : call.isTrunk ? 'trunk' : 'inbound',
+            callId,
+            status: 'ANSWERED',
+            topic: call.isTransfer ? 'Transferred call' : call.isTrunk ? 'Inbound Trunk call' : 'Direct extension call'
+          }
+        }).catch(() => {});
+      }
+    }
+
+    await this.attachAiBridge(
+      call,
+      { ...aiCfg, voice: agent?.voiceName || aiCfg.voice },
+      outboundPersona
+    );
   }
 
   /** Start Gemini Live on an answered agent-initiated outbound call. */

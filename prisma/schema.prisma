@@ -3367,19 +3367,48 @@ model AiAgent {
   modelName     String   @default("default") @db.VarChar(120)
   temperature   Float    @default(0.2)
   maxTokens     Int      @default(4096)
-  language      String   @default("en") @db.VarChar(16)
-  version       Int      @default(1)
-  isPublished   Boolean  @default(true)
-  isDefault     Boolean  @default(false)
-  createdBy     Int?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  language            String   @default("en") @db.VarChar(16)
+  voipExtension       String?  @db.VarChar(32)
+  voiceName           String?  @db.VarChar(64)
+  allowInboundCalls   Boolean  @default(true)
+  allowAgentCalls     Boolean  @default(true)
+  version             Int      @default(1)
+  isPublished         Boolean  @default(true)
+  isDefault           Boolean  @default(false)
+  createdBy           Int?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
 
   @@unique([ispId, slug])
+  @@index([ispId, voipExtension])
   @@index([createdAt])
   @@index([ispId, status])
 
   @@map("ai_agents")
+}
+
+model AiAgentCallLog {
+  id              Int      @id @default(autoincrement())
+  ispId           Int
+  targetAgentId   Int
+  targetAgentName String   @db.VarChar(160)
+  targetExtension String?  @db.VarChar(32)
+  callerType      String   @db.VarChar(32)
+  callerNumber    String   @db.VarChar(80)
+  callerName      String?  @db.VarChar(160)
+  callerAgentId   Int?
+  direction       String   @default("inbound") @db.VarChar(24)
+  callId          String?  @db.VarChar(128)
+  status          String   @default("COMPLETED") @db.VarChar(32)
+  durationSec     Int      @default(0)
+  topic           String?
+  transcript      String?
+  outcome         String?
+  createdAt       DateTime @default(now())
+
+  @@index([ispId, targetAgentId, createdAt])
+  @@index([ispId, targetExtension])
+  @@map("ai_agent_call_logs")
 }
 
 model AiConversationContext {

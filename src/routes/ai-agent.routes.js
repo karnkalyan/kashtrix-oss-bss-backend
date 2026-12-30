@@ -42,6 +42,9 @@ module.exports = prisma => {
   router.patch('/:id/tools', canManage, controller.updateAgentTools);
   router.get('/:id/permissions', canRead, controller.getAgentPermissions);
   router.patch('/:id/permissions', canManage, controller.updateAgentPermissions);
+  router.get('/:id/calls', canRead, controller.getAgentCalls);
+  router.post('/:id/call-agent', canRead, controller.callAnotherAgent);
+  router.post('/voip/route-inbound', canRead, controller.routeInboundVoipToAgent);
   router.post('/:id/tasks', controller.createTask);
   return router;
 };

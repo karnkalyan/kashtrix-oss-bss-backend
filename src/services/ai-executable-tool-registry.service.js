@@ -16,8 +16,9 @@ const { getHrOrgSnapshot, hireAiAgentViaCeo } = require('./ai-hr-workforce.servi
 const { placeVoipCall, listVoipExtensionsStatus, listVoipCallLogs } = require('./ai-voip-call.service');
 const { resolveOrRequestCredentialAccess, verifyEmailPermissionReplies, applyGenieAcsMultiVendorConfig } = require('./ai-ceo-email-governance.service');
 const { sendRealAgentEmail } = require('./ai-email-report.service');
+const { inspectFiberSplitterHierarchy, getAgentIncomingCalls, callVirtualAgentService } = require('./ai-fiber-field-intel.service');
 // Only inter-agent collaboration is universal across all roles; specialist tools (SSH, email, billing, VoIP, HR) stay strictly role-scoped!
-const UNIVERSAL_WORKSPACE_TOOLS = new Set(['consultAgent', 'requestAgentApproval', 'delegateToAgent']);
+const UNIVERSAL_WORKSPACE_TOOLS = new Set(['consultAgent', 'requestAgentApproval', 'delegateToAgent', 'getMyIncomingCalls', 'callVirtualAgent']);
 
 const SECRET_KEYS = /secret|password|passwd|pwd|token|api.?key|credential/i;
 const jsonSafe = value => JSON.parse(JSON.stringify(value ?? null));
@@ -111,6 +112,17 @@ const meta = name => metadataTools.find(item => item.name === name) || {};
 const register = definition => registry.registerTool({ ...meta(definition.name),displayName:definition.displayName || definition.name,category:definition.category || 'OPERATIONS',...definition });
 
 const legacyHandler = name => async context => {
+  if (name === 'getSplitterDetails') {
+    const input = context.input || {};
+    const q = input.query || input.filter || input.name || context.resolvedMessage || context.message || '';
+    const data = await inspectFiberSplitterHierarchy({
+      prisma: context.prisma,
+      ispId: context.ispId,
+      query: q,
+      region: input.region || ''
+    });
+    return { operation: 'getSplitterDetails', performed: ['getSplitterDetails'], data };
+  }
   const input = context.input || {};
   const extraHints = [
     input.ticketNumber,
@@ -2248,6 +2260,65 @@ register({
       },
       error: res.error || null
     };
+  }
+});
+
+register({
+  name: 'inspectFiberSplitterHierarchy',
+  displayName: 'Inspect Fiber Master -> Splitter -> Subscribers & Map Location',
+  category: 'OPERATIONS',
+  riskLevel: 'LOW',
+  requiresApproval: false,
+  timeoutMs: 20000,
+  async execute({ prisma, ispId, input = {}, message = '' }) {
+    const data = await inspectFiberSplitterHierarchy({
+      prisma,
+      ispId,
+      query: input.query || input.splitterId || message || '',
+      region: input.region || ''
+    });
+    return { operation: 'inspectFiberSplitterHierarchy', performed: ['inspectFiberSplitterHierarchy'], data };
+  }
+});
+
+register({
+  name: 'getMyIncomingCalls',
+  displayName: 'Check Virtual Agent Incoming / Transferred / Trunk Calls',
+  category: 'VOIP',
+  riskLevel: 'LOW',
+  requiresApproval: false,
+  timeoutMs: 10000,
+  async execute({ prisma, ispId, agent, input = {} }) {
+    const data = await getAgentIncomingCalls({
+      prisma,
+      ispId,
+      agentId: agent.id,
+      limit: input.limit || 25
+    });
+    return { operation: 'getMyIncomingCalls', performed: ['getMyIncomingCalls'], data };
+  }
+});
+
+register({
+  name: 'callVirtualAgent',
+  displayName: 'Call Another Virtual AI Agent (Ext / Name)',
+  category: 'VOIP',
+  riskLevel: 'LOW',
+  requiresApproval: false,
+  timeoutMs: 30000,
+  async execute({ prisma, ispId, agent, input = {} }) {
+    const data = await callVirtualAgentService({
+      prisma,
+      ispId,
+      callerAgent: agent,
+      callerNumber: agent.voipExtension || agent.slug,
+      callerName: agent.name,
+      targetQuery: input.targetAgent || input.extension || input.target || '',
+      topic: input.topic || input.message || 'Field/operational coordination',
+      direction: 'agent_to_agent',
+      callerType: 'AI_AGENT'
+    });
+    return { operation: 'callVirtualAgent', performed: ['callVirtualAgent'], data };
   }
 });
 

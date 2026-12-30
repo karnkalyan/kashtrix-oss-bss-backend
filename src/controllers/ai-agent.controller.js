@@ -178,7 +178,36 @@ async function listAgents(req, res, next) { try { await ensureDefaultAgents(req)
 async function createAgent(req, res, next) { try { const name = cleanText(req.body.name, 160); const slug = cleanText(req.body.slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-'), 160); if (!name || !slug) return res.status(400).json({ error: 'Name and slug are required' }); const requestedTools = Array.isArray(req.body.tools) ? req.body.tools : []; const collabDefaults = ['consultAgent', 'requestAgentApproval', 'delegateToAgent'].filter(k => !requestedTools.some(item => (typeof item === 'string' ? item : item?.toolKey) === k)); const allToolsToAttach = [...requestedTools, ...collabDefaults]; const requestedPermissions = Array.isArray(req.body.permissions) ? req.body.permissions : []; const data = await req.prisma.$transaction(async tx => { const agent = await tx.aiAgent.create({ data: { ispId: req.ispId, name, slug, role: cleanText(req.body.role, 160), department: cleanText(req.body.department, 160), description: cleanText(req.body.description, 5000), instructions: cleanText(req.body.instructions), systemPrompt: cleanText(req.body.systemPrompt), status: 'ACTIVE', isPublished: true, createdBy: req.user.id } }); if (requestedPermissions.length) await tx.aiAgentPermission.createMany({ data: requestedPermissions.map(item => typeof item === 'string' ? { agentId: agent.id, module: cleanText(item, 120), canRead: true } : { agentId: agent.id, module: cleanText(item.module, 120), canRead: item.canRead !== false, canCreate: Boolean(item.canCreate), canUpdate: Boolean(item.canUpdate), canDelete: Boolean(item.canDelete), canExecute: Boolean(item.canExecute), requiresApproval: Boolean(item.requiresApproval) }).filter(item => item.module) }); for (const item of allToolsToAttach) { const key = cleanText(typeof item === 'string' ? item : item.toolKey, 120); const definition = registry[key]; const custom = typeof item === 'object' && item.custom === true && key.startsWith('custom_'); if (!definition && !custom) continue; await tx.aiAgentTool.create({ data: { agentId: agent.id, toolKey: key, toolName: cleanText(definition?.name || item.toolName || key, 160), description: cleanText(definition?.description || item.description, 2000), configuration: custom ? { kind: 'DECLARATIVE', purpose: cleanText(item.purpose || item.description, 2000), inputFields: Array.isArray(item.inputFields) ? item.inputFields.slice(0, 25) : [] } : null, enabled: item.enabled !== false, requiresApproval: custom ? item.requiresApproval !== false : definition.requiresApproval, riskLevel: custom ? (['LOW', 'MEDIUM', 'HIGH'].includes(item.riskLevel) ? item.riskLevel : 'HIGH') : definition.riskLevel } }); } return agent; }); await writeActivity(req, data.id, 'AGENT_CREATED', `Created ${data.name}`, { tools: allToolsToAttach.length, permissions: requestedPermissions.length }); return res.status(201).json({ success: true, message: 'AI Agent created and connected to the shared workspace with collaboration tools', data }); } catch (error) { return next(error); } }
 async function listToolCatalog(req, res, next) { try { return res.json({ success: true, data: Object.entries(registry).map(([toolKey, item]) => ({ toolKey, name: item.name, description: item.description, requiredPermissions: item.requiredPermissions, riskLevel: item.riskLevel, requiresApproval: item.requiresApproval, inputSchema: item.inputSchema })) }); } catch (error) { return next(error); } }
 async function getAgent(req, res, next) { try { await ensureDefaultAgents(req); const id = parseId(req.params.id); const agent = await req.prisma.aiAgent.findFirst({ where: { id, ispId: req.ispId } }); if (!agent) return res.status(404).json({ error: 'AI Agent not found' }); const [permissions, tools, knowledge, versions] = await Promise.all([req.prisma.aiAgentPermission.findMany({ where: { agentId: id } }), req.prisma.aiAgentTool.findMany({ where: { agentId: id } }), req.prisma.aiAgentKnowledgeSource.findMany({ where: { agentId: id } }), req.prisma.aiAgentVersion.findMany({ where: { agentId: id }, orderBy: { version: 'desc' } })]); return res.json({ success: true, data: { ...agent, permissions, tools, knowledge, versions } }); } catch (error) { return next(error); } }
-async function updateAgent(req, res, next) { try { const id = parseId(req.params.id); const existing = await req.prisma.aiAgent.findFirst({ where: { id, ispId: req.ispId } }); if (!existing) return res.status(404).json({ error: 'AI Agent not found' }); const allowed = ['name', 'role', 'department', 'description', 'instructions', 'systemPrompt', 'status', 'modelProvider', 'modelName', 'temperature', 'maxTokens', 'language', 'isPublished', 'isDefault']; const update = {}; for (const key of allowed) if (req.body[key] !== undefined) update[key] = typeof req.body[key] === 'string' ? cleanText(req.body[key]) : req.body[key]; const data = await req.prisma.aiAgent.update({ where: { id }, data: update }); await writeActivity(req, id, 'AGENT_UPDATED', `Updated ${data.name}`, { fields: Object.keys(update) }); return res.json({ success: true, message: 'AI Agent updated successfully', data }); } catch (error) { return next(error); } }
+async function updateAgent(req, res, next) {
+  try {
+    const id = parseId(req.params.id);
+    const existing = await req.prisma.aiAgent.findFirst({ where: { id, ispId: req.ispId } });
+    if (!existing) return res.status(404).json({ error: 'AI Agent not found' });
+    const allowed = ['name', 'role', 'department', 'description', 'instructions', 'systemPrompt', 'status', 'modelProvider', 'modelName', 'temperature', 'maxTokens', 'language', 'voipExtension', 'voiceName', 'allowInboundCalls', 'allowAgentCalls', 'isPublished', 'isDefault'];
+    const update = {};
+    for (const key of allowed) {
+      if (req.body[key] !== undefined) {
+        update[key] = typeof req.body[key] === 'string' ? cleanText(req.body[key]) : req.body[key];
+      }
+    }
+    if (update.voipExtension !== undefined) {
+      const ext = String(update.voipExtension || '').trim();
+      update.voipExtension = ext || null;
+      if (ext) {
+        const conflict = await req.prisma.aiAgent.findFirst({
+          where: { ispId: req.ispId, voipExtension: ext, id: { not: id } },
+          select: { id: true, name: true }
+        });
+        if (conflict) {
+          return res.status(409).json({ error: `Extension ${ext} is already assigned to ${conflict.name}` });
+        }
+      }
+    }
+    const data = await req.prisma.aiAgent.update({ where: { id }, data: update });
+    await writeActivity(req, id, 'AGENT_UPDATED', `Updated ${data.name}`, { fields: Object.keys(update) });
+    return res.json({ success: true, message: 'AI Agent updated successfully', data });
+  } catch (error) { return next(error); }
+}
 async function cloneAgent(req, res, next) { try { const source = await req.prisma.aiAgent.findFirst({ where: { id: parseId(req.params.id), ispId: req.ispId } }); if (!source) return res.status(404).json({ error: 'AI Agent not found' }); const { id, createdAt, updatedAt, ...copy } = source; const data = await req.prisma.aiAgent.create({ data: { ...copy, name: `${source.name} Copy`, slug: `${source.slug}-copy-${Date.now()}`, isDefault: false, isPublished: false, status: 'DRAFT', createdBy: req.user.id } }); return res.status(201).json({ success: true, data }); } catch (error) { return next(error); } }
 const changeAgentState = state => async (req, res, next) => { try { const id = parseId(req.params.id); const existing = await req.prisma.aiAgent.findFirst({ where: { id, ispId: req.ispId } }); if (!existing) return res.status(404).json({ error: 'AI Agent not found' }); const update = state === 'PUBLISHED' ? { isPublished: true, status: 'ACTIVE' } : { status: state }; const data = await req.prisma.aiAgent.update({ where: { id }, data: update }); await writeActivity(req, id, `AGENT_${state}`, `${data.name} changed to ${state}`); return res.json({ success: true, data }); } catch (error) { return next(error); } };
 async function getAgentTools(req, res, next) { try { const agent = await req.prisma.aiAgent.findFirst({ where: { id: parseId(req.params.id), ispId: req.ispId }, select: { id: true } }); if (!agent) return res.status(404).json({ error: 'AI Agent not found' }); return res.json({ success: true, data: await req.prisma.aiAgentTool.findMany({ where: { agentId: agent.id } }) }); } catch (error) { return next(error); } }
@@ -879,4 +908,58 @@ async function triggerWorkforceCycle(req, res, next) {
   } catch (error) { return next(error); }
 }
 
-module.exports = { listAgents, createAgent, listToolCatalog, getAgent, updateAgent, cloneAgent, publishAgent: changeAgentState('PUBLISHED'), pauseAgent: changeAgentState('PAUSED'), activateAgent: changeAgentState('ACTIVE'), getAgentTools, updateAgentTools, getAgentPermissions, updateAgentPermissions, listTasks, createTask, createBatchTasks, updateTaskStatus, listApprovals, decideApproval, listActivity, listUsage, getAnalytics, getWorkforceLive, triggerWorkforceCycle, getHrOrgChart, hireWorkspaceAgent, listConversations, routeIntent, createConversation, getConversation, updateConversation, listMessages, getConversationContext, sendMessage: sendMessageContextual, startTaskWorker, processQueuedTasks, __test: { isAffirmative, isNegative, findLegacyPendingRequest, pendingTaskFromMessage, publicPendingAction } };
+async function getAgentCalls(req, res, next) {
+  try {
+    const id = parseId(req.params.id);
+    const agent = await req.prisma.aiAgent.findFirst({ where: { id, ispId: req.ispId }, select: { id: true, name: true, voipExtension: true } });
+    if (!agent) return res.status(404).json({ error: 'AI Agent not found' });
+    const { getAgentIncomingCalls } = require('../services/ai-fiber-field-intel.service');
+    const data = await getAgentIncomingCalls({ prisma: req.prisma, ispId: req.ispId, agentId: id, limit: Number(req.query.limit || 40) });
+    return res.json({ success: true, agent, data });
+  } catch (error) { return next(error); }
+}
+
+async function callAnotherAgent(req, res, next) {
+  try {
+    const id = parseId(req.params.id);
+    const callerAgent = await req.prisma.aiAgent.findFirst({ where: { id, ispId: req.ispId } });
+    if (!callerAgent) return res.status(404).json({ error: 'Caller AI Agent not found' });
+    const { targetAgent, targetExtension, topic, direction = 'agent_to_agent' } = req.body || {};
+    const { callVirtualAgentService } = require('../services/ai-fiber-field-intel.service');
+    const result = await callVirtualAgentService({
+      prisma: req.prisma,
+      ispId: req.ispId,
+      callerAgent,
+      callerNumber: callerAgent.voipExtension || callerAgent.slug,
+      callerName: callerAgent.name,
+      targetQuery: targetExtension || targetAgent,
+      topic: topic || 'Operational coordination call',
+      direction,
+      callerType: 'AI_AGENT'
+    });
+    if (!result.success) return res.status(400).json(result);
+    return res.json({ success: true, data: result });
+  } catch (error) { return next(error); }
+}
+
+async function routeInboundVoipToAgent(req, res, next) {
+  try {
+    const { targetExtension, targetAgent, callerNumber, callerName, callerType = 'TRUNK', direction = 'trunk', topic } = req.body || {};
+    const { callVirtualAgentService } = require('../services/ai-fiber-field-intel.service');
+    const result = await callVirtualAgentService({
+      prisma: req.prisma,
+      ispId: req.ispId,
+      callerAgent: null,
+      callerNumber: callerNumber || 'External',
+      callerName: callerName || callerNumber || 'External Caller',
+      targetQuery: targetExtension || targetAgent,
+      topic: topic || 'Inbound / transferred VoIP call',
+      direction,
+      callerType
+    });
+    if (!result.success) return res.status(404).json(result);
+    return res.json({ success: true, data: result });
+  } catch (error) { return next(error); }
+}
+
+module.exports = { listAgents, createAgent, listToolCatalog, getAgent, updateAgent, cloneAgent, publishAgent: changeAgentState('PUBLISHED'), pauseAgent: changeAgentState('PAUSED'), activateAgent: changeAgentState('ACTIVE'), getAgentTools, updateAgentTools, getAgentPermissions, updateAgentPermissions, getAgentCalls, callAnotherAgent, routeInboundVoipToAgent, listTasks, createTask, createBatchTasks, updateTaskStatus, listApprovals, decideApproval, listActivity, listUsage, getAnalytics, getWorkforceLive, triggerWorkforceCycle, getHrOrgChart, hireWorkspaceAgent, listConversations, routeIntent, createConversation, getConversation, updateConversation, listMessages, getConversationContext, sendMessage: sendMessageContextual, startTaskWorker, processQueuedTasks, __test: { isAffirmative, isNegative, findLegacyPendingRequest, pendingTaskFromMessage, publicPendingAction } };

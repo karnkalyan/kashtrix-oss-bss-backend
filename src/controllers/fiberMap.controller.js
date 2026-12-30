@@ -714,6 +714,521 @@ async function deleteGisRoute(req, res, next) {
     }
 }
 
+/**
+ * Real-time AI Field Staff status & sector assignments backed by actual AI Agents,
+ * open Tickets, active AI Agent Tasks, and live OLT/Splitter/ONT optical/status health.
+ */
+async function getAiFieldStaffStatus(req, res, next) {
+    try {
+        const ispId = req.ispId;
+        const fieldSlugs = [
+            'field-operations',
+            'noc',
+            'junior-noc-infra-specialist',
+            'hardware-automation',
+            'provisioning',
+            'support'
+        ];
+
+        const [agents, olts, splitters, openTickets, faultOnts, activeTasks, mappedCustomers] = await Promise.all([
+            req.prisma.aiAgent.findMany({
+                where: { ispId, status: 'ACTIVE' },
+                orderBy: { id: 'asc' },
+                select: { id: true, name: true, slug: true, role: true, department: true, status: true }
+            }),
+            req.prisma.oLT.findMany({
+                where: { ispId, isDeleted: false },
+                select: { id: true, name: true, status: true, latitude: true, longitude: true, usedPorts: true, totalPorts: true }
+            }),
+            req.prisma.splitter.findMany({
+                where: { ispId, isDeleted: false },
+                select: { id: true, name: true, splitterId: true, isMaster: true, masterSplitterId: true, status: true, portCount: true, usedPorts: true, location: true }
+            }),
+            req.prisma.ticket.findMany({
+                where: { ispId, status: { notIn: ['CLOSED', 'RESOLVED'] } },
+                orderBy: [{ priority: 'desc' }, { createdAt: 'desc' }],
+                take: 40,
+                select: {
+                    id: true,
+                    ticketNumber: true,
+                    title: true,
+                    priority: true,
+                    status: true,
+                    customerId: true,
+                    createdAt: true,
+                    customer: {
+                        select: {
+                            id: true,
+                            customerUniqueId: true,
+                            lead: { select: { firstName: true, middleName: true, lastName: true, phoneNumber: true, metadata: true } }
+                        }
+                    }
+                }
+            }),
+            req.prisma.oNT.findMany({
+                where: {
+                    ispId,
+                    isDeleted: false,
+                    OR: [{ status: 'offline' }, { rxPower: { lte: -27 } }]
+                },
+                take: 60,
+                orderBy: { updatedAt: 'desc' },
+                select: {
+                    id: true, serialNumber: true, macAddress: true, status: true, rxPower: true,
+                    txPower: true, servicePort: true, oltId: true, description: true,
+                    olt: { select: { name: true, latitude: true, longitude: true } }
+                }
+            }),
+            req.prisma.aiAgentTask.findMany({
+                where: { ispId, status: { in: ['PENDING', 'IN_PROGRESS', 'COMPLETED'] } },
+                orderBy: { updatedAt: 'desc' },
+                take: 30,
+                select: { id: true, agentId: true, title: true, taskType: true, status: true, description: true, output: true, updatedAt: true }
+            }),
+            req.prisma.customer.findMany({
+                where: {
+                    ispId,
+                    isDeleted: false,
+                    OR: [
+                        { lead: { is: { metadata: { path: ['latitude'], not: Prisma.AnyNull } } } },
+                        { lead: { is: { metadata: { path: ['lat'], not: Prisma.AnyNull } } } }
+                    ]
+                },
+                take: 180,
+                select: {
+                    id: true,
+                    customerUniqueId: true,
+                    status: true,
+                    splitterId: true,
+                    lead: { select: { firstName: true, middleName: true, lastName: true, metadata: true } },
+                    devices: { select: { serialNumber: true, ponSerial: true, macAddress: true } }
+                }
+            })
+        ]);
+
+        // Prioritize field/technical AI agents; fall back to first 6 active agents if custom named
+        const selectedAgents = [];
+        for (const slug of fieldSlugs) {
+            const found = agents.find((a) => a.slug === slug);
+            if (found) selectedAgents.push(found);
+        }
+        for (const a of agents) {
+            if (selectedAgents.length >= 6) break;
+            if (!selectedAgents.some((s) => s.id === a.id)) selectedAgents.push(a);
+        }
+
+        // Collect real geographical points across OLT, Splitters, and Customers
+        const oltPts = olts
+            .map((o) => ({ ...o, coord: extractCoordFromObject(o) }))
+            .filter((o) => o.coord);
+        const splitterPts = splitters
+            .map((s) => ({ ...s, coord: extractCoordFromObject(s) }))
+            .filter((s) => s.coord);
+        const custPts = mappedCustomers
+            .map((c) => ({ ...c, name: buildCustomerDisplayName(c), coord: extractCoordFromObject(c) }))
+            .filter((c) => c.coord);
+
+        // Compute median center of mapped assets
+        const allCoords = [
+            ...oltPts.map((x) => x.coord),
+            ...splitterPts.map((x) => x.coord),
+            ...custPts.map((x) => x.coord)
+        ];
+        const sortedLats = allCoords.map((c) => c.latitude).sort((a, b) => a - b);
+        const sortedLngs = allCoords.map((c) => c.longitude).sort((a, b) => a - b);
+        const centerLat = sortedLats.length ? sortedLats[Math.floor(sortedLats.length / 2)] : 27.6905;
+        const centerLng = sortedLngs.length ? sortedLngs[Math.floor(sortedLngs.length / 2)] : 85.255;
+
+        // Build real issue list with coordinates where available
+        const customerById = new Map(custPts.map((c) => [c.id, c]));
+        const ontByKey = new Map();
+        for (const o of faultOnts) {
+            for (const k of [...expandOntKeys(o.serialNumber), ...expandOntKeys(o.macAddress)]) {
+                if (!ontByKey.has(k)) ontByKey.set(k, o);
+            }
+        }
+
+        const realIssues = [];
+        for (const t of openTickets) {
+            const custCoord = t.customer ? extractCoordFromObject(t.customer) : null;
+            const cName = t.customer ? buildCustomerDisplayName(t.customer) : null;
+            realIssues.push({
+                id: `ticket-${t.id}`,
+                kind: 'TICKET',
+                ticketId: t.id,
+                customerId: t.customerId || null,
+                title: `${t.ticketNumber}: ${t.title}`,
+                severity: String(t.priority || 'MEDIUM').toUpperCase(),
+                status: t.status,
+                customerName: cName,
+                latitude: custCoord?.latitude ?? centerLat,
+                longitude: custCoord?.longitude ?? centerLng,
+                hasExactCoord: Boolean(custCoord)
+            });
+        }
+        for (const c of custPts) {
+            const devKeys = (c.devices || []).flatMap((d) => [
+                ...expandOntKeys(d.ponSerial),
+                ...expandOntKeys(d.serialNumber),
+                ...expandOntKeys(d.macAddress)
+            ]);
+            const fault = devKeys.map((k) => ontByKey.get(k)).find(Boolean);
+            if (fault) {
+                const isWeak = fault.rxPower != null && Number(fault.rxPower) <= -27;
+                realIssues.push({
+                    id: `ont-${fault.id}`,
+                    kind: isWeak ? 'WEAK_OPTICAL' : 'OFFLINE_ONT',
+                    ontId: fault.id,
+                    customerId: c.id,
+                    serialNumber: fault.serialNumber,
+                    rxPower: fault.rxPower,
+                    oltName: fault.olt?.name || null,
+                    title: isWeak
+                        ? `Weak Optical RX (${fault.rxPower} dBm) · ${c.name}`
+                        : `ONT Offline (${fault.serialNumber}) · ${c.name}`,
+                    severity: isWeak ? 'HIGH' : 'MEDIUM',
+                    status: fault.status,
+                    customerName: c.name,
+                    latitude: c.coord.latitude,
+                    longitude: c.coord.longitude,
+                    hasExactCoord: true
+                });
+            }
+        }
+        // Also include unmapped critical optical/OLT faults anchored at their OLT coordinate
+        for (const o of faultOnts.slice(0, 15)) {
+            if (realIssues.some((r) => r.ontId === o.id)) continue;
+            const oLat = Number(o.olt?.latitude);
+            const oLng = Number(o.olt?.longitude);
+            const hasOltCoord = validCoord(oLat, oLng);
+            const isWeak = o.rxPower != null && Number(o.rxPower) <= -27;
+            realIssues.push({
+                id: `ont-${o.id}`,
+                kind: isWeak ? 'WEAK_OPTICAL' : 'OFFLINE_ONT',
+                ontId: o.id,
+                serialNumber: o.serialNumber,
+                rxPower: o.rxPower,
+                oltName: o.olt?.name || null,
+                title: isWeak
+                    ? `Weak Optical RX (${o.rxPower} dBm) · ${o.description || o.serialNumber}`
+                    : `ONT Offline · ${o.description || o.serialNumber}`,
+                severity: isWeak ? 'HIGH' : 'MEDIUM',
+                status: o.status,
+                latitude: hasOltCoord ? oLat : centerLat,
+                longitude: hasOltCoord ? oLng : centerLng,
+                hasExactCoord: hasOltCoord
+            });
+        }
+
+        const sectorTemplates = [
+            { key: 'CORE_OLT', name: 'Sector A · Core OLT & Backbone Ring', vestColor: '#4f46e5', accentColor: '#818cf8' },
+            { key: 'NORTH_MDB', name: 'Sector B · North MDB & Distribution', vestColor: '#7c3aed', accentColor: '#a78bfa' },
+            { key: 'EAST_FDB', name: 'Sector C · East FDB & Splitter Plant', vestColor: '#0891b2', accentColor: '#22d3ee' },
+            { key: 'WEST_DROP', name: 'Sector D · West Subscriber Drop Zone', vestColor: '#059669', accentColor: '#34d399' },
+            { key: 'SOUTH_OPTIC', name: 'Sector E · Optical & ACS Diagnostics', vestColor: '#d97706', accentColor: '#fbbf24' },
+            { key: 'FAULT_RAPID', name: 'Sector F · Rapid Ticket & Fault Dispatch', vestColor: '#e11d48', accentColor: '#fb7185' }
+        ];
+
+        // Partition real mapped assets across sectors so each AI Field Staff patrols real assets in their zone
+        const splittersSorted = [...splitterPts].sort((a, b) => a.coord.longitude - b.coord.longitude);
+        const custsSorted = [...custPts].sort((a, b) => a.coord.latitude - b.coord.latitude);
+
+        const usedStartKeys = new Set();
+        const staff = selectedAgents.map((agent, idx) => {
+            const tpl = sectorTemplates[idx % sectorTemplates.length];
+            const sectorWaypoints = [];
+
+            if (idx === 0 && oltPts.length > 0) {
+                oltPts.forEach((o) => sectorWaypoints.push([o.coord.latitude, o.coord.longitude]));
+            }
+            // Slice splitters & customers belonging to this sector
+            const spSlice = splittersSorted.filter((_, i) => i % selectedAgents.length === idx).slice(0, 8);
+            const cuSlice = custsSorted.filter((_, i) => i % selectedAgents.length === idx).slice(0, 8);
+            spSlice.forEach((s) => sectorWaypoints.push([s.coord.latitude, s.coord.longitude]));
+            cuSlice.forEach((c) => sectorWaypoints.push([c.coord.latitude, c.coord.longitude]));
+
+            if (sectorWaypoints.length < 2) {
+                const angle = (idx / Math.max(1, selectedAgents.length)) * Math.PI * 2;
+                const dLat = Math.sin(angle) * 0.0022;
+                const dLng = Math.cos(angle) * 0.0022;
+                sectorWaypoints.push(
+                    [centerLat + dLat, centerLng + dLng],
+                    [centerLat + dLat * 1.4 + 0.0008, centerLng + dLng * 0.7],
+                    [centerLat + dLat * 0.8, centerLng + dLng * 1.4 - 0.0008]
+                );
+            }
+
+            // Assign real issues matching this sector/role
+            const agentIssues = realIssues.filter((iss, iIdx) => {
+                if (agent.slug === 'support' || agent.slug === 'field-operations') {
+                    return iss.kind === 'TICKET' ? iIdx % 2 === idx % 2 : iIdx % selectedAgents.length === idx;
+                }
+                if (agent.slug === 'noc' || agent.slug === 'hardware-automation') {
+                    return iss.kind === 'WEAK_OPTICAL' || iIdx % selectedAgents.length === idx;
+                }
+                return iIdx % selectedAgents.length === idx;
+            }).slice(0, 6);
+
+            const agentTasks = activeTasks.filter((t) => t.agentId === agent.id).slice(0, 5);
+            const activeFault = agentIssues.find((i) => i.hasExactCoord) || agentIssues[0] || null;
+            const hasInProgressTask = agentTasks.some((t) => t.status === 'IN_PROGRESS' || t.status === 'PENDING');
+
+            const isDispatched = Boolean(activeFault && (activeFault.severity === 'CRITICAL' || activeFault.severity === 'HIGH' || hasInProgressTask));
+
+            // Guarantee ZERO overlapping positions across the 6 AI agents:
+            // Only anchor on activeFault if it has an exact coordinate; otherwise patrol their own sector waypoints!
+            let currentPos = isDispatched && activeFault && activeFault.hasExactCoord
+                ? [activeFault.latitude, activeFault.longitude]
+                : sectorWaypoints[0];
+
+            const posKey = `${Number(currentPos[0]).toFixed(4)},${Number(currentPos[1]).toFixed(4)}`;
+            if (usedStartKeys.has(posKey)) {
+                // Pick another distinct waypoint from their sector, or apply a 35m radial separation
+                const altWp = sectorWaypoints.find((w) => !usedStartKeys.has(`${Number(w[0]).toFixed(4)},${Number(w[1]).toFixed(4)}`));
+                if (altWp) {
+                    currentPos = altWp;
+                } else {
+                    const ang = (idx * 60 * Math.PI) / 180;
+                    currentPos = [Number(currentPos[0]) + Math.sin(ang) * 0.00045, Number(currentPos[1]) + Math.cos(ang) * 0.00045];
+                }
+            }
+            usedStartKeys.add(`${Number(currentPos[0]).toFixed(4)},${Number(currentPos[1]).toFixed(4)}`);
+
+            // Ensure active fault coordinate is included in patrolWaypoints so agent moves between fault & sector assets
+            if (activeFault?.hasExactCoord) {
+                sectorWaypoints.unshift([activeFault.latitude, activeFault.longitude]);
+            }
+
+            return {
+                agentId: agent.id,
+                name: agent.name,
+                slug: agent.slug,
+                role: agent.role,
+                department: agent.department,
+                sectorKey: tpl.key,
+                sectorName: tpl.name,
+                vestColor: tpl.vestColor,
+                accentColor: tpl.accentColor,
+                state: isDispatched ? 'DISPATCHED_FAULT' : 'PATROLLING_MONITORING',
+                currentTaskLabel: isDispatched && activeFault
+                    ? `Inspecting: ${activeFault.title}`
+                    : `Monitoring ${spSlice.length} Splitters · ${cuSlice.length} ONTs`,
+                latitude: currentPos[0],
+                longitude: currentPos[1],
+                patrolWaypoints: sectorWaypoints,
+                monitoredCounts: {
+                    splitters: spSlice.length || Math.max(1, Math.round(splitters.length / selectedAgents.length)),
+                    onts: cuSlice.length || Math.max(1, Math.round(custPts.length / selectedAgents.length)),
+                    olts: idx === 0 ? olts.length : Math.min(1, olts.length),
+                    issuesCount: agentIssues.length
+                },
+                activeIssues: agentIssues,
+                recentTasks: agentTasks
+            };
+        });
+
+        res.json({
+            success: true,
+            summary: {
+                totalStaff: staff.length,
+                dispatchedCount: staff.filter((s) => s.state === 'DISPATCHED_FAULT').length,
+                monitoringCount: staff.filter((s) => s.state === 'PATROLLING_MONITORING').length,
+                totalOpenTickets: openTickets.length,
+                totalFaultOnts: faultOnts.length
+            },
+            staff
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
+ * Dispatch an AI Field Staff agent to inspect a specific GIS sector / ONT / Splitter / Ticket.
+ * Persists a real AiAgentTask + AiAgentActivity record and returns live DB diagnostic findings.
+ */
+async function dispatchAiFieldStaff(req, res, next) {
+    try {
+        const ispId = req.ispId;
+        const { agentId, sectorName, targetType, customerId, ticketId, serialNumber, issueSummary, latitude, longitude } = req.body || {};
+
+        const agent = await req.prisma.aiAgent.findFirst({
+            where: { id: Number(agentId), ispId }
+        });
+        if (!agent) {
+            return res.status(404).json({ success: false, error: 'AI Field Agent not found for this ISP.' });
+        }
+
+        // Run real live DB checks for the target (ONT optical + Ticket + Splitter + Customer)
+        const findings = [];
+        let inspectedOnt = null;
+        let inspectedTicket = null;
+
+        if (serialNumber) {
+            inspectedOnt = await req.prisma.oNT.findFirst({
+                where: { ispId, isDeleted: false, serialNumber: String(serialNumber) },
+                include: { olt: { select: { name: true, ipAddress: true } } }
+            });
+            if (inspectedOnt) {
+                findings.push(
+                    `ONT ${inspectedOnt.serialNumber} on ${inspectedOnt.olt?.name || 'OLT'} (${inspectedOnt.servicePort || 'N/A'}): status=${inspectedOnt.status}, RX=${inspectedOnt.rxPower ?? 'N/A'} dBm, TX=${inspectedOnt.txPower ?? 'N/A'} dBm.`
+                );
+            }
+        }
+        if (customerId) {
+            const cust = await req.prisma.customer.findFirst({
+                where: { id: Number(customerId), ispId, isDeleted: false },
+                include: {
+                    lead: { select: { firstName: true, lastName: true, phoneNumber: true } },
+                    serviceDetails: { include: { splitter: { select: { name: true, usedPorts: true, portCount: true } }, olt: { select: { name: true } } } }
+                }
+            });
+            if (cust) {
+                const svc = cust.serviceDetails?.[0];
+                findings.push(
+                    `Customer ${cust.customerUniqueId} (${buildCustomerDisplayName(cust)}): account=${cust.status}, Splitter=${svc?.splitter?.name || 'Unassigned'} (Port ${svc?.splitterPort || '—'}), OLT=${svc?.olt?.name || 'N/A'}.`
+                );
+            }
+        }
+        if (ticketId) {
+            inspectedTicket = await req.prisma.ticket.findFirst({
+                where: { id: Number(ticketId), ispId },
+                select: { id: true, ticketNumber: true, title: true, priority: true, status: true }
+            });
+            if (inspectedTicket) {
+                findings.push(
+                    `Ticket ${inspectedTicket.ticketNumber} [${inspectedTicket.priority}/${inspectedTicket.status}]: "${inspectedTicket.title}".`
+                );
+            }
+        }
+        if (findings.length === 0) {
+            const [offlineCnt, weakCnt, openTicketCnt] = await Promise.all([
+                req.prisma.oNT.count({ where: { ispId, isDeleted: false, status: 'offline' } }),
+                req.prisma.oNT.count({ where: { ispId, isDeleted: false, rxPower: { lte: -27 } } }),
+                req.prisma.ticket.count({ where: { ispId, status: { notIn: ['CLOSED', 'RESOLVED'] } } })
+            ]);
+            findings.push(
+                `Sector sweep (${sectorName || 'Field GIS'}): ${openTicketCnt} open ticket(s), ${weakCnt} weak optical RX ONT(s) (≤ -27 dBm), ${offlineCnt} offline ONT(s) in ISP.`
+            );
+        }
+
+        const resultSummary = findings.join(' | ');
+        const title = issueSummary
+            ? `[3D GIS Field Check] ${String(issueSummary).slice(0, 140)}`
+            : `[3D GIS Sector Inspection] ${sectorName || agent.name}`;
+
+        let requesterId = Number(req.user?.id || req.userId || 0) || null;
+        if (!requesterId) {
+            const firstUser = await req.prisma.user.findFirst({ where: { ispId, isDeleted: false }, select: { id: true } });
+            requesterId = firstUser?.id || 1;
+        }
+
+        const task = await req.prisma.aiAgentTask.create({
+            data: {
+                ispId,
+                agentId: agent.id,
+                requestedBy: requesterId,
+                title,
+                description: resultSummary,
+                taskType: 'FIELD_GIS_INSPECTION',
+                status: 'COMPLETED',
+                priority: inspectedTicket?.priority === 'CRITICAL' ? 'CRITICAL' : 'HIGH',
+                input: {
+                    source: '3D_FIBER_GIS',
+                    sectorName: sectorName || null,
+                    targetType: targetType || 'SECTOR',
+                    customerId: customerId || null,
+                    ticketId: ticketId || null,
+                    serialNumber: serialNumber || null,
+                    latitude: latitude || null,
+                    longitude: longitude || null
+                },
+                output: {
+                    resultSummary,
+                    findings
+                },
+                startedAt: new Date(),
+                completedAt: new Date()
+            }
+        });
+
+        if (req.prisma.aiAgentActivityLog) {
+            await req.prisma.aiAgentActivityLog.create({
+                data: {
+                    ispId,
+                    agentId: agent.id,
+                    userId: requesterId,
+                    eventType: 'FIELD_GIS_INSPECTION',
+                    description: `${agent.name} completed live 3D GIS field inspection: ${resultSummary}`,
+                    metadata: { taskId: task.id, sectorName, ticketId, customerId, serialNumber }
+                }
+            }).catch(() => {});
+        }
+
+        // Auto-escalate critical/high field issues to CEO AI Agent for executive visibility & decision
+        let escalatedToCeo = false;
+        let ceoApprovalId = null;
+        const hasSevereIssue =
+            inspectedTicket?.priority === 'CRITICAL' ||
+            inspectedTicket?.priority === 'HIGH' ||
+            (inspectedOnt && (inspectedOnt.status === 'offline' || (inspectedOnt.rxPower != null && Number(inspectedOnt.rxPower) <= -27))) ||
+            /los|offline|weak|critical|cut|down/i.test(resultSummary);
+
+        if (hasSevereIssue) {
+            const ceoAgent = await req.prisma.aiAgent.findFirst({
+                where: { ispId, slug: 'ceo' },
+                select: { id: true, name: true }
+            });
+            if (ceoAgent && req.prisma.aiAgentApproval) {
+                const approval = await req.prisma.aiAgentApproval.create({
+                    data: {
+                        ispId,
+                        agentId: ceoAgent.id,
+                        taskId: task.id,
+                        requestedBy: requesterId,
+                        approvalType: 'FIELD_TO_CEO_ESCALATION',
+                        status: 'PENDING',
+                        reason: `[${agent.name} → ${ceoAgent.name}] ${title}: ${resultSummary}`
+                    }
+                }).catch(() => null);
+                if (approval) {
+                    escalatedToCeo = true;
+                    ceoApprovalId = approval.id;
+                    if (req.prisma.aiAgentActivityLog) {
+                        await req.prisma.aiAgentActivityLog.create({
+                            data: {
+                                ispId,
+                                agentId: ceoAgent.id,
+                                userId: requesterId,
+                                eventType: 'FIELD_TO_CEO_ESCALATION',
+                                description: `${agent.name} escalated field issue #${approval.id} to ${ceoAgent.name}: ${resultSummary}`,
+                                metadata: { taskId: task.id, approvalId: approval.id, fromAgentId: agent.id }
+                            }
+                        }).catch(() => {});
+                    }
+                }
+            }
+        }
+
+        res.json({
+            success: true,
+            message: escalatedToCeo
+                ? `${agent.name} completed live inspection and escalated findings to CEO AI Agent.`
+                : `${agent.name} completed live field inspection.`,
+            data: {
+                taskId: task.id,
+                agentName: agent.name,
+                resultSummary,
+                findings,
+                escalatedToCeo,
+                ceoApprovalId
+            }
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     listMapFolders,
     createFolder,
@@ -721,6 +1236,8 @@ module.exports = {
     getFileContent,
     deleteMapFile,
     getGisInventory,
+    getAiFieldStaffStatus,
+    dispatchAiFieldStaff,
     createGisNode,
     deleteGisNode,
     createGisRoute,

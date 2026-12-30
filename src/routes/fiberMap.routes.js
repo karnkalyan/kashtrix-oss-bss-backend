@@ -44,6 +44,8 @@ module.exports = (prisma) => {
 
     // GIS auto-devices, custom nodes/places, and fiber routes
     router.get('/gis-inventory', auth, fiberMapController.getGisInventory);
+    router.get('/ai-field-staff', auth, fiberMapController.getAiFieldStaffStatus);
+    router.post('/ai-field-staff/dispatch', auth, fiberMapController.dispatchAiFieldStaff);
     router.post('/nodes', auth, fiberMapController.createGisNode);
     router.delete('/nodes/:id', auth, fiberMapController.deleteGisNode);
     router.post('/routes', auth, fiberMapController.createGisRoute);

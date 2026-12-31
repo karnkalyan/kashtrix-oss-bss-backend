@@ -1352,6 +1352,154 @@ async function assignFieldStaffArea(req, res, next) {
 }
 
 /**
+ * Build a live database-backed field status summary for a Virtual Field Staff agent's area.
+ */
+async function buildLiveAreaFieldReport(prisma, ispId, agent, areaName, queryText) {
+    const area = String(areaName || '').trim();
+    const areaLower = area.toLowerCase();
+
+    const [customers, splitters, onts, openTickets] = await Promise.all([
+        prisma.customer.findMany({
+            where: {
+                ispId,
+                isDeleted: false,
+                ...(area
+                    ? {
+                          OR: [
+                              { address: { contains: area, mode: 'insensitive' } },
+                              { city: { contains: area, mode: 'insensitive' } },
+                              { name: { contains: area, mode: 'insensitive' } },
+                              { username: { contains: area, mode: 'insensitive' } }
+                          ]
+                      }
+                    : {})
+            },
+            select: {
+                id: true,
+                name: true,
+                username: true,
+                phone: true,
+                address: true,
+                status: true,
+                onts: {
+                    where: { isDeleted: false },
+                    select: { serialNumber: true, status: true, rxPower: true, txPower: true },
+                    take: 2
+                }
+            },
+            take: 150
+        }),
+        prisma.fiberSplitter.findMany({
+            where: {
+                ispId,
+                isDeleted: false,
+                ...(area
+                    ? {
+                          OR: [
+                              { name: { contains: area, mode: 'insensitive' } },
+                              { splitterId: { contains: area, mode: 'insensitive' } },
+                              { location: { contains: area, mode: 'insensitive' } }
+                          ]
+                      }
+                    : {})
+            },
+            select: { id: true, splitterId: true, name: true, splitRatio: true, usedPorts: true, totalPorts: true },
+            take: 100
+        }),
+        prisma.oNT.findMany({
+            where: {
+                ispId,
+                isDeleted: false,
+                ...(area
+                    ? {
+                          OR: [
+                              { description: { contains: area, mode: 'insensitive' } },
+                              { customer: { address: { contains: area, mode: 'insensitive' } } },
+                              { customer: { name: { contains: area, mode: 'insensitive' } } }
+                          ]
+                      }
+                    : {})
+            },
+            select: {
+                serialNumber: true,
+                status: true,
+                rxPower: true,
+                customer: { select: { name: true, username: true } }
+            },
+            take: 200
+        }),
+        prisma.ticket.findMany({
+            where: {
+                ispId,
+                status: { notIn: ['CLOSED', 'RESOLVED'] },
+                ...(area
+                    ? {
+                          OR: [
+                              { title: { contains: area, mode: 'insensitive' } },
+                              { description: { contains: area, mode: 'insensitive' } },
+                              { customer: { address: { contains: area, mode: 'insensitive' } } }
+                          ]
+                      }
+                    : {})
+            },
+            select: { id: true, ticketNumber: true, title: true, priority: true, status: true },
+            take: 20
+        })
+    ]);
+
+    const activeCustomers = customers.filter((c) => String(c.status || '').toLowerCase() === 'active').length;
+    const onlineOnts = onts.filter((o) => String(o.status || '').toLowerCase() === 'online').length;
+    const offlineOnts = onts.filter((o) => String(o.status || '').toLowerCase() === 'offline');
+    const weakOnts = onts.filter((o) => o.rxPower != null && Number(o.rxPower) <= -27);
+
+    const totalSplitterPorts = splitters.reduce((s, sp) => s + Number(sp.totalPorts || 0), 0);
+    const usedSplitterPorts = splitters.reduce((s, sp) => s + Number(sp.usedPorts || 0), 0);
+
+    const offlinePreview = offlineOnts
+        .slice(0, 5)
+        .map((o) => `${o.customer?.name || o.customer?.username || o.serialNumber} (${o.serialNumber})`)
+        .join(', ');
+    const weakPreview = weakOnts
+        .slice(0, 4)
+        .map((o) => `${o.customer?.name || o.serialNumber}: ${Number(o.rxPower).toFixed(2)} dBm`)
+        .join(', ');
+    const ticketPreview = openTickets
+        .slice(0, 4)
+        .map((t) => `${t.ticketNumber} [${t.priority}]: ${t.title}`)
+        .join(' | ');
+
+    const lines = [
+        `[${agent.name} — ${area || 'All Sectors'} Live Field Report]`,
+        `Customers in ${area || 'sector'}: ${customers.length} total (${activeCustomers} active).`,
+        `ONT Status: ${onlineOnts} online, ${offlineOnts.length} offline, ${weakOnts.length} weak optical RX (≤ -27 dBm) out of ${onts.length} matched ONTs.`,
+        `Splitters: ${splitters.length} splitter(s), ${usedSplitterPorts}/${totalSplitterPorts} ports used (${Math.max(0, totalSplitterPorts - usedSplitterPorts)} free).`,
+        `Open Tickets: ${openTickets.length}${ticketPreview ? ` — ${ticketPreview}` : ''}.`
+    ];
+    if (offlinePreview) lines.push(`Offline ONTs: ${offlinePreview}.`);
+    if (weakPreview) lines.push(`Weak Signal ONTs: ${weakPreview}.`);
+    if (areaLower && customers.length === 0 && onts.length === 0) {
+        lines.push(`Note: No customers matched "${area}" in address/city fields; check splitter/ONT naming or reassign area.`);
+    }
+
+    return {
+        reply: lines.join('\n'),
+        summary: {
+            area: area || 'All',
+            totalCustomers: customers.length,
+            activeCustomers,
+            totalOnts: onts.length,
+            onlineOnts,
+            offlineOnts: offlineOnts.length,
+            weakOnts: weakOnts.length,
+            splitters: splitters.length,
+            usedPorts: usedSplitterPorts,
+            totalPorts: totalSplitterPorts,
+            openTickets: openTickets.length
+        }
+    };
+}
+
+/**
  * Interact with a Virtual Field Staff agent in real time (Call, Chat/Message, or Email/Ticket instruction).
  * Updates liveAction state for 3D character animation and persists real call/task/activity logs.
  */
@@ -1362,6 +1510,11 @@ async function interactWithFieldStaff(req, res, next) {
         const agent = await req.prisma.aiAgent.findFirst({ where: { id: Number(agentId), ispId } });
         if (!agent) return res.status(404).json({ success: false, error: 'Field agent not found.' });
 
+        const metaRows = await req.prisma.$queryRaw`
+            SELECT "fieldArea", "fieldLevel", "fieldTeam" FROM ai_agents WHERE id = ${agent.id} LIMIT 1
+        `.catch(() => []);
+        const agentArea = metaRows?.[0]?.fieldArea || '';
+
         const cleanMsg = String(message || subject || 'Status check').trim();
         const requesterId = Number(req.user?.id || req.userId || 0) || 1;
         const callerName = req.user?.name || req.user?.email || 'NOC / Admin';
@@ -1370,25 +1523,36 @@ async function interactWithFieldStaff(req, res, next) {
             await req.prisma.$executeRaw`
                 UPDATE ai_agents SET "liveAction" = 'ON_CALL', "liveActionDetail" = ${cleanMsg.slice(0, 180)} WHERE id = ${agent.id}
             `;
-            const { callVirtualAgentService } = require('../services/ai-fiber-field-intel.service');
-            const callRes = await callVirtualAgentService({
-                prisma: req.prisma,
-                ispId,
-                callerAgent: null,
-                callerNumber: req.user?.yeastarExt || 'Admin',
-                callerName,
-                targetQuery: agent.voipExtension || String(agent.id),
-                topic: cleanMsg,
-                direction: 'inbound',
-                callerType: 'STAFF'
-            });
+            const [areaIntel, callRes] = await Promise.all([
+                buildLiveAreaFieldReport(req.prisma, ispId, agent, agentArea, cleanMsg),
+                (async () => {
+                    try {
+                        const { callVirtualAgentService } = require('../services/ai-fiber-field-intel.service');
+                        return await callVirtualAgentService({
+                            prisma: req.prisma,
+                            ispId,
+                            callerAgent: null,
+                            callerNumber: req.user?.yeastarExt || 'Admin',
+                            callerName,
+                            targetQuery: agent.voipExtension || String(agent.id),
+                            topic: cleanMsg,
+                            direction: 'inbound',
+                            callerType: 'STAFF'
+                        });
+                    } catch {
+                        return null;
+                    }
+                })()
+            ]);
+            const spokenReply = callRes?.reply || callRes?.transcript || areaIntel.reply;
             return res.json({
                 success: true,
                 mode: 'call',
                 liveAction: 'ON_CALL',
-                reply: callRes.reply || callRes.transcript,
-                transcript: callRes.transcript,
-                callLogId: callRes.callLogId
+                reply: `${spokenReply}\n\n${areaIntel.reply}`,
+                transcript: callRes?.transcript || spokenReply,
+                callLogId: callRes?.callLogId || null,
+                areaSummary: areaIntel.summary
             });
         }
 
@@ -1396,20 +1560,23 @@ async function interactWithFieldStaff(req, res, next) {
             await req.prisma.$executeRaw`
                 UPDATE ai_agents SET "liveAction" = 'CHECKING_EMAIL', "liveActionDetail" = ${cleanMsg.slice(0, 180)} WHERE id = ${agent.id}
             `;
-            const task = await req.prisma.aiAgentTask.create({
-                data: {
-                    ispId,
-                    agentId: agent.id,
-                    requestedBy: requesterId,
-                    title: `[Field Email] ${String(subject || cleanMsg).slice(0, 140)}`,
-                    description: cleanMsg,
-                    taskType: 'FIELD_EMAIL_INSTRUCTION',
-                    status: 'IN_PROGRESS',
-                    priority: 'HIGH',
-                    input: { source: '3D_GIS_EMAIL', sender: callerName, subject, message: cleanMsg },
-                    startedAt: new Date()
-                }
-            });
+            const [areaIntel, task] = await Promise.all([
+                buildLiveAreaFieldReport(req.prisma, ispId, agent, agentArea, cleanMsg),
+                req.prisma.aiAgentTask.create({
+                    data: {
+                        ispId,
+                        agentId: agent.id,
+                        requestedBy: requesterId,
+                        title: `[Field Email] ${String(subject || cleanMsg).slice(0, 140)}`,
+                        description: cleanMsg,
+                        taskType: 'FIELD_EMAIL_INSTRUCTION',
+                        status: 'IN_PROGRESS',
+                        priority: 'HIGH',
+                        input: { source: '3D_GIS_EMAIL', sender: callerName, subject, message: cleanMsg },
+                        startedAt: new Date()
+                    }
+                })
+            ]);
             if (req.prisma.aiAgentActivityLog) {
                 await req.prisma.aiAgentActivityLog.create({
                     data: {
@@ -1427,7 +1594,8 @@ async function interactWithFieldStaff(req, res, next) {
                 mode: 'email',
                 liveAction: 'CHECKING_EMAIL',
                 taskId: task.id,
-                reply: `${agent.name} received your email instruction ("${subject || cleanMsg.slice(0, 60)}") and is reviewing it in the field.`
+                reply: `Email acknowledged (Task #${task.id}).\n\n${areaIntel.reply}`,
+                areaSummary: areaIntel.summary
             });
         }
 
@@ -1435,19 +1603,7 @@ async function interactWithFieldStaff(req, res, next) {
         await req.prisma.$executeRaw`
             UPDATE ai_agents SET "liveAction" = 'MESSAGING_CHAT', "liveActionDetail" = ${cleanMsg.slice(0, 180)} WHERE id = ${agent.id}
         `;
-        let reply = `${agent.name} acknowledged: "${cleanMsg}" and is checking the local fiber plant.`;
-        try {
-            const { executeSpecialistConsultation } = require('../services/ai-agent-collaboration.service');
-            if (typeof executeSpecialistConsultation === 'function') {
-                const consult = await executeSpecialistConsultation({
-                    prisma: req.prisma,
-                    ispId,
-                    targetAgent: agent,
-                    requestText: cleanMsg
-                });
-                if (consult?.reply) reply = consult.reply;
-            }
-        } catch { }
+        const areaIntel = await buildLiveAreaFieldReport(req.prisma, ispId, agent, agentArea, cleanMsg);
 
         if (req.prisma.aiAgentActivityLog) {
             await req.prisma.aiAgentActivityLog.create({
@@ -1457,7 +1613,7 @@ async function interactWithFieldStaff(req, res, next) {
                     userId: requesterId,
                     eventType: 'FIELD_CHAT_MESSAGE',
                     description: `${callerName} messaged ${agent.name}: ${cleanMsg}`,
-                    metadata: { reply: reply.slice(0, 300) }
+                    metadata: { reply: areaIntel.reply.slice(0, 500) }
                 }
             }).catch(() => { });
         }
@@ -1466,7 +1622,8 @@ async function interactWithFieldStaff(req, res, next) {
             success: true,
             mode: 'message',
             liveAction: 'MESSAGING_CHAT',
-            reply
+            reply: areaIntel.reply,
+            areaSummary: areaIntel.summary
         });
     } catch (err) {
         next(err);

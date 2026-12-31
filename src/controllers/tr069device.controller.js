@@ -533,36 +533,180 @@ async function listDevices(req, res, next) {
       });
     }
 
-    const conditions = [
-      { ispId: req.ispId },
-      { isDeleted: false }
-    ];
+    const baseWhere = {
+      AND: [
+        { ispId: req.ispId },
+        { isDeleted: false }
+      ]
+    };
+    const conditions = [...baseWhere.AND];
 
-    if (status) {
-      conditions.push({ status });
+    const normalizedStatus = String(status || '').trim().toLowerCase();
+    if (normalizedStatus === 'critical_signal') {
+      conditions.push({ rxPower: { lt: -27 } });
+    } else if (normalizedStatus === 'warning_signal') {
+      conditions.push({ rxPower: { gte: -27, lt: -25 } });
+    } else if (normalizedStatus === 'linked') {
+      conditions.push({ leadId: { not: null } });
+    } else if (normalizedStatus === 'unlinked') {
+      conditions.push({ leadId: null });
+    } else if (normalizedStatus && normalizedStatus !== 'all') {
+      conditions.push({ status: { equals: normalizedStatus, mode: 'insensitive' } });
     }
 
     if (search) {
-      conditions.push({
-        OR: [
-          { serialNumber: { contains: search } },
-          { manufacturer: { contains: search } },
-          { modelName: { contains: search } },
-          { ipAddress: { contains: search } }
-        ]
-      });
+      const q = String(search).trim();
+      if (q) {
+        conditions.push({
+          OR: [
+            { serialNumber: { contains: q, mode: 'insensitive' } },
+            { manufacturer: { contains: q, mode: 'insensitive' } },
+            { modelName: { contains: q, mode: 'insensitive' } },
+            { productClass: { contains: q, mode: 'insensitive' } },
+            { ipAddress: { contains: q, mode: 'insensitive' } },
+            { macAddress: { contains: q, mode: 'insensitive' } },
+            { notes: { contains: q, mode: 'insensitive' } }
+          ]
+        });
+      }
     }
 
     const where = { AND: conditions };
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 50), 1000);
+    const safePage = Math.max(1, Number(page) || 1);
+    const safeSkip = (safePage - 1) * safeLimit;
+    const includeStats = String(req.query.includeStats || 'true').toLowerCase() !== 'false';
 
-    const [devices, total] = await Promise.all([
+    const nowMs = Date.now();
+    const t5m = new Date(nowMs - 5 * 60 * 1000);
+    const t1h = new Date(nowMs - 60 * 60 * 1000);
+    const t24h = new Date(nowMs - 24 * 60 * 60 * 1000);
+
+    const [devices, total, statsPayload] = await Promise.all([
       req.prisma.tr069Device.findMany({
         where,
         orderBy: { updatedAt: 'desc' },
-        skip,
-        take: Number(limit)
+        skip: safeSkip,
+        take: safeLimit
       }),
-      req.prisma.tr069Device.count({ where })
+      req.prisma.tr069Device.count({ where }),
+      includeStats
+        ? (async () => {
+            const [
+              allCount,
+              statusGroups,
+              linkedCount,
+              goodOptical,
+              warningOptical,
+              criticalOptical,
+              unknownOptical,
+              informsLast5m,
+              informsLast1h,
+              informsLast24h,
+              latestRow,
+              modelGroups,
+              manufacturerGroups,
+              firmwareGroups
+            ] = await Promise.all([
+              req.prisma.tr069Device.count({ where: baseWhere }),
+              req.prisma.tr069Device.groupBy({ by: ['status'], where: baseWhere, _count: { _all: true } }),
+              req.prisma.tr069Device.count({ where: { AND: [...baseWhere.AND, { leadId: { not: null } }] } }),
+              req.prisma.tr069Device.count({ where: { AND: [...baseWhere.AND, { rxPower: { gte: -25 } }] } }),
+              req.prisma.tr069Device.count({ where: { AND: [...baseWhere.AND, { rxPower: { gte: -27, lt: -25 } }] } }),
+              req.prisma.tr069Device.count({ where: { AND: [...baseWhere.AND, { rxPower: { lt: -27 } }] } }),
+              req.prisma.tr069Device.count({ where: { AND: [...baseWhere.AND, { rxPower: null }] } }),
+              req.prisma.tr069Device.count({ where: { AND: [...baseWhere.AND, { lastContact: { gte: t5m } }] } }),
+              req.prisma.tr069Device.count({ where: { AND: [...baseWhere.AND, { lastContact: { gte: t1h } }] } }),
+              req.prisma.tr069Device.count({ where: { AND: [...baseWhere.AND, { lastContact: { gte: t24h } }] } }),
+              req.prisma.tr069Device.findFirst({
+                where: { AND: [...baseWhere.AND, { lastContact: { not: null } }] },
+                orderBy: { lastContact: 'desc' },
+                select: { lastContact: true }
+              }),
+              req.prisma.tr069Device.groupBy({ by: ['productClass'], where: baseWhere, _count: { _all: true }, orderBy: { _count: { id: 'desc' } }, take: 5 }),
+              req.prisma.tr069Device.groupBy({ by: ['manufacturer'], where: baseWhere, _count: { _all: true }, orderBy: { _count: { id: 'desc' } }, take: 5 }),
+              req.prisma.tr069Device.groupBy({ by: ['firmwareVersion'], where: baseWhere, _count: { _all: true }, orderBy: { _count: { id: 'desc' } }, take: 5 })
+            ]);
+
+            let onlineCount = 0;
+            let offlineCount = 0;
+            let degradedCount = 0;
+            for (const g of statusGroups) {
+              const s = String(g.status || '').toLowerCase();
+              const c = g._count._all;
+              if (s.includes('online') || s === 'up') onlineCount += c;
+              else if (s.includes('degraded') || s.includes('warning')) degradedCount += c;
+              else offlineCount += c;
+            }
+
+            // Build real 7-bucket inform timeline (last 60m when busy, else last 24h, else 7d)
+            const windowMs =
+              informsLast1h >= 10
+                ? 60 * 60 * 1000
+                : informsLast24h > 0
+                  ? 24 * 60 * 60 * 1000
+                  : 7 * 24 * 60 * 60 * 1000;
+            const activityWindow =
+              informsLast1h >= 10 ? 'Last 60m' : informsLast24h > 0 ? 'Last 24h' : 'Last 7d';
+            const bucketCount = 7;
+            const bucketSize = windowMs / bucketCount;
+            const bucketStart = nowMs - windowMs;
+            const recentTimestamps = await req.prisma.tr069Device.findMany({
+              where: { AND: [...baseWhere.AND, { lastContact: { gte: new Date(bucketStart) } }] },
+              select: { lastContact: true }
+            });
+            const buckets = Array.from({ length: bucketCount }, (_, i) => {
+              const endTs = bucketStart + (i + 1) * bucketSize;
+              const dt = new Date(endTs);
+              const label =
+                windowMs <= 24 * 60 * 60 * 1000
+                  ? `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`
+                  : dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+              return { label, count: 0 };
+            });
+            for (const row of recentTimestamps) {
+              const ts = row.lastContact ? new Date(row.lastContact).getTime() : 0;
+              if (ts < bucketStart) continue;
+              const idx = Math.min(bucketCount - 1, Math.max(0, Math.floor((ts - bucketStart) / bucketSize)));
+              buckets[idx].count += 1;
+            }
+
+            return {
+              total: allCount,
+              online: onlineCount,
+              offline: offlineCount,
+              degraded: degradedCount,
+              onlinePercent: allCount > 0 ? Math.round((onlineCount / allCount) * 100) : 0,
+              linkedCount,
+              unlinkedCount: Math.max(0, allCount - linkedCount),
+              withOpticalCount: goodOptical + warningOptical + criticalOptical,
+              opticalHealth: {
+                good: goodOptical,
+                warning: warningOptical,
+                critical: criticalOptical,
+                unknown: unknownOptical
+              },
+              informsLast5m,
+              informsLast1h,
+              informsLast24h,
+              latestInformAt: latestRow?.lastContact || null,
+              topModels: modelGroups.map(g => ({
+                name: g.productClass || 'Unknown',
+                count: g._count._all
+              })),
+              topManufacturers: manufacturerGroups.map(g => ({
+                name: g.manufacturer || 'Unknown',
+                count: g._count._all
+              })),
+              topFirmwares: firmwareGroups.map(g => ({
+                name: g.firmwareVersion || 'Unreported',
+                count: g._count._all
+              })),
+              recentActivity: buckets,
+              activityWindow
+            };
+          })()
+        : Promise.resolve(null)
     ]);
 
     // Auto-link devices assigned to customers in inventory or by username
@@ -787,13 +931,18 @@ async function listDevices(req, res, next) {
     };
     const formattedDevices = devices.map(d => {
       const oltData = oltRxPowerMap.get(d.serialNumber);
+      const parsedNotes = parseDeviceNotes(d.notes);
       const rawOntRx = parseOpticalNum(d.rxPower) ?? parseOpticalNum(oltData?.ontRxPowerFromOlt);
       const rawOltRx = parseOpticalNum(oltData?.oltRxPower);
       return {
         id: d.id,
         device: d.modelName || d.productClass || 'Unknown Device',
         ipAddress: d.ipAddress || 'N/A',
-        username: parseDeviceNotes(d.notes).username || 'N/A',
+        macAddress: d.macAddress || null,
+        firmwareVersion: d.firmwareVersion || null,
+        username: parsedNotes.username || 'N/A',
+        customerId: parsedNotes.customerId || (d.leadId ? leadById.get(d.leadId)?.customers?.[0]?.id : null) || null,
+        customerUniqueId: parsedNotes.customerUniqueId || null,
         status: d.status,
         signal: formatRxPower(rawOntRx ?? d.rxPower),
         rxPower: rawOntRx,
@@ -807,7 +956,7 @@ async function listDevices(req, res, next) {
         lead: d.leadId ? leadById.get(d.leadId) || null : null,
         oltRxPower: rawOltRx,
         oltName: oltData?.oltName || null,
-        matchedBy: parseDeviceNotes(d.notes).matchedBy || (d.leadId ? 'assigned' : null)
+        matchedBy: parsedNotes.matchedBy || (d.leadId ? 'assigned' : null)
       };
     });
 
@@ -815,11 +964,12 @@ async function listDevices(req, res, next) {
       success: true,
       devices: formattedDevices,
       total,
+      ...(statsPayload ? { stats: statsPayload } : {}),
       pagination: {
-        page: Number(page),
-        limit: Number(limit),
+        page: safePage,
+        limit: safeLimit,
         total,
-        totalPages: Math.ceil(total / Number(limit))
+        totalPages: Math.ceil(total / safeLimit)
       }
     });
   } catch (err) {

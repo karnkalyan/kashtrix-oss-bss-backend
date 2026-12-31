@@ -46,44 +46,78 @@ function buildOrigin(protocol, host, port) {
   return `${protocol}://${host}${Number(port) !== defaultPort ? `:${port}` : ''}`;
 }
 
-function checkTcpPortOpen(host, port, timeoutMs = 1200) {
+const PORT_LABELS = {
+  80: 'HTTP',
+  8080: 'HTTP Alt',
+  443: 'HTTPS',
+  8443: 'HTTPS Alt',
+  7547: 'CWMP (TR-069)'
+};
+
+function withTimeout(promise, ms, fallback = null) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise).finally(() => clearTimeout(timer)),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    })
+  ]);
+}
+
+function checkTcpPortDetailed(host, port, timeoutMs = 1500) {
+  const startedAt = Date.now();
   return new Promise((resolve) => {
     const socket = new net.Socket();
     let settled = false;
-    const finish = (open) => {
+    const finish = (state, errorCode = null) => {
       if (settled) return;
       settled = true;
-      socket.destroy();
-      resolve(open);
+      try {
+        socket.destroy();
+      } catch {}
+      resolve({
+        port,
+        label: PORT_LABELS[port] || `TCP ${port}`,
+        protocol: port === 443 || port === 8443 ? 'https' : 'http',
+        state,
+        latencyMs: Date.now() - startedAt,
+        errorCode
+      });
     };
     socket.setTimeout(timeoutMs);
-    socket.once('connect', () => finish(true));
-    socket.once('timeout', () => finish(false));
-    socket.once('error', () => finish(false));
-    socket.connect(port, host);
+    socket.once('connect', () => finish('OPEN'));
+    socket.once('timeout', () => finish('TIMEOUT', 'ETIMEDOUT'));
+    socket.once('error', (err) => finish(err?.code === 'ECONNREFUSED' ? 'REFUSED' : 'ERROR', err?.code || err?.message || 'ERROR'));
+    try {
+      socket.connect(port, host);
+    } catch (err) {
+      finish('ERROR', err?.code || err?.message || 'CONNECT_ERROR');
+    }
   });
 }
 
+function checkTcpPortOpen(host, port, timeoutMs = 1200) {
+  return checkTcpPortDetailed(host, port, timeoutMs).then((r) => r.state === 'OPEN');
+}
+
 /**
- * Probes standard ONT Web UI ports (80, 8080, 443, 8443) in parallel so routers
- * like Nokia/ALCL (which disable :80 and serve :8080/:443) work without 504 timeouts.
+ * Probes standard ONT Web UI ports (80, 8080, 443, 8443) + CWMP (7547) in parallel.
  * Strictly guarded by SSRF CIDR check before opening any socket.
  */
-async function probeOpenWebEndpoint(host, preferredPort = null, preferredProtocol = null) {
+async function probeWebEndpointsDetailed(host, preferredPort = null, preferredProtocol = null, timeoutMs = 1400) {
   const ssrf = validateTargetIpAllowed(host);
   if (!ssrf.allowed) {
-    return null;
+    return { openWebEndpoint: null, cwmpOpen: false, probes: [], blocked: true, reason: ssrf.reason };
   }
 
-  const candidates = [];
+  const webCandidates = [];
   const seen = new Set();
   const pushCandidate = (protocol, port) => {
     const p = Number(port);
     if (!Number.isInteger(p) || p < 1 || p > 65535) return;
-    const key = `${protocol}:${p}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    candidates.push({ protocol, port: p });
+    if (seen.has(p)) return;
+    seen.add(p);
+    webCandidates.push({ protocol, port: p });
   };
 
   if (preferredPort) {
@@ -94,11 +128,30 @@ async function probeOpenWebEndpoint(host, preferredPort = null, preferredProtoco
   pushCandidate('https', 443);
   pushCandidate('https', 8443);
 
-  const results = await Promise.all(
-    candidates.map(async (c) => ({ ...c, open: await checkTcpPortOpen(ssrf.ip, c.port, 1200) }))
-  );
+  const probePorts = [...webCandidates.map((c) => c.port), ...(seen.has(7547) ? [] : [7547])];
+  const probes = await Promise.all(probePorts.map((p) => checkTcpPortDetailed(ssrf.ip, p, timeoutMs)));
 
-  return results.find((r) => r.open) || null;
+  const webProbeMap = new Map(probes.map((r) => [r.port, r]));
+  let openWebEndpoint = null;
+  for (const cand of webCandidates) {
+    const res = webProbeMap.get(cand.port);
+    if (res && res.state === 'OPEN') {
+      openWebEndpoint = { protocol: cand.protocol, port: cand.port, latencyMs: res.latencyMs };
+      break;
+    }
+  }
+  const cwmpProbe = webProbeMap.get(7547);
+  return {
+    openWebEndpoint,
+    cwmpOpen: Boolean(cwmpProbe && cwmpProbe.state === 'OPEN'),
+    probes,
+    blocked: false
+  };
+}
+
+async function probeOpenWebEndpoint(host, preferredPort = null, preferredProtocol = null) {
+  const result = await probeWebEndpointsDetailed(host, preferredPort, preferredProtocol, 1200);
+  return result.openWebEndpoint;
 }
 
 /**
@@ -238,7 +291,7 @@ async function resolveFromGenieAcs(ispId, serialNumber) {
   if (!serialNumber) return null;
   let client;
   try {
-    client = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId);
+    client = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.GENIEACS, ispId), 2000, null);
   } catch {
     return null;
   }
@@ -246,10 +299,15 @@ async function resolveFromGenieAcs(ispId, serialNumber) {
 
   for (const candidate of buildSerialCandidates(serialNumber)) {
     try {
-      const device = await client.getDeviceBySerial(candidate);
+      const device = await withTimeout(client.getDeviceBySerial(candidate), 2500, null);
       if (!device) continue;
       const ip = extractManagementIpFromConnectionRequest(device) || extractFirstWanIp(device);
       const { port, protocol } = extractHttpPortAndProtocol(device);
+      const lastInformRaw = device._lastInform || device._timestamp || null;
+      const lastInformDate = lastInformRaw ? new Date(lastInformRaw) : null;
+      const isFreshInform = lastInformDate && !Number.isNaN(lastInformDate.getTime())
+        ? Date.now() - lastInformDate.getTime() <= 15 * 60 * 1000
+        : null;
       if (ip) {
         return {
           host: ip,
@@ -258,6 +316,8 @@ async function resolveFromGenieAcs(ispId, serialNumber) {
           serialNumber: device._deviceId?._SerialNumber || candidate,
           vendor: device._deviceId?._Manufacturer || null,
           model: device._deviceId?._ModelName || device._deviceId?._ProductClass || null,
+          lastContact: lastInformDate && !Number.isNaN(lastInformDate.getTime()) ? lastInformDate.toISOString() : null,
+          status: isFreshInform === true ? 'online' : isFreshInform === false ? 'offline' : null,
           source: 'genieacs'
         };
       }
@@ -326,10 +386,14 @@ async function resolveOntTarget(prisma, { nodeId, ontId, ispId, isPlatformSuperA
         ispId: true,
         serialNumber: true,
         ipAddress: true,
+        macAddress: true,
+        firmwareVersion: true,
+        rxPower: true,
         manufacturer: true,
         modelName: true,
         productClass: true,
         status: true,
+        lastContact: true,
         wanSnapshot: true
       }
     });
@@ -347,12 +411,15 @@ async function resolveOntTarget(prisma, { nodeId, ontId, ispId, isPlatformSuperA
           found: false,
           ispId: dbDevice.ispId,
           serialNumber: dbDevice.serialNumber,
+          status: acsLive?.status || dbDevice.status || null,
+          lastContact: acsLive?.lastContact || dbDevice.lastContact || null,
           reason: `TR-069 device ${dbDevice.serialNumber} has no reachable management IP in DB or ACS.`
         };
       }
 
-      // Auto-discover open ONT Web UI port (80 / 8080 / 443 / 8443) for devices like Nokia/ALCL
-      const probed = await probeOpenWebEndpoint(host, port, protocol);
+      // Live TCP port diagnostics (80 / 8080 / 443 / 8443 / 7547)
+      const probeResult = await probeWebEndpointsDetailed(host, port, protocol, 1400);
+      const probed = probeResult.openWebEndpoint;
       if (probed) {
         protocol = probed.protocol;
         port = probed.port;
@@ -367,8 +434,15 @@ async function resolveOntTarget(prisma, { nodeId, ontId, ispId, isPlatformSuperA
         serialNumber: dbDevice.serialNumber,
         vendor: dbDevice.manufacturer || acsLive?.vendor || null,
         model: dbDevice.modelName || dbDevice.productClass || acsLive?.model || null,
-        status: dbDevice.status || null,
-        source: acsLive?.host ? 'tr069+genieacs' : 'tr069_db',
+        firmwareVersion: dbDevice.firmwareVersion || null,
+        macAddress: dbDevice.macAddress || null,
+        rxPower: dbDevice.rxPower != null ? Number(dbDevice.rxPower) : null,
+        status: acsLive?.status || dbDevice.status || null,
+        lastContact: acsLive?.lastContact || (dbDevice.lastContact ? new Date(dbDevice.lastContact).toISOString() : null),
+        reachable: Boolean(probed),
+        cwmpOpen: probeResult.cwmpOpen,
+        portProbes: probeResult.probes,
+        source: acsLive?.host ? 'tr069+acs' : 'tr069_db',
         ispId: dbDevice.ispId,
         tr069DeviceId: dbDevice.id,
         oltId: null,
@@ -484,7 +558,8 @@ async function resolveOntTarget(prisma, { nodeId, ontId, ispId, isPlatformSuperA
           };
         }
 
-        const probed = await probeOpenWebEndpoint(host, port, protocol);
+        const probeResult = await probeWebEndpointsDetailed(host, port, protocol, 1400);
+        const probed = probeResult.openWebEndpoint;
         if (probed) {
           protocol = probed.protocol;
           port = probed.port;
@@ -500,6 +575,10 @@ async function resolveOntTarget(prisma, { nodeId, ontId, ispId, isPlatformSuperA
           vendor: ontRecord.vendor || null,
           model: ontRecord.model || null,
           status: ontRecord.status || null,
+          lastContact: null,
+          reachable: Boolean(probed),
+          cwmpOpen: probeResult.cwmpOpen,
+          portProbes: probeResult.probes,
           source,
           ispId: ontRecord.ispId,
           tr069DeviceId,
@@ -529,5 +608,8 @@ module.exports = {
   resolveOntTarget,
   invalidateTargetCache,
   buildSerialCandidates,
-  probeOpenWebEndpoint
+  probeOpenWebEndpoint,
+  probeWebEndpointsDetailed,
+  checkTcpPortDetailed,
+  withTimeout
 };

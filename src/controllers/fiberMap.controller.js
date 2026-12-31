@@ -724,7 +724,7 @@ async function getAiFieldStaffStatus(req, res, next) {
         const [agents, olts, splitters, openTickets, faultOnts, activeTasks, mappedCustomers] = await Promise.all([
             req.prisma.$queryRaw`
                 SELECT id, name, slug, role, department, status, "voipExtension", "voiceName",
-                       "fieldLevel", "fieldArea", "fieldTeam", "liveAction", "liveActionDetail"
+                       "fieldLevel", "fieldArea", "fieldTeam", "liveAction", "liveActionDetail", "updatedAt"
                 FROM ai_agents
                 WHERE "ispId" = ${Number(ispId)}
                   AND status = 'ACTIVE'
@@ -996,6 +996,20 @@ async function getAiFieldStaffStatus(req, res, next) {
 
             const levelColor = levelLabel === 'SENIOR' ? '#4f46e5' : levelLabel === 'JUNIOR' ? '#0891b2' : '#059669';
 
+            const rawLiveAction = String(agent.liveAction || '');
+            const isTransientAction = rawLiveAction === 'MESSAGING_CHAT' || rawLiveAction === 'CHECKING_EMAIL' || rawLiveAction === 'ON_CALL';
+            const actionAgeMs = agent.updatedAt ? Date.now() - new Date(agent.updatedAt).getTime() : 999999;
+            const effectiveLiveAction =
+                isTransientAction && actionAgeMs > 15000
+                    ? (isDispatched ? 'WORKING_SPLICING' : 'PATROLLING')
+                    : (rawLiveAction || (isDispatched ? 'WORKING_SPLICING' : 'PATROLLING'));
+
+            if (isTransientAction && actionAgeMs > 15000) {
+                req.prisma.$executeRaw`
+                    UPDATE ai_agents SET "liveAction" = ${isDispatched ? 'WORKING_SPLICING' : 'PATROLLING'}, "liveActionDetail" = ${`Monitoring ${areaLabel}`} WHERE id = ${agent.id}
+                `.catch(() => { });
+            }
+
             return {
                 agentId: agent.id,
                 name: agent.name,
@@ -1007,8 +1021,11 @@ async function getAiFieldStaffStatus(req, res, next) {
                 fieldLevel: levelLabel,
                 fieldArea: areaLabel,
                 fieldTeam: teamLabel,
-                liveAction: agent.liveAction || (isDispatched ? 'WORKING_SPLICING' : 'PATROLLING'),
-                liveActionDetail: agent.liveActionDetail || (isDispatched && activeFault ? activeFault.title : `Monitoring ${areaLabel}`),
+                liveAction: effectiveLiveAction,
+                liveActionDetail:
+                    isTransientAction && actionAgeMs > 15000
+                        ? (isDispatched && activeFault ? activeFault.title : `Monitoring ${areaLabel}`)
+                        : (agent.liveActionDetail || (isDispatched && activeFault ? activeFault.title : `Monitoring ${areaLabel}`)),
                 sectorKey: tpl.key,
                 sectorName: `${teamLabel} (${areaLabel})`,
                 vestColor: levelColor,
@@ -1548,10 +1565,24 @@ async function interactWithFieldStaff(req, res, next) {
         const requesterId = Number(req.user?.id || req.userId || 0) || 1;
         const callerName = req.user?.name || req.user?.email || 'NOC / Admin';
 
+        // Auto-return field agent from transient interaction back to patrol after brief animation window
+        const schedulePatrolResume = (delayMs) => {
+            setTimeout(() => {
+                req.prisma.$executeRaw`
+                    UPDATE ai_agents
+                    SET "liveAction" = 'PATROLLING',
+                        "liveActionDetail" = ${`Monitoring ${agentArea || 'sector'}`},
+                        "updatedAt" = NOW()
+                    WHERE id = ${agent.id}
+                `.catch(() => { });
+            }, delayMs);
+        };
+
         if (mode === 'call') {
             await req.prisma.$executeRaw`
-                UPDATE ai_agents SET "liveAction" = 'ON_CALL', "liveActionDetail" = ${cleanMsg.slice(0, 180)} WHERE id = ${agent.id}
+                UPDATE ai_agents SET "liveAction" = 'ON_CALL', "liveActionDetail" = ${cleanMsg.slice(0, 180)}, "updatedAt" = NOW() WHERE id = ${agent.id}
             `;
+            schedulePatrolResume(15000);
             const [areaIntel, callRes] = await Promise.all([
                 buildLiveAreaFieldReport(req.prisma, ispId, agent, agentArea, cleanMsg),
                 (async () => {
@@ -1587,8 +1618,9 @@ async function interactWithFieldStaff(req, res, next) {
 
         if (mode === 'email') {
             await req.prisma.$executeRaw`
-                UPDATE ai_agents SET "liveAction" = 'CHECKING_EMAIL', "liveActionDetail" = ${cleanMsg.slice(0, 180)} WHERE id = ${agent.id}
+                UPDATE ai_agents SET "liveAction" = 'CHECKING_EMAIL', "liveActionDetail" = ${cleanMsg.slice(0, 180)}, "updatedAt" = NOW() WHERE id = ${agent.id}
             `;
+            schedulePatrolResume(10000);
             const [areaIntel, task] = await Promise.all([
                 buildLiveAreaFieldReport(req.prisma, ispId, agent, agentArea, cleanMsg),
                 req.prisma.aiAgentTask.create({
@@ -1630,8 +1662,9 @@ async function interactWithFieldStaff(req, res, next) {
 
         // Default: 'message' / chat
         await req.prisma.$executeRaw`
-            UPDATE ai_agents SET "liveAction" = 'MESSAGING_CHAT', "liveActionDetail" = ${cleanMsg.slice(0, 180)} WHERE id = ${agent.id}
+            UPDATE ai_agents SET "liveAction" = 'MESSAGING_CHAT', "liveActionDetail" = ${cleanMsg.slice(0, 180)}, "updatedAt" = NOW() WHERE id = ${agent.id}
         `;
+        schedulePatrolResume(10000);
         const areaIntel = await buildLiveAreaFieldReport(req.prisma, ispId, agent, agentArea, cleanMsg);
 
         if (req.prisma.aiAgentActivityLog) {

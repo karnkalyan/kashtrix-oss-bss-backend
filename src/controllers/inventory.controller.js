@@ -861,7 +861,7 @@ async function returnMyAssignedDevice(req, res, next) {
                             toEntityId: targetBranchId ? Number(targetBranchId) : null,
                             entityType: targetBranchId ? 'BRANCH' : 'HEAD_OFFICE',
                             actionByUserId: userId,
-                            note: `Returned to ${destLabel} | Batch: ${batch.batchNo || `#${batch.accountingBatchId}`} (#${batch.accountingBatchId}) | Returned By: ${actorName} (#${userId})${cleanNote ? ` | Note: ${cleanNote}` : ''}`
+                            note: String(`Returned to ${destLabel} | Batch: ${batch.batchNo || `#${batch.accountingBatchId}`} | By: ${actorName}${cleanNote ? ` | ${cleanNote}` : ''}`).slice(0, 190)
                         }
                     });
                 }
@@ -910,7 +910,7 @@ async function returnMyAssignedDevice(req, res, next) {
                     toEntityId: targetBranchId ? Number(targetBranchId) : null,
                     entityType: targetBranchId ? 'BRANCH' : 'HEAD_OFFICE',
                     actionByUserId: userId,
-                    note: `Returned to ${destLabel} | Returned By: ${actorName} (#${userId})${cleanNote ? ` | Note: ${cleanNote}` : ''}`
+                    note: String(`Returned to ${destLabel} | By: ${actorName}${cleanNote ? ` | ${cleanNote}` : ''}`).slice(0, 190)
                 }
             });
             return saved;

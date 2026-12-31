@@ -358,21 +358,23 @@ function buildCustodyReturnNote({
   extraNote
 }) {
   const parts = [actionLabel];
-  if (customerUniqueId) parts.push(`From Customer: ${customerUniqueId}`);
+  if (customerUniqueId) parts.push(`From: ${customerUniqueId}`);
   if (batchNo || accountingBatchId) {
-    parts.push(`Batch: ${batchNo || `#${accountingBatchId}`}${accountingBatchId ? ` (#${accountingBatchId})` : ''}`);
+    parts.push(`Batch: ${batchNo || `#${accountingBatchId}`}`);
   } else if (serialNumber) {
     parts.push(`S/N: ${serialNumber}`);
   }
   if (actorName || actorId) {
-    parts.push(`Return Initiated By: ${actorName || `User #${actorId}`}${actorId ? ` (#${actorId})` : ''}`);
+    parts.push(`By: ${actorName || `#${actorId}`}`);
   }
   if (receiverName || receiverId) {
-    parts.push(`Device Received By: ${receiverName || `User #${receiverId}`}${receiverId ? ` (#${receiverId})` : ''}`);
+    parts.push(`Recv: ${receiverName || `#${receiverId}`}`);
   }
-  if (destinationLabel) parts.push(`Destination: ${destinationLabel}`);
+  if (destinationLabel) parts.push(`To: ${destinationLabel}`);
   if (extraNote && String(extraNote).trim()) parts.push(`Note: ${String(extraNote).trim()}`);
-  return parts.join(' | ');
+  const full = parts.join(' | ');
+  // Prisma InventoryLog.note is VARCHAR(191) in MySQL — keep safely <= 190 chars
+  return full.length > 190 ? `${full.slice(0, 187)}...` : full;
 }
 
 async function syncBatchesForAccountingItem(prisma, ispId, { accountingItemId, inventoryItemId = null, itemName = null, client = null, providerCode = 'NEPURIX' }) {

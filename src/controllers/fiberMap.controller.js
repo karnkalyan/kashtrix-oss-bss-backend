@@ -1389,7 +1389,7 @@ async function buildLiveAreaFieldReport(prisma, ispId, agent, areaName, queryTex
             },
             take: 150
         }),
-        prisma.fiberSplitter.findMany({
+        prisma.splitter.findMany({
             where: {
                 ispId,
                 isDeleted: false,
@@ -1414,8 +1414,7 @@ async function buildLiveAreaFieldReport(prisma, ispId, agent, areaName, queryTex
                     ? {
                           OR: [
                               { description: { contains: area, mode: 'insensitive' } },
-                              { customer: { address: { contains: area, mode: 'insensitive' } } },
-                              { customer: { name: { contains: area, mode: 'insensitive' } } }
+                              { serialNumber: { contains: area, mode: 'insensitive' } }
                           ]
                       }
                     : {})
@@ -1424,7 +1423,7 @@ async function buildLiveAreaFieldReport(prisma, ispId, agent, areaName, queryTex
                 serialNumber: true,
                 status: true,
                 rxPower: true,
-                customer: { select: { name: true, username: true } }
+                description: true
             },
             take: 200
         }),
@@ -1447,21 +1446,32 @@ async function buildLiveAreaFieldReport(prisma, ispId, agent, areaName, queryTex
         })
     ]);
 
+    const ontMap = new Map();
+    for (const o of onts) ontMap.set(o.serialNumber, { ...o, label: o.description || o.serialNumber });
+    for (const c of customers) {
+        for (const o of c.onts || []) {
+            if (!ontMap.has(o.serialNumber)) {
+                ontMap.set(o.serialNumber, { ...o, label: `${c.name || c.username} (${o.serialNumber})` });
+            }
+        }
+    }
+    const mergedOnts = Array.from(ontMap.values());
+
     const activeCustomers = customers.filter((c) => String(c.status || '').toLowerCase() === 'active').length;
-    const onlineOnts = onts.filter((o) => String(o.status || '').toLowerCase() === 'online').length;
-    const offlineOnts = onts.filter((o) => String(o.status || '').toLowerCase() === 'offline');
-    const weakOnts = onts.filter((o) => o.rxPower != null && Number(o.rxPower) <= -27);
+    const onlineOnts = mergedOnts.filter((o) => String(o.status || '').toLowerCase() === 'online').length;
+    const offlineOnts = mergedOnts.filter((o) => String(o.status || '').toLowerCase() === 'offline');
+    const weakOnts = mergedOnts.filter((o) => o.rxPower != null && Number(o.rxPower) <= -27);
 
     const totalSplitterPorts = splitters.reduce((s, sp) => s + Number(sp.totalPorts || 0), 0);
     const usedSplitterPorts = splitters.reduce((s, sp) => s + Number(sp.usedPorts || 0), 0);
 
     const offlinePreview = offlineOnts
         .slice(0, 5)
-        .map((o) => `${o.customer?.name || o.customer?.username || o.serialNumber} (${o.serialNumber})`)
+        .map((o) => `${o.label} (${o.serialNumber})`)
         .join(', ');
     const weakPreview = weakOnts
         .slice(0, 4)
-        .map((o) => `${o.customer?.name || o.serialNumber}: ${Number(o.rxPower).toFixed(2)} dBm`)
+        .map((o) => `${o.label}: ${Number(o.rxPower).toFixed(2)} dBm`)
         .join(', ');
     const ticketPreview = openTickets
         .slice(0, 4)

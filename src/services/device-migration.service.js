@@ -22,8 +22,10 @@ const MIGRATION_FIELD_SCHEMAS = {
   BDCOM_EPON: {
     label: 'BDCOM EPON (P3310 / P36xx)',
     tech: 'EPON',
+    twoPartFsp: true,
     supportsMultiServicePort: true,
     requiresGemPort: false,
+    requiresServicePorts: true,
     fields: [
       { key: 'macAddress', label: 'ONU MAC Address', required: true, placeholder: 'aabb.ccdd.eeff', perOnt: true },
       { key: 'fsp', label: 'EPON Port (e.g. 0/1)', required: true, placeholder: '0/1', defaultable: true },
@@ -35,22 +37,26 @@ const MIGRATION_FIELD_SCHEMAS = {
   BDCOM_GPON: {
     label: 'BDCOM GPON (GP3600)',
     tech: 'GPON',
+    twoPartFsp: true,
     supportsMultiServicePort: true,
-    requiresGemPort: true,
+    requiresGemPort: false,
+    requiresServicePorts: false,
     fields: [
       { key: 'serialNumber', label: 'ONT Serial Number', required: true, placeholder: 'BDCM12345678', perOnt: true },
       { key: 'fsp', label: 'GPON Port (e.g. 0/1)', required: true, placeholder: '0/1', defaultable: true },
       { key: 'ontId', label: 'ONU ID (1-128)', required: true, placeholder: '1', perOnt: true },
-      { key: 'lineProfileId', label: 'Line Profile', required: true, placeholder: '1', defaultable: true },
-      { key: 'serviceProfileId', label: 'Service Profile', required: true, placeholder: '1', defaultable: true },
+      { key: 'lineProfileId', label: 'Line Profile (opt)', required: false, placeholder: 'Optional (e.g. 1)', defaultable: true },
+      { key: 'serviceProfileId', label: 'Service Profile (opt)', required: false, placeholder: 'Optional (e.g. 1)', defaultable: true },
       { key: 'description', label: 'Description', required: false, placeholder: 'Customer Name', perOnt: true }
     ]
   },
   VSOL_EPON: {
     label: 'VSOL EPON (V1600D)',
     tech: 'EPON',
+    twoPartFsp: true,
     supportsMultiServicePort: true,
     requiresGemPort: false,
+    requiresServicePorts: true,
     fields: [
       { key: 'macAddress', label: 'ONU MAC Address', required: true, placeholder: 'aa:bb:cc:dd:ee:ff', perOnt: true },
       { key: 'fsp', label: 'EPON Port (e.g. 0/1)', required: true, placeholder: '0/1', defaultable: true },
@@ -61,8 +67,10 @@ const MIGRATION_FIELD_SCHEMAS = {
   VSOL_GPON: {
     label: 'VSOL GPON (V1600G)',
     tech: 'GPON',
+    twoPartFsp: true,
     supportsMultiServicePort: true,
     requiresGemPort: true,
+    requiresServicePorts: true,
     fields: [
       { key: 'serialNumber', label: 'ONT Serial Number', required: true, placeholder: 'VSOL12345678', perOnt: true },
       { key: 'fsp', label: 'GPON Port (e.g. 0/1)', required: true, placeholder: '0/1', defaultable: true },
@@ -304,6 +312,7 @@ function firstNonEmpty(...values) {
 function normalizeServicePortEntry(entry = {}, fallbackIndex = 0) {
   const vlan = firstNonEmpty(entry.vlan, entry.svlan, entry.vlanId, entry.vlan_id);
   const rawUserVlan = firstNonEmpty(entry.userVlan, entry.user_vlan, entry.flow_para, entry.cvlan, vlan);
+  const normalizedUserVlan = rawUserVlan.toLowerCase() === 'untagged' ? 'untagged' : rawUserVlan;
   const gemPort = firstNonEmpty(entry.gemPort, entry.gemport, entry.gemIndex, entry.gem_port, entry.gem_id);
   const tagTransform = firstNonEmpty(entry.tagTransform, entry.tag_transform, 'translate').toLowerCase();
   const name = firstNonEmpty(entry.name, entry.serviceName, entry.label, entry.flow_type === 'vlan' ? '' : entry.flow_type);
@@ -314,7 +323,7 @@ function normalizeServicePortEntry(entry = {}, fallbackIndex = 0) {
   return {
     name: name || (vlan ? `VLAN ${vlan}` : `Service ${fallbackIndex + 1}`),
     vlan,
-    userVlan: rawUserVlan || vlan,
+    userVlan: normalizedUserVlan || vlan,
     gemPort,
     tagTransform: ['translate', 'transparent', 'default', 'add-double', 'translate-and-add'].includes(tagTransform)
       ? tagTransform
@@ -500,16 +509,26 @@ function buildCliForOnt(schemaKey, item) {
 
   if (schemaKey === 'BDCOM_GPON') {
     const iface = `gpon${fspParsed.slot}/${fspParsed.port}`;
+    const hasLineProf = Boolean(item.lineProfileId && String(item.lineProfileId).trim());
+    const hasSrvProf = Boolean(item.serviceProfileId && String(item.serviceProfileId).trim());
+    const bindCmd =
+      hasLineProf || hasSrvProf
+        ? ` gpon bind-onutype ${item.ontId} sn ${item.serialNumber}${hasLineProf ? ` line-profile ${item.lineProfileId}` : ''}${hasSrvProf ? ` srv-profile ${item.serviceProfileId}` : ''}`
+        : ` gpon bind-onu sn ${item.serialNumber} ${item.ontId}`;
     const lines = [
       `interface ${iface}`,
-      ` gpon bind-onutype ${item.ontId} sn ${item.serialNumber} line-profile ${item.lineProfileId} srv-profile ${item.serviceProfileId}`,
+      bindCmd,
       `exit`,
       `interface ${iface}:${item.ontId}`,
       ` description ${desc}`
     ];
     servicePorts.forEach((sp, idx) => {
       const uni = sp.uniPort || String(idx + 1);
-      lines.push(` gpon onu uni ${uni} vlan ${sp.vlan}${sp.gemPort ? ` gemport ${sp.gemPort}` : ''}`);
+      if (sp.userVlan && String(sp.userVlan).toLowerCase() === 'untagged') {
+        lines.push(` gpon onu uni ${uni} vlan-profile default${sp.vlan ? ` vlan ${sp.vlan}` : ''}${sp.gemPort ? ` gemport ${sp.gemPort}` : ''}`);
+      } else {
+        lines.push(` gpon onu uni ${uni} vlan ${sp.vlan}${sp.gemPort ? ` gemport ${sp.gemPort}` : ''}`);
+      }
     });
     lines.push(`exit`);
     return lines;
@@ -929,6 +948,11 @@ function validateAndPlanMigration({
       `Target OLT "${targetOlt.name}" active service board slot(s): ${Array.from(boardSlots).join(', ')}. Source ports on other slots are automatically remapped to Slot ${primaryTargetSlot} unless overridden.`
     );
   }
+  if (schemaKey === 'BDCOM_GPON' && userDefaultServicePorts.length === 0 && oltDetectedServicePorts.length === 0) {
+    boardWarnings.push(
+      'BDCOM GPON: line-profile, service-profile, and service-ports are optional. Leave them blank to generate clean bind-onu commands, or add profile/VLAN rows if your template requires them.'
+    );
+  }
   if (oltDetectedServicePorts.length > 1 && userDefaultServicePorts.length === 0) {
     boardWarnings.push(
       `Detected ${oltDetectedServicePorts.length} service VLAN / GEM port mappings (${oltDetectedServicePorts
@@ -961,10 +985,16 @@ function validateAndPlanMigration({
     // Source F/S/P from ONT details, servicePort, or rawData
     const sourceFspRaw = firstNonEmpty(details.fsp, ont.servicePort, raw.fsp);
     let autoMappedFsp = sourceFspRaw;
-    if (sourceFspRaw && primaryTargetSlot !== null && boardSlots.size > 0) {
+    if (sourceFspRaw) {
       const parsedSrc = parseFsp(sourceFspRaw);
-      if (parsedSrc && !boardSlots.has(parsedSrc.slot)) {
-        autoMappedFsp = `${parsedSrc.frame}/${primaryTargetSlot}/${parsedSrc.port}`;
+      if (parsedSrc) {
+        const targetSlot =
+          primaryTargetSlot !== null && boardSlots.size > 0 && !boardSlots.has(parsedSrc.slot)
+            ? primaryTargetSlot
+            : parsedSrc.slot;
+        autoMappedFsp = schema.twoPartFsp
+          ? `${targetSlot}/${parsedSrc.port}`
+          : `${parsedSrc.frame}/${targetSlot}/${parsedSrc.port}`;
       }
     }
 
@@ -1093,10 +1123,12 @@ function validateAndPlanMigration({
       fieldErrors.push(`Invalid EPON MAC address "${merged.macAddress}" (expected xxxx.xxxx.xxxx or xx:xx:xx:xx:xx:xx)`);
     }
 
-    // Validate service ports (multi VLAN + GEM)
+    // Validate service ports (multi VLAN + GEM; optional when schema.requiresServicePorts === false, e.g. BDCOM GPON)
     if (resolvedServicePorts.length === 0) {
-      missingFields.push('servicePorts');
-      fieldErrors.push('At least 1 Service Port (VLAN' + (schema.requiresGemPort ? ' + GEM Port' : '') + ') is required');
+      if (schema.requiresServicePorts !== false) {
+        missingFields.push('servicePorts');
+        fieldErrors.push('At least 1 Service Port (VLAN' + (schema.requiresGemPort ? ' + GEM Port' : '') + ') is required');
+      }
     } else {
       resolvedServicePorts.forEach((sp, spIdx) => {
         if (!sp.vlan || !/^\d+$/.test(sp.vlan) || Number(sp.vlan) < 1 || Number(sp.vlan) > 4094) {

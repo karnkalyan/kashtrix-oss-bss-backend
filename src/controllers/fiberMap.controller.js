@@ -997,16 +997,20 @@ async function getAiFieldStaffStatus(req, res, next) {
             const levelColor = levelLabel === 'SENIOR' ? '#4f46e5' : levelLabel === 'JUNIOR' ? '#0891b2' : '#059669';
 
             const rawLiveAction = String(agent.liveAction || '');
-            const isTransientAction = rawLiveAction === 'MESSAGING_CHAT' || rawLiveAction === 'CHECKING_EMAIL' || rawLiveAction === 'ON_CALL';
+            const isTransientAction =
+                rawLiveAction === 'MESSAGING_CHAT' ||
+                rawLiveAction === 'CHECKING_EMAIL' ||
+                rawLiveAction === 'ON_CALL' ||
+                rawLiveAction === 'WORKING_SPLICING';
             const actionAgeMs = agent.updatedAt ? Date.now() - new Date(agent.updatedAt).getTime() : 999999;
             const effectiveLiveAction =
-                isTransientAction && actionAgeMs > 15000
-                    ? (isDispatched ? 'WORKING_SPLICING' : 'PATROLLING')
-                    : (rawLiveAction || (isDispatched ? 'WORKING_SPLICING' : 'PATROLLING'));
+                isTransientAction && actionAgeMs > 20000
+                    ? 'PATROLLING'
+                    : (rawLiveAction || 'PATROLLING');
 
-            if (isTransientAction && actionAgeMs > 15000) {
+            if (isTransientAction && actionAgeMs > 20000) {
                 req.prisma.$executeRaw`
-                    UPDATE ai_agents SET "liveAction" = ${isDispatched ? 'WORKING_SPLICING' : 'PATROLLING'}, "liveActionDetail" = ${`Monitoring ${areaLabel}`} WHERE id = ${agent.id}
+                    UPDATE ai_agents SET "liveAction" = 'PATROLLING', "liveActionDetail" = ${`Monitoring ${areaLabel}`} WHERE id = ${agent.id}
                 `.catch(() => { });
             }
 
@@ -1023,9 +1027,9 @@ async function getAiFieldStaffStatus(req, res, next) {
                 fieldTeam: teamLabel,
                 liveAction: effectiveLiveAction,
                 liveActionDetail:
-                    isTransientAction && actionAgeMs > 15000
-                        ? (isDispatched && activeFault ? activeFault.title : `Monitoring ${areaLabel}`)
-                        : (agent.liveActionDetail || (isDispatched && activeFault ? activeFault.title : `Monitoring ${areaLabel}`)),
+                    isTransientAction && actionAgeMs > 20000
+                        ? `Monitoring ${areaLabel}`
+                        : (agent.liveActionDetail || `Monitoring ${areaLabel}`),
                 sectorKey: tpl.key,
                 sectorName: `${teamLabel} (${areaLabel})`,
                 vestColor: levelColor,

@@ -1366,25 +1366,26 @@ async function buildLiveAreaFieldReport(prisma, ispId, agent, areaName, queryTex
                 ...(area
                     ? {
                           OR: [
-                              { address: { contains: area, mode: 'insensitive' } },
-                              { city: { contains: area, mode: 'insensitive' } },
-                              { name: { contains: area, mode: 'insensitive' } },
-                              { username: { contains: area, mode: 'insensitive' } }
+                              { customerUniqueId: { contains: area, mode: 'insensitive' } },
+                              { splitter: { name: { contains: area, mode: 'insensitive' } } },
+                              { splitter: { splitterId: { contains: area, mode: 'insensitive' } } },
+                              { lead: { address: { contains: area, mode: 'insensitive' } } },
+                              { lead: { street: { contains: area, mode: 'insensitive' } } },
+                              { lead: { district: { contains: area, mode: 'insensitive' } } },
+                              { lead: { firstName: { contains: area, mode: 'insensitive' } } },
+                              { lead: { lastName: { contains: area, mode: 'insensitive' } } }
                           ]
                       }
                     : {})
             },
             select: {
                 id: true,
-                name: true,
-                username: true,
-                phone: true,
-                address: true,
+                customerUniqueId: true,
                 status: true,
-                onts: {
-                    where: { isDeleted: false },
-                    select: { serialNumber: true, status: true, rxPower: true, txPower: true },
-                    take: 2
+                lead: { select: { firstName: true, lastName: true, address: true } },
+                devices: {
+                    select: { serialNumber: true, ponSerial: true },
+                    take: 3
                 }
             },
             take: 150
@@ -1397,13 +1398,12 @@ async function buildLiveAreaFieldReport(prisma, ispId, agent, areaName, queryTex
                     ? {
                           OR: [
                               { name: { contains: area, mode: 'insensitive' } },
-                              { splitterId: { contains: area, mode: 'insensitive' } },
-                              { location: { contains: area, mode: 'insensitive' } }
+                              { splitterId: { contains: area, mode: 'insensitive' } }
                           ]
                       }
                     : {})
             },
-            select: { id: true, splitterId: true, name: true, splitRatio: true, usedPorts: true, totalPorts: true },
+            select: { id: true, splitterId: true, name: true, splitRatio: true, usedPorts: true, portCount: true },
             take: 100
         }),
         prisma.oNT.findMany({
@@ -1436,7 +1436,8 @@ async function buildLiveAreaFieldReport(prisma, ispId, agent, areaName, queryTex
                           OR: [
                               { title: { contains: area, mode: 'insensitive' } },
                               { description: { contains: area, mode: 'insensitive' } },
-                              { customer: { address: { contains: area, mode: 'insensitive' } } }
+                              { customer: { lead: { address: { contains: area, mode: 'insensitive' } } } },
+                              { customer: { splitter: { name: { contains: area, mode: 'insensitive' } } } }
                           ]
                       }
                     : {})
@@ -1446,14 +1447,32 @@ async function buildLiveAreaFieldReport(prisma, ispId, agent, areaName, queryTex
         })
     ]);
 
-    const ontMap = new Map();
-    for (const o of onts) ontMap.set(o.serialNumber, { ...o, label: o.description || o.serialNumber });
+    const custSerials = [];
+    const serialToCust = new Map();
     for (const c of customers) {
-        for (const o of c.onts || []) {
-            if (!ontMap.has(o.serialNumber)) {
-                ontMap.set(o.serialNumber, { ...o, label: `${c.name || c.username} (${o.serialNumber})` });
+        const custLabel = [c.lead?.firstName, c.lead?.lastName].filter(Boolean).join(' ') || c.customerUniqueId || `Customer #${c.id}`;
+        for (const d of c.devices || []) {
+            for (const sn of [d.serialNumber, d.ponSerial]) {
+                if (sn) {
+                    custSerials.push(sn);
+                    serialToCust.set(sn, custLabel);
+                }
             }
         }
+    }
+    const custOnts = custSerials.length > 0
+        ? await prisma.oNT.findMany({
+              where: { ispId, isDeleted: false, serialNumber: { in: custSerials.slice(0, 300) } },
+              select: { serialNumber: true, status: true, rxPower: true, description: true }
+          })
+        : [];
+
+    const ontMap = new Map();
+    for (const o of [...onts, ...custOnts]) {
+        ontMap.set(o.serialNumber, {
+            ...o,
+            label: serialToCust.get(o.serialNumber) || o.description || o.serialNumber
+        });
     }
     const mergedOnts = Array.from(ontMap.values());
 
@@ -1462,7 +1481,7 @@ async function buildLiveAreaFieldReport(prisma, ispId, agent, areaName, queryTex
     const offlineOnts = mergedOnts.filter((o) => String(o.status || '').toLowerCase() === 'offline');
     const weakOnts = mergedOnts.filter((o) => o.rxPower != null && Number(o.rxPower) <= -27);
 
-    const totalSplitterPorts = splitters.reduce((s, sp) => s + Number(sp.totalPorts || 0), 0);
+    const totalSplitterPorts = splitters.reduce((s, sp) => s + Number(sp.portCount || 0), 0);
     const usedSplitterPorts = splitters.reduce((s, sp) => s + Number(sp.usedPorts || 0), 0);
 
     const offlinePreview = offlineOnts

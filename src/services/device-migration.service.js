@@ -156,13 +156,82 @@ function convertHex16ToAsciiGponSn(sn) {
   return compact;
 }
 
-function formatGponSnForSchema(sn, schemaKey) {
-  const clean = String(sn || '').trim();
-  if (!clean) return '';
-  if (schemaKey === 'HUAWEI_GPON') {
-    return convertAsciiGponSnToHex16(clean);
+/**
+ * Predefined Vendor-Specific ONT Serial Number Pattern Registry.
+ * Used for AI/pattern-based normalization during cross-vendor OLT migration.
+ */
+const VENDOR_SN_PATTERNS = {
+  HUAWEI_GPON: {
+    label: 'Huawei GPON',
+    defaultFormat: 'ascii12',
+    example: 'HWTC0D588C9C',
+    altExample: '485754430D588C9C',
+    separator: '',
+    rule: 'No colon (":"). 12-char uppercase VENDOR+8HEX (e.g. HWTC0D588C9C) or 16-hex (e.g. 485754430D588C9C).',
+  },
+  BDCOM_GPON: {
+    label: 'BDCOM GPON',
+    defaultFormat: 'colon4_8',
+    example: 'HWTC:0D588C9C',
+    separator: ':',
+    rule: 'Colon-separated 4-char vendor prefix + 8-hex (e.g. HWTC:0D588C9C).',
+  },
+  BDCOM_EPON: {
+    label: 'BDCOM EPON',
+    defaultFormat: 'mac_dotted',
+    example: 'aabb.ccdd.eeff',
+    separator: '.',
+    rule: 'Dotted lowercase MAC address (xxxx.xxxx.xxxx).',
+  },
+  VSOL_GPON: {
+    label: 'VSOL GPON',
+    defaultFormat: 'ascii12',
+    example: 'HWTC0D588C9C',
+    separator: '',
+    rule: 'Compact 12-char uppercase no separator (e.g. HWTC0D588C9C).',
+  },
+  VSOL_EPON: {
+    label: 'VSOL EPON',
+    defaultFormat: 'mac_colon',
+    example: 'aa:bb:cc:dd:ee:ff',
+    separator: ':',
+    rule: 'Colon-separated lowercase MAC (xx:xx:xx:xx:xx:xx).',
+  },
+  GENERIC_GPON: {
+    label: 'C-DATA / ZTE / Nokia GPON',
+    defaultFormat: 'ascii12',
+    example: 'ALCLB2C821B2',
+    separator: '',
+    rule: 'Compact uppercase alphanumeric with no separator (e.g. ALCLB2C821B2, CDTC503EDC02).',
+  },
+};
+
+function formatGponSnForSchema(sn, schemaKey, snFormatPref = 'auto') {
+  const raw = String(sn || '').trim();
+  if (!raw) return '';
+  // Strip all separators (:, -, ., spaces) for smart pattern detection
+  const compact = raw.replace(/[:\-.\s]/g, '').toUpperCase();
+  const pattern = VENDOR_SN_PATTERNS[schemaKey] || VENDOR_SN_PATTERNS.GENERIC_GPON;
+  const targetMode =
+    snFormatPref === 'hex16' || snFormatPref === 'ascii12' || snFormatPref === 'colon4_8'
+      ? snFormatPref
+      : pattern.defaultFormat;
+
+  if (targetMode === 'hex16') {
+    return convertAsciiGponSnToHex16(compact);
   }
-  return clean;
+  if (targetMode === 'colon4_8') {
+    const ascii12 = /^[0-9A-F]{16}$/.test(compact) ? convertHex16ToAsciiGponSn(compact) : compact;
+    if (/^[A-Z0-9]{4}[0-9A-F]{8}$/.test(ascii12)) {
+      return `${ascii12.slice(0, 4)}:${ascii12.slice(4)}`;
+    }
+    return ascii12;
+  }
+  // Default: ascii12 compact — NO colon ":" (Huawei HWTC0D588C9C, VSOL, Nokia, ZTE, C-Data)
+  if (/^[0-9A-F]{16}$/.test(compact)) {
+    return convertHex16ToAsciiGponSn(compact);
+  }
+  return compact;
 }
 
 function formatMacForSchema(mac, schemaKey) {
@@ -387,9 +456,10 @@ function buildCliForOnt(schemaKey, item) {
   if (schemaKey === 'HUAWEI_GPON') {
     const fsStr = `${fspParsed.frame}/${fspParsed.slot}`;
     const fullFsp = `${fspParsed.frame}/${fspParsed.slot}/${fspParsed.port}`;
+    const huaweiSn = formatGponSnForSchema(item.serialNumber, schemaKey, item.snFormatPref || 'ascii12');
     const lines = [
       `interface gpon ${fsStr}`,
-      ` ont add ${fspParsed.port} ${item.ontId} sn-auth "${item.serialNumber}" omci ont-lineprofile-id ${item.lineProfileId} ont-srvprofile-id ${item.serviceProfileId} desc "${desc}"`,
+      ` ont add ${fspParsed.port} ${item.ontId} sn-auth "${huaweiSn}" omci ont-lineprofile-id ${item.lineProfileId} ont-srvprofile-id ${item.serviceProfileId} desc "${desc}"`,
       `quit`
     ];
     for (const sp of servicePorts) {
@@ -943,17 +1013,27 @@ function validateAndPlanMigration({
     const rawOntMac = firstNonEmpty(ont.macAddress, raw.mac, isMacLike(rawOntSn) ? rawOntSn : '');
 
     // For GPON target: never let a raw EPON MAC silently pass as a GPON Serial Number — use TR-069 resolved SN!
-    const effectiveSerial = firstNonEmpty(
+    // Always normalize SN to Target OLT's predefined vendor pattern (e.g. Huawei strips ":" -> HWTC0D588C9C).
+    const snFormatPref = defaults.snFormat || 'auto';
+    const rawCandidateSerial = firstNonEmpty(
       ov.serialNumber,
       resolvedId?.serialNumber,
       targetTech === 'GPON' && isMacLike(rawOntSn) ? '' : rawOntSn
     );
+    const effectiveSerial =
+      targetTech === 'GPON' && rawCandidateSerial
+        ? formatGponSnForSchema(rawCandidateSerial, schemaKey, snFormatPref)
+        : rawCandidateSerial;
+    const snAutoFormatted = Boolean(rawCandidateSerial && effectiveSerial && rawCandidateSerial !== effectiveSerial);
     const effectiveMacRaw = firstNonEmpty(ov.macAddress, resolvedId?.macAddress, rawOntMac);
     const effectiveMac = targetTech === 'EPON' && effectiveMacRaw ? formatMacForSchema(effectiveMacRaw, schemaKey) : effectiveMacRaw;
 
     const merged = {
       sourceOntDbId: ont.id,
       serialNumber: effectiveSerial,
+      rawSourceSerial: rawCandidateSerial || rawOntSn,
+      snAutoFormatted,
+      snFormatPref,
       macAddress: effectiveMac,
       sourceEponMac: rawOntMac ? formatMacDotted(rawOntMac) || rawOntMac : '',
       sourceMacColon: rawOntMac ? formatMacColon(rawOntMac) || rawOntMac : '',
@@ -1082,11 +1162,22 @@ function validateAndPlanMigration({
     servicePorts: userDefaultServicePorts.length > 0 ? userDefaultServicePorts : oltDetectedServicePorts
   };
 
+  const snPattern = VENDOR_SN_PATTERNS[schemaKey] || VENDOR_SN_PATTERNS.GENERIC_GPON;
+  const snAutoFormattedCount = plannedOnts.filter((o) => o.snAutoFormatted).length;
+  if (snAutoFormattedCount > 0) {
+    const sample = plannedOnts.find((o) => o.snAutoFormatted);
+    boardWarnings.push(
+      `Vendor SN format rule applied (${snPattern.label}): auto-formatted ${snAutoFormattedCount} ONT serial(s) (e.g. ${sample.rawSourceSerial} → ${sample.serialNumber}). ${snPattern.rule}`
+    );
+  }
+
   return {
     sourceTech,
     targetTech,
     schemaKey,
     schema,
+    snPattern,
+    snAutoFormattedCount,
     boardWarnings,
     detectedDefaults,
     resolutionSummary: resolutionSummary || {
@@ -1194,6 +1285,8 @@ async function executeCliOnTargetOlt(targetOlt, cliScript) {
 
 module.exports = {
   MIGRATION_FIELD_SCHEMAS,
+  VENDOR_SN_PATTERNS,
+  formatGponSnForSchema,
   detectOltTech,
   resolveSchemaKey,
   resolveOltServicePorts,

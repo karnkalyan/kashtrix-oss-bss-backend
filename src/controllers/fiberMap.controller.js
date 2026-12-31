@@ -146,7 +146,7 @@ async function deleteMapFile(req, res, next) {
 
         // Delete from DB and disk
         await req.prisma.MapFile.delete({ where: { id: Number(fileId) } });
-        
+
         const fullPath = path.join(__dirname, '../../uploads/gis', mapFile.fileName);
         if (fs.existsSync(fullPath)) {
             fs.unlinkSync(fullPath);
@@ -223,7 +223,7 @@ function expandOntKeys(val) {
         try {
             const ascii = Buffer.from(compact.slice(0, 8), 'hex').toString('ascii');
             if (/^[A-Z0-9]{4}$/.test(ascii)) keys.add(ascii + compact.slice(8));
-        } catch {}
+        } catch { }
     }
     return Array.from(keys);
 }
@@ -721,21 +721,16 @@ async function deleteGisRoute(req, res, next) {
 async function getAiFieldStaffStatus(req, res, next) {
     try {
         const ispId = req.ispId;
-        const fieldSlugs = [
-            'field-operations',
-            'noc',
-            'junior-noc-infra-specialist',
-            'hardware-automation',
-            'provisioning',
-            'support'
-        ];
-
         const [agents, olts, splitters, openTickets, faultOnts, activeTasks, mappedCustomers] = await Promise.all([
-            req.prisma.aiAgent.findMany({
-                where: { ispId, status: 'ACTIVE' },
-                orderBy: { id: 'asc' },
-                select: { id: true, name: true, slug: true, role: true, department: true, status: true }
-            }),
+            req.prisma.$queryRaw`
+                SELECT id, name, slug, role, department, status, "voipExtension", "voiceName",
+                       "fieldLevel", "fieldArea", "fieldTeam", "liveAction", "liveActionDetail"
+                FROM ai_agents
+                WHERE "ispId" = ${Number(ispId)}
+                  AND status = 'ACTIVE'
+                  AND (LOWER(department) LIKE '%field%' OR slug LIKE 'field-%' OR "fieldArea" IS NOT NULL)
+                ORDER BY id ASC
+            `,
             req.prisma.oLT.findMany({
                 where: { ispId, isDeleted: false },
                 select: { id: true, name: true, status: true, latitude: true, longitude: true, usedPorts: true, totalPorts: true }
@@ -806,16 +801,18 @@ async function getAiFieldStaffStatus(req, res, next) {
             })
         ]);
 
-        // Prioritize field/technical AI agents; fall back to first 6 active agents if custom named
-        const selectedAgents = [];
-        for (const slug of fieldSlugs) {
-            const found = agents.find((a) => a.slug === slug);
-            if (found) selectedAgents.push(found);
-        }
-        for (const a of agents) {
-            if (selectedAgents.length >= 6) break;
-            if (!selectedAgents.some((s) => s.id === a.id)) selectedAgents.push(a);
-        }
+        // Show strictly Field Staff / Field Operations virtual agents (NO NOC/Support/Provisioning on the map)
+        const selectedAgents = Array.isArray(agents) ? agents.slice(0, 25) : [];
+
+        // Fetch recent VoIP call logs for these field agents so UI & 3D scene show live call activity
+        const fieldAgentIds = selectedAgents.map((a) => Number(a.id));
+        const recentFieldCalls = fieldAgentIds.length > 0 && req.prisma.aiAgentCallLog
+            ? await req.prisma.aiAgentCallLog.findMany({
+                where: { ispId: Number(ispId), targetAgentId: { in: fieldAgentIds } },
+                orderBy: { createdAt: 'desc' },
+                take: 40
+            }).catch(() => [])
+            : [];
 
         // Collect real geographical points across OLT, Splitters, and Customers
         const oltPts = olts
@@ -936,68 +933,68 @@ async function getAiFieldStaffStatus(req, res, next) {
         const usedStartKeys = new Set();
         const staff = selectedAgents.map((agent, idx) => {
             const tpl = sectorTemplates[idx % sectorTemplates.length];
+            const areaLabel = agent.fieldArea || tpl.name.split('·')[1]?.trim() || 'Field Zone';
+            const teamLabel = agent.fieldTeam || `Field Team · ${areaLabel}`;
+            const levelLabel = agent.fieldLevel || (/junior/i.test(agent.role) ? 'JUNIOR' : /support/i.test(agent.role) ? 'SUPPORTER' : 'SENIOR');
             const sectorWaypoints = [];
 
             if (idx === 0 && oltPts.length > 0) {
                 oltPts.forEach((o) => sectorWaypoints.push([o.coord.latitude, o.coord.longitude]));
             }
-            // Slice splitters & customers belonging to this sector
-            const spSlice = splittersSorted.filter((_, i) => i % selectedAgents.length === idx).slice(0, 8);
-            const cuSlice = custsSorted.filter((_, i) => i % selectedAgents.length === idx).slice(0, 8);
+            // Slice splitters & customers belonging to this agent's area/sector
+            const spSlice = splittersSorted.filter((_, i) => i % Math.max(1, selectedAgents.length) === idx).slice(0, 6);
+            const cuSlice = custsSorted.filter((_, i) => i % Math.max(1, selectedAgents.length) === idx).slice(0, 6);
             spSlice.forEach((s) => sectorWaypoints.push([s.coord.latitude, s.coord.longitude]));
             cuSlice.forEach((c) => sectorWaypoints.push([c.coord.latitude, c.coord.longitude]));
 
             if (sectorWaypoints.length < 2) {
                 const angle = (idx / Math.max(1, selectedAgents.length)) * Math.PI * 2;
-                const dLat = Math.sin(angle) * 0.0022;
-                const dLng = Math.cos(angle) * 0.0022;
+                const radiusDeg = 0.0016 + (idx % 3) * 0.0009;
+                const dLat = Math.sin(angle) * radiusDeg;
+                const dLng = Math.cos(angle) * radiusDeg;
                 sectorWaypoints.push(
                     [centerLat + dLat, centerLng + dLng],
-                    [centerLat + dLat * 1.4 + 0.0008, centerLng + dLng * 0.7],
-                    [centerLat + dLat * 0.8, centerLng + dLng * 1.4 - 0.0008]
+                    [centerLat + dLat * 1.35 + 0.0006, centerLng + dLng * 0.75],
+                    [centerLat + dLat * 0.75, centerLng + dLng * 1.35 - 0.0006]
                 );
             }
 
-            // Assign real issues matching this sector/role
-            const agentIssues = realIssues.filter((iss, iIdx) => {
-                if (agent.slug === 'support' || agent.slug === 'field-operations') {
-                    return iss.kind === 'TICKET' ? iIdx % 2 === idx % 2 : iIdx % selectedAgents.length === idx;
-                }
-                if (agent.slug === 'noc' || agent.slug === 'hardware-automation') {
-                    return iss.kind === 'WEAK_OPTICAL' || iIdx % selectedAgents.length === idx;
-                }
-                return iIdx % selectedAgents.length === idx;
-            }).slice(0, 6);
+            // Assign real issues matching this field agent's area or round-robin sector
+            const areaUpper = areaLabel.toUpperCase();
+            const areaMatchedIssues = realIssues.filter((iss) =>
+                `${iss.title} ${iss.customerName || ''} ${iss.oltName || ''}`.toUpperCase().includes(areaUpper)
+            );
+            const sectorIssues = realIssues.filter((_, iIdx) => iIdx % Math.max(1, selectedAgents.length) === idx);
+            const agentIssues = (areaMatchedIssues.length > 0 ? areaMatchedIssues : sectorIssues).slice(0, 6);
 
             const agentTasks = activeTasks.filter((t) => t.agentId === agent.id).slice(0, 5);
+            const agentCalls = recentFieldCalls.filter((c) => c.targetAgentId === agent.id).slice(0, 8);
             const activeFault = agentIssues.find((i) => i.hasExactCoord) || agentIssues[0] || null;
             const hasInProgressTask = agentTasks.some((t) => t.status === 'IN_PROGRESS' || t.status === 'PENDING');
 
             const isDispatched = Boolean(activeFault && (activeFault.severity === 'CRITICAL' || activeFault.severity === 'HIGH' || hasInProgressTask));
 
-            // Guarantee ZERO overlapping positions across the 6 AI agents:
-            // Only anchor on activeFault if it has an exact coordinate; otherwise patrol their own sector waypoints!
             let currentPos = isDispatched && activeFault && activeFault.hasExactCoord
                 ? [activeFault.latitude, activeFault.longitude]
                 : sectorWaypoints[0];
 
             const posKey = `${Number(currentPos[0]).toFixed(4)},${Number(currentPos[1]).toFixed(4)}`;
             if (usedStartKeys.has(posKey)) {
-                // Pick another distinct waypoint from their sector, or apply a 35m radial separation
                 const altWp = sectorWaypoints.find((w) => !usedStartKeys.has(`${Number(w[0]).toFixed(4)},${Number(w[1]).toFixed(4)}`));
                 if (altWp) {
                     currentPos = altWp;
                 } else {
-                    const ang = (idx * 60 * Math.PI) / 180;
-                    currentPos = [Number(currentPos[0]) + Math.sin(ang) * 0.00045, Number(currentPos[1]) + Math.cos(ang) * 0.00045];
+                    const ang = ((idx * 37) * Math.PI) / 180;
+                    currentPos = [Number(currentPos[0]) + Math.sin(ang) * 0.00055, Number(currentPos[1]) + Math.cos(ang) * 0.00055];
                 }
             }
             usedStartKeys.add(`${Number(currentPos[0]).toFixed(4)},${Number(currentPos[1]).toFixed(4)}`);
 
-            // Ensure active fault coordinate is included in patrolWaypoints so agent moves between fault & sector assets
             if (activeFault?.hasExactCoord) {
                 sectorWaypoints.unshift([activeFault.latitude, activeFault.longitude]);
             }
+
+            const levelColor = levelLabel === 'SENIOR' ? '#4f46e5' : levelLabel === 'JUNIOR' ? '#0891b2' : '#059669';
 
             return {
                 agentId: agent.id,
@@ -1005,25 +1002,33 @@ async function getAiFieldStaffStatus(req, res, next) {
                 slug: agent.slug,
                 role: agent.role,
                 department: agent.department,
+                voipExtension: agent.voipExtension || null,
+                voiceName: agent.voiceName || 'Aoede',
+                fieldLevel: levelLabel,
+                fieldArea: areaLabel,
+                fieldTeam: teamLabel,
+                liveAction: agent.liveAction || (isDispatched ? 'WORKING_SPLICING' : 'PATROLLING'),
+                liveActionDetail: agent.liveActionDetail || (isDispatched && activeFault ? activeFault.title : `Monitoring ${areaLabel}`),
                 sectorKey: tpl.key,
-                sectorName: tpl.name,
-                vestColor: tpl.vestColor,
+                sectorName: `${teamLabel} (${areaLabel})`,
+                vestColor: levelColor,
                 accentColor: tpl.accentColor,
                 state: isDispatched ? 'DISPATCHED_FAULT' : 'PATROLLING_MONITORING',
                 currentTaskLabel: isDispatched && activeFault
                     ? `Inspecting: ${activeFault.title}`
-                    : `Monitoring ${spSlice.length} Splitters · ${cuSlice.length} ONTs`,
+                    : `Monitoring ${spSlice.length} Splitters · ${cuSlice.length} ONTs (${areaLabel})`,
                 latitude: currentPos[0],
                 longitude: currentPos[1],
                 patrolWaypoints: sectorWaypoints,
                 monitoredCounts: {
-                    splitters: spSlice.length || Math.max(1, Math.round(splitters.length / selectedAgents.length)),
-                    onts: cuSlice.length || Math.max(1, Math.round(custPts.length / selectedAgents.length)),
+                    splitters: spSlice.length || Math.max(1, Math.round(splitters.length / Math.max(1, selectedAgents.length))),
+                    onts: cuSlice.length || Math.max(1, Math.round(custPts.length / Math.max(1, selectedAgents.length))),
                     olts: idx === 0 ? olts.length : Math.min(1, olts.length),
                     issuesCount: agentIssues.length
                 },
                 activeIssues: agentIssues,
-                recentTasks: agentTasks
+                recentTasks: agentTasks,
+                recentCalls: agentCalls
             };
         });
 
@@ -1162,7 +1167,7 @@ async function dispatchAiFieldStaff(req, res, next) {
                     description: `${agent.name} completed live 3D GIS field inspection: ${resultSummary}`,
                     metadata: { taskId: task.id, sectorName, ticketId, customerId, serialNumber }
                 }
-            }).catch(() => {});
+            }).catch(() => { });
         }
 
         // Auto-escalate critical/high field issues to CEO AI Agent for executive visibility & decision
@@ -1204,7 +1209,7 @@ async function dispatchAiFieldStaff(req, res, next) {
                                 description: `${agent.name} escalated field issue #${approval.id} to ${ceoAgent.name}: ${resultSummary}`,
                                 metadata: { taskId: task.id, approvalId: approval.id, fromAgentId: agent.id }
                             }
-                        }).catch(() => {});
+                        }).catch(() => { });
                     }
                 }
             }
@@ -1229,6 +1234,245 @@ async function dispatchAiFieldStaff(req, res, next) {
     }
 }
 
+/**
+ * Create a new Virtual Field Staff agent (supports multiple agents of same role across different areas/levels).
+ */
+async function createFieldStaffAgent(req, res, next) {
+    try {
+        const ispId = req.ispId;
+        const { name, fieldLevel = 'JUNIOR', fieldArea, fieldTeam, voipExtension } = req.body || {};
+        if (!name || !fieldArea) {
+            return res.status(400).json({ success: false, error: 'Agent name and assigned area are required.' });
+        }
+        const level = ['SENIOR', 'JUNIOR', 'SUPPORTER'].includes(String(fieldLevel).toUpperCase())
+            ? String(fieldLevel).toUpperCase()
+            : 'JUNIOR';
+        const roleTitle =
+            level === 'SENIOR' ? 'Senior Field Engineer' : level === 'SUPPORTER' ? 'Field Fiber Supporter' : 'Junior Field Technician';
+        const area = String(fieldArea).trim().slice(0, 120);
+        const team = String(fieldTeam || `Field Team - ${area}`).trim().slice(0, 120);
+        const ext = voipExtension ? String(voipExtension).trim().slice(0, 32) : null;
+
+        if (ext) {
+            const conflict = await req.prisma.aiAgent.findFirst({ where: { ispId, voipExtension: ext }, select: { id: true, name: true } });
+            if (conflict) {
+                return res.status(409).json({ success: false, error: `VoIP Extension ${ext} is already assigned to ${conflict.name}.` });
+            }
+        }
+
+        const slug = `field-${area.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${level.toLowerCase()}-${Date.now().toString(36).slice(-4)}`;
+        const created = await req.prisma.aiAgent.create({
+            data: {
+                ispId,
+                name: String(name).trim().slice(0, 160),
+                slug,
+                role: roleTitle,
+                department: 'Field Operations',
+                description: `${roleTitle} assigned to ${team} (${area}) for fiber plant patrol, ONT/splitter monitoring, and fault dispatch.`,
+                instructions: `Monitor and patrol splitters, ONTs, and drop cables in ${area}.`,
+                systemPrompt: `You are ${String(name).trim()}, ${roleTitle} in ${team} (${area} Area${ext ? `, Ext ${ext}` : ''}).`,
+                status: 'ACTIVE',
+                voipExtension: ext,
+                voiceName: level === 'SUPPORTER' ? 'Aoede' : level === 'JUNIOR' ? 'Puck' : 'Charon',
+                allowInboundCalls: true,
+                allowAgentCalls: true,
+                isPublished: true,
+                createdBy: req.user?.id || null
+            }
+        });
+
+        await req.prisma.$executeRaw`
+            UPDATE ai_agents
+            SET "fieldLevel" = ${level},
+                "fieldArea" = ${area},
+                "fieldTeam" = ${team},
+                "liveAction" = 'PATROLLING',
+                "liveActionDetail" = ${`Assigned to ${area}`}
+            WHERE id = ${created.id}
+        `;
+
+        const tools = ['inspectFiberSplitterHierarchy', 'getSplitterDetails', 'getMyIncomingCalls', 'callVirtualAgent', 'getCustomer', 'getTicket', 'getONTStatus', 'getOLTStatus', 'consultAgent', 'requestAgentApproval'];
+        for (const tk of tools) {
+            await req.prisma.aiAgentTool.create({
+                data: { agentId: created.id, toolKey: tk, toolName: tk, description: tk, enabled: true, requiresApproval: false, riskLevel: 'LOW' }
+            }).catch(() => { });
+        }
+
+        res.status(201).json({ success: true, message: `${created.name} created and deployed to ${area}.`, data: created });
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
+ * Reassign area, team, level, name, or VoIP extension for an existing Virtual Field Staff agent.
+ */
+async function assignFieldStaffArea(req, res, next) {
+    try {
+        const ispId = req.ispId;
+        const agentId = Number(req.params.agentId);
+        const existing = await req.prisma.aiAgent.findFirst({ where: { id: agentId, ispId } });
+        if (!existing) return res.status(404).json({ success: false, error: 'Field agent not found.' });
+
+        const { name, fieldLevel, fieldArea, fieldTeam, voipExtension } = req.body || {};
+        const ext = voipExtension !== undefined ? (String(voipExtension || '').trim() || null) : undefined;
+        if (ext) {
+            const conflict = await req.prisma.aiAgent.findFirst({ where: { ispId, voipExtension: ext, id: { not: agentId } }, select: { id: true, name: true } });
+            if (conflict) return res.status(409).json({ success: false, error: `VoIP Extension ${ext} is already assigned to ${conflict.name}.` });
+        }
+
+        const level = fieldLevel && ['SENIOR', 'JUNIOR', 'SUPPORTER'].includes(String(fieldLevel).toUpperCase())
+            ? String(fieldLevel).toUpperCase()
+            : null;
+        const roleTitle = level === 'SENIOR' ? 'Senior Field Engineer' : level === 'JUNIOR' ? 'Junior Field Technician' : level === 'SUPPORTER' ? 'Field Fiber Supporter' : undefined;
+
+        if (name || roleTitle || ext !== undefined) {
+            await req.prisma.aiAgent.update({
+                where: { id: agentId },
+                data: {
+                    ...(name ? { name: String(name).trim().slice(0, 160) } : {}),
+                    ...(roleTitle ? { role: roleTitle } : {}),
+                    ...(ext !== undefined ? { voipExtension: ext } : {})
+                }
+            });
+        }
+
+        await req.prisma.$executeRaw`
+            UPDATE ai_agents
+            SET "fieldLevel" = COALESCE(${level}, "fieldLevel"),
+                "fieldArea" = COALESCE(${fieldArea ? String(fieldArea).trim() : null}, "fieldArea"),
+                "fieldTeam" = COALESCE(${fieldTeam ? String(fieldTeam).trim() : null}, "fieldTeam")
+            WHERE id = ${agentId}
+        `;
+
+        res.json({ success: true, message: 'Field staff assignment updated.' });
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
+ * Interact with a Virtual Field Staff agent in real time (Call, Chat/Message, or Email/Ticket instruction).
+ * Updates liveAction state for 3D character animation and persists real call/task/activity logs.
+ */
+async function interactWithFieldStaff(req, res, next) {
+    try {
+        const ispId = req.ispId;
+        const { agentId, mode = 'message', message = '', subject = '' } = req.body || {};
+        const agent = await req.prisma.aiAgent.findFirst({ where: { id: Number(agentId), ispId } });
+        if (!agent) return res.status(404).json({ success: false, error: 'Field agent not found.' });
+
+        const cleanMsg = String(message || subject || 'Status check').trim();
+        const requesterId = Number(req.user?.id || req.userId || 0) || 1;
+        const callerName = req.user?.name || req.user?.email || 'NOC / Admin';
+
+        if (mode === 'call') {
+            await req.prisma.$executeRaw`
+                UPDATE ai_agents SET "liveAction" = 'ON_CALL', "liveActionDetail" = ${cleanMsg.slice(0, 180)} WHERE id = ${agent.id}
+            `;
+            const { callVirtualAgentService } = require('../services/ai-fiber-field-intel.service');
+            const callRes = await callVirtualAgentService({
+                prisma: req.prisma,
+                ispId,
+                callerAgent: null,
+                callerNumber: req.user?.yeastarExt || 'Admin',
+                callerName,
+                targetQuery: agent.voipExtension || String(agent.id),
+                topic: cleanMsg,
+                direction: 'inbound',
+                callerType: 'STAFF'
+            });
+            return res.json({
+                success: true,
+                mode: 'call',
+                liveAction: 'ON_CALL',
+                reply: callRes.reply || callRes.transcript,
+                transcript: callRes.transcript,
+                callLogId: callRes.callLogId
+            });
+        }
+
+        if (mode === 'email') {
+            await req.prisma.$executeRaw`
+                UPDATE ai_agents SET "liveAction" = 'CHECKING_EMAIL', "liveActionDetail" = ${cleanMsg.slice(0, 180)} WHERE id = ${agent.id}
+            `;
+            const task = await req.prisma.aiAgentTask.create({
+                data: {
+                    ispId,
+                    agentId: agent.id,
+                    requestedBy: requesterId,
+                    title: `[Field Email] ${String(subject || cleanMsg).slice(0, 140)}`,
+                    description: cleanMsg,
+                    taskType: 'FIELD_EMAIL_INSTRUCTION',
+                    status: 'IN_PROGRESS',
+                    priority: 'HIGH',
+                    input: { source: '3D_GIS_EMAIL', sender: callerName, subject, message: cleanMsg },
+                    startedAt: new Date()
+                }
+            });
+            if (req.prisma.aiAgentActivityLog) {
+                await req.prisma.aiAgentActivityLog.create({
+                    data: {
+                        ispId,
+                        agentId: agent.id,
+                        userId: requesterId,
+                        eventType: 'FIELD_EMAIL_RECEIVED',
+                        description: `${agent.name} received email instruction from ${callerName}: ${cleanMsg}`,
+                        metadata: { taskId: task.id }
+                    }
+                }).catch(() => { });
+            }
+            return res.json({
+                success: true,
+                mode: 'email',
+                liveAction: 'CHECKING_EMAIL',
+                taskId: task.id,
+                reply: `${agent.name} received your email instruction ("${subject || cleanMsg.slice(0, 60)}") and is reviewing it in the field.`
+            });
+        }
+
+        // Default: 'message' / chat
+        await req.prisma.$executeRaw`
+            UPDATE ai_agents SET "liveAction" = 'MESSAGING_CHAT', "liveActionDetail" = ${cleanMsg.slice(0, 180)} WHERE id = ${agent.id}
+        `;
+        let reply = `${agent.name} acknowledged: "${cleanMsg}" and is checking the local fiber plant.`;
+        try {
+            const { executeSpecialistConsultation } = require('../services/ai-agent-collaboration.service');
+            if (typeof executeSpecialistConsultation === 'function') {
+                const consult = await executeSpecialistConsultation({
+                    prisma: req.prisma,
+                    ispId,
+                    targetAgent: agent,
+                    requestText: cleanMsg
+                });
+                if (consult?.reply) reply = consult.reply;
+            }
+        } catch { }
+
+        if (req.prisma.aiAgentActivityLog) {
+            await req.prisma.aiAgentActivityLog.create({
+                data: {
+                    ispId,
+                    agentId: agent.id,
+                    userId: requesterId,
+                    eventType: 'FIELD_CHAT_MESSAGE',
+                    description: `${callerName} messaged ${agent.name}: ${cleanMsg}`,
+                    metadata: { reply: reply.slice(0, 300) }
+                }
+            }).catch(() => { });
+        }
+
+        return res.json({
+            success: true,
+            mode: 'message',
+            liveAction: 'MESSAGING_CHAT',
+            reply
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     listMapFolders,
     createFolder,
@@ -1238,6 +1482,9 @@ module.exports = {
     getGisInventory,
     getAiFieldStaffStatus,
     dispatchAiFieldStaff,
+    createFieldStaffAgent,
+    assignFieldStaffArea,
+    interactWithFieldStaff,
     createGisNode,
     deleteGisNode,
     createGisRoute,

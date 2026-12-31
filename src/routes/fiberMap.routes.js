@@ -46,6 +46,9 @@ module.exports = (prisma) => {
     router.get('/gis-inventory', auth, fiberMapController.getGisInventory);
     router.get('/ai-field-staff', auth, fiberMapController.getAiFieldStaffStatus);
     router.post('/ai-field-staff/dispatch', auth, fiberMapController.dispatchAiFieldStaff);
+    router.post('/ai-field-staff/create', auth, fiberMapController.createFieldStaffAgent);
+    router.patch('/ai-field-staff/:agentId/assign', auth, fiberMapController.assignFieldStaffArea);
+    router.post('/ai-field-staff/interact', auth, fiberMapController.interactWithFieldStaff);
     router.post('/nodes', auth, fiberMapController.createGisNode);
     router.delete('/nodes/:id', auth, fiberMapController.deleteGisNode);
     router.post('/routes', auth, fiberMapController.createGisRoute);
